@@ -9,14 +9,41 @@ import discord
 
 from yajubot.bot import YajuBot
 from yajubot.cogs.shinkei import (
+    DIFFICULTIES,
     ShinkeiCog,
     ShinkeiDifficultySelectView,
     ShinkeiInterruptConfirmView,
+    ShinkeiModeSelectView,
 )
 from yajubot.config import BotConfig
 
 
 class ShinkeiInterruptFlowTest(unittest.IsolatedAsyncioTestCase):
+    async def test_return_to_difficulty_view_releases_game_on_timeout(self) -> None:
+        storage = MagicMock()
+        storage.has_cleared_shinkei.return_value = False
+        bot = YajuBot(BotConfig(token="dummy-token"), storage=storage)
+        try:
+            bot.try_acquire_game(42, "神経衰弱")
+            mode_view = ShinkeiModeSelectView(42, DIFFICULTIES["normal"], bot=bot)
+            interaction = self._make_interaction(42, 99)
+            interaction.client = bot
+            back_button = next(
+                child for child in mode_view.children if child.label == "戻る"
+            )
+
+            await back_button.callback(interaction)
+
+            difficulty_view = interaction.response.edit_message.call_args.kwargs[
+                "view"
+            ]
+            self.assertIsInstance(difficulty_view, ShinkeiDifficultySelectView)
+            self.assertIs(difficulty_view.bot, bot)
+            await difficulty_view.on_timeout()
+            self.assertNotIn(42, bot.active_games)
+        finally:
+            await bot.close()
+
     async def test_conflict_can_interrupt_game_and_open_difficulty_select(self) -> None:
         storage = MagicMock()
         storage.has_cleared_shinkei.return_value = False

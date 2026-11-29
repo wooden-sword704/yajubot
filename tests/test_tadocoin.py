@@ -11,9 +11,15 @@ import discord
 from yajubot.bot import YajuBot
 from yajubot.cogs.admin import (
     AdminPanelView,
+    BinjouSettingsView,
+    LogChannelSettingView,
+    RoleSettingView,
+    SelfRoleSettingView,
+    SubRolePlanView,
     TadocoinExcludedChannelView,
     TadocoinOverrideModal,
     TadocoinOverrideView,
+    build_settings_embed,
 )
 from yajubot.cogs.omikuji import get_omikuji_tadocoin_delta
 from yajubot.cogs.shinkei import (
@@ -34,7 +40,7 @@ from yajubot.cogs.tadocoin import (
     select_slot_symbols,
 )
 from yajubot.config import BotConfig
-from yajubot.storage import OWNER_USER_ID, ProxyStorage
+from yajubot.storage import GuildSettings, OWNER_USER_ID, ProxyStorage
 
 
 class TadocoinSystemTest(unittest.IsolatedAsyncioTestCase):
@@ -323,6 +329,132 @@ class TadocoinSystemTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(bot.storage.get_tadocoin_balance(1, 555), 12345)
         finally:
             await bot.close()
+
+    async def test_admin_settings_support_large_role_and_channel_lists(self) -> None:
+        settings = GuildSettings(
+            guild_id=1,
+            proxy_role_ids=tuple(range(1000, 1200)),
+            admin_role_ids=tuple(range(2000, 2200)),
+            stage_mod_role_ids=tuple(range(3000, 3200)),
+            self_assignable_role_ids=tuple(range(4000, 4200)),
+            tadocoin_excluded_channel_ids=tuple(range(5000, 5200)),
+            binjou_channel_ids=tuple(range(6000, 6200)),
+        )
+        embed = build_settings_embed(settings)
+        self.assertTrue(all(len(field.value) <= 1024 for field in embed.fields))
+        self.assertLessEqual(len(embed), 6000)
+
+        bot = YajuBot(BotConfig(token="dummy"), storage=ProxyStorage(":memory:"))
+        try:
+            role_view = RoleSettingView(bot, 1, mode="proxy")
+            role_select = next(
+                child
+                for child in role_view.children
+                if isinstance(child, discord.ui.RoleSelect)
+            )
+            self.assertEqual(role_select.max_values, 25)
+            role_interaction = self._admin_interaction()
+            for start in (100, 125):
+                role_interaction.data = {
+                    "values": [str(role_id) for role_id in range(start, start + 25)]
+                }
+                await RoleSettingView._on_select(role_view, role_interaction)
+            self.assertEqual(
+                len(bot.storage.get_guild_settings(1).proxy_role_ids), 50
+            )
+
+            channel_view = TadocoinExcludedChannelView(bot, 1)
+            interaction = self._admin_interaction()
+            for start in (0, 25):
+                select = MagicMock(spec=discord.ui.ChannelSelect)
+                select.values = [
+                    SimpleNamespace(id=channel_id)
+                    for channel_id in range(start, start + 25)
+                ]
+                await TadocoinExcludedChannelView.excluded_channel_select(
+                    channel_view, interaction, select
+                )
+            self.assertEqual(
+                len(bot.storage.get_guild_settings(1).tadocoin_excluded_channel_ids),
+                50,
+            )
+
+            channel_view.remove_selected = True
+            select.values = [SimpleNamespace(id=channel_id) for channel_id in range(5)]
+            await TadocoinExcludedChannelView.excluded_channel_select(
+                channel_view, interaction, select
+            )
+            self.assertEqual(
+                len(bot.storage.get_guild_settings(1).tadocoin_excluded_channel_ids),
+                45,
+            )
+
+            binjou_view = BinjouSettingsView(bot, 1)
+            for start in (1000, 1025):
+                select.values = [
+                    SimpleNamespace(id=channel_id)
+                    for channel_id in range(start, start + 25)
+                ]
+                await BinjouSettingsView.binjou_channel_select(
+                    binjou_view, interaction, select
+                )
+            self.assertEqual(
+                len(bot.storage.get_guild_settings(1).binjou_channel_ids), 50
+            )
+        finally:
+            await bot.close()
+
+    async def test_admin_invert_controls_only_affect_their_settings(self) -> None:
+        bot = YajuBot(BotConfig(token="dummy"), storage=ProxyStorage(":memory:"))
+        owner = SimpleNamespace(
+            id=OWNER_USER_ID, roles=[], guild_permissions=discord.Permissions.none()
+        )
+        try:
+            for view in (
+                RoleSettingView(bot, 1, mode="proxy"),
+                LogChannelSettingView(bot, 1),
+                SelfRoleSettingView(bot, 1),
+                TadocoinOverrideView(bot, 1),
+                SubRolePlanView(bot, 1),
+            ):
+                self.assertNotIn(
+                    "反転モード切替",
+                    [
+                        child.label
+                        for child in view.children
+                        if isinstance(child, discord.ui.Button)
+                    ],
+                )
+
+            interaction = self._admin_interaction(owner)
+            excluded_view = TadocoinExcludedChannelView(bot, 1)
+            await TadocoinExcludedChannelView.toggle_invert_button(
+                excluded_view, interaction, MagicMock(spec=discord.ui.Button)
+            )
+            settings = bot.storage.get_guild_settings(1)
+            self.assertTrue(settings.tadocoin_excluded_channels_inverted)
+            self.assertFalse(settings.binjou_channels_inverted)
+
+            binjou_view = BinjouSettingsView(bot, 1)
+            await BinjouSettingsView.toggle_invert_button(
+                binjou_view, interaction, MagicMock(spec=discord.ui.Button)
+            )
+            settings = bot.storage.get_guild_settings(1)
+            self.assertTrue(settings.tadocoin_excluded_channels_inverted)
+            self.assertTrue(settings.binjou_channels_inverted)
+        finally:
+            await bot.close()
+
+    @staticmethod
+    def _admin_interaction(user: SimpleNamespace | None = None) -> MagicMock:
+        interaction = MagicMock(spec=discord.Interaction)
+        interaction.user = user or SimpleNamespace(
+            id=OWNER_USER_ID, roles=[], guild_permissions=discord.Permissions.none()
+        )
+        interaction.response = MagicMock()
+        interaction.response.send_message = AsyncMock()
+        interaction.response.edit_message = AsyncMock()
+        return interaction
 
 
 if __name__ == "__main__":

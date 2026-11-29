@@ -70,8 +70,31 @@ ROLE_SETTING_CONFIG: dict[str, dict[str, str]] = {
 }
 
 
-def _format_roles(role_ids: list[int], empty_text: str) -> str:
-    return " ".join(f"<@&{rid}>" for rid in role_ids) if role_ids else empty_text
+def _format_id_mentions(
+    ids: list[int] | tuple[int, ...], kind: str, empty_text: str
+) -> str:
+    if not ids:
+        return empty_text
+
+    mentions: list[str] = []
+    used_length = 0
+    for item_id in ids:
+        mention = f"<@&{item_id}>" if kind == "role" else f"<#{item_id}>"
+        next_length = used_length + len(mention) + (2 if mentions else 0)
+        if next_length > 850:
+            break
+        mentions.append(mention)
+        used_length = next_length
+
+    remaining = len(ids) - len(mentions)
+    value = ", ".join(mentions)
+    if remaining:
+        value += f"\nほか {remaining} 件"
+    return value
+
+
+def _format_roles(role_ids: list[int] | tuple[int, ...], empty_text: str) -> str:
+    return _format_id_mentions(role_ids, "role", empty_text)
 
 
 def _format_log_channel(channel_id: int | None) -> str:
@@ -109,10 +132,10 @@ def build_settings_embed(settings: GuildSettings) -> discord.Embed:
         ),
         inline=False,
     )
-    excluded_text = (
-        ", ".join(f"<#{cid}>" for cid in settings.tadocoin_excluded_channel_ids)
-        if settings.tadocoin_excluded_channel_ids
-        else "未設定（全チャンネルでチャット獲得有効）"
+    excluded_text = _format_id_mentions(
+        settings.tadocoin_excluded_channel_ids,
+        "channel",
+        "未設定（全チャンネルでチャット獲得有効）",
     )
     embed.add_field(
         name="タドコイン獲得例外チャンネル",
@@ -163,7 +186,7 @@ def build_self_role_setting_embed(settings: GuildSettings) -> discord.Embed:
         title="🏷️ ロール付け外し設定（/role）",
         description=(
             "ユーザーが `/role` で付け外しできるロールを設定するゾ（元々ユーザーに付いているロールのみ付け外し可能）。\n"
-            "下の選択メニューから許可したいロールを選んでくれよな～（未選択で送信するとリセットされるゾ）\n"
+            "選択メニューは25件ずつ追加・削除できます。全件解除ボタンで設定を空にできます。\n"
             "※ 権限付きロールは警告が表示され、高度な権限（管理者・BAN・キック・TO・チャンネル/サーバー管理等）を持つロールは設定できないゾ。"
         ),
         color=discord.Color.gold(),
@@ -204,18 +227,30 @@ def build_self_role_warning_embed(
     return embed
 
 
+def _merge_selected_ids(
+    current_ids: list[int] | tuple[int, ...],
+    selected_ids: list[int],
+    *,
+    remove: bool,
+) -> list[int]:
+    selected = set(selected_ids)
+    if remove:
+        return [item_id for item_id in current_ids if item_id not in selected]
+    return list(dict.fromkeys([*current_ids, *selected_ids]))
+
+
 def build_tadocoin_excluded_embed(settings: GuildSettings) -> discord.Embed:
     """タドコイン獲得例外チャンネル設定画面用の Embed を生成する。"""
-    excluded_text = (
-        ", ".join(f"<#{cid}>" for cid in settings.tadocoin_excluded_channel_ids)
-        if settings.tadocoin_excluded_channel_ids
-        else "未設定（全チャンネルでチャット獲得有効）"
+    excluded_text = _format_id_mentions(
+        settings.tadocoin_excluded_channel_ids,
+        "channel",
+        "未設定（全チャンネルでチャット獲得有効）",
     )
     embed = discord.Embed(
         title="<:tadocoin:1575197619569958942> タドコイン獲得例外チャンネル設定",
         description=(
             "発言してもタドコインが増えない例外チャンネルを設定するゾ。\n"
-            "下の選択メニューから例外にしたいチャンネルを選んでくれよな～（未選択で解除）"
+                "選択メニューは25件ずつ追加・削除できます。全件解除ボタンで設定を空にできます。"
         ),
         color=discord.Color.gold(),
     )
@@ -472,10 +507,11 @@ class RoleSettingView(discord.ui.View):
         self.bot = bot
         self.guild_id = guild_id
         self.mode = mode
+        self.remove_selected = False
         select = discord.ui.RoleSelect(
             placeholder=ROLE_SETTING_CONFIG[mode]["placeholder"],
             min_values=0,
-            max_values=10,
+            max_values=25,
             row=0,
         )
         select.callback = self._on_select
@@ -487,37 +523,55 @@ class RoleSettingView(discord.ui.View):
             return
         role_ids = [int(v) for v in interaction.data["values"]]  # type: ignore[index]
         if self.mode == "proxy":
-            settings = self.bot.storage.set_proxy_roles(self.guild_id, role_ids)
+            setter = self.bot.storage.set_proxy_roles
         elif self.mode == "admin":
-            settings = self.bot.storage.set_admin_roles(self.guild_id, role_ids)
+            setter = self.bot.storage.set_admin_roles
         else:
-            settings = self.bot.storage.set_stage_mod_roles(self.guild_id, role_ids)
+            setter = self.bot.storage.set_stage_mod_roles
+        current_ids = getattr(
+            self.bot.storage.get_guild_settings(self.guild_id),
+            ROLE_SETTING_CONFIG[self.mode]["attr"],
+        )
+        merged_ids = _merge_selected_ids(
+            current_ids, role_ids, remove=self.remove_selected
+        )
+        settings = setter(self.guild_id, merged_ids)
         await interaction.response.edit_message(
             embed=build_role_setting_embed(settings, self.mode), view=self
         )
 
     @discord.ui.button(
-        label="反転モード切替", emoji="🔄", style=discord.ButtonStyle.secondary, row=1
+        label="選択を追加", style=discord.ButtonStyle.secondary, row=1
     )
-    async def toggle_invert_button(
+    async def toggle_selection_mode_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
+        self.remove_selected = not self.remove_selected
+        button.label = "選択を削除" if self.remove_selected else "選択を追加"
         current = self.bot.storage.get_guild_settings(self.guild_id)
-        settings = self.bot.storage.set_tadocoin_excluded_channels_inverted(
-            self.guild_id, not current.tadocoin_excluded_channels_inverted
-        )
-        mode_text = (
-            "ON（選択チャンネル**のみ**獲得可能）"
-            if settings.tadocoin_excluded_channels_inverted
-            else "OFF（選択チャンネルを除外）"
-        )
         await interaction.response.edit_message(
-            content=f"🔄 反転モード: **{mode_text}**",
-            embed=build_tadocoin_excluded_embed(settings),
+            embed=build_role_setting_embed(current, self.mode),
             view=self,
+        )
+
+    @discord.ui.button(label="全件解除", style=discord.ButtonStyle.danger, row=1)
+    async def clear_roles_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        setter = {
+            "proxy": self.bot.storage.set_proxy_roles,
+            "admin": self.bot.storage.set_admin_roles,
+            "stage_mod": self.bot.storage.set_stage_mod_roles,
+        }[self.mode]
+        settings = setter(self.guild_id, [])
+        await interaction.response.edit_message(
+            embed=build_role_setting_embed(settings, self.mode), view=self
         )
 
     @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=1)
@@ -564,30 +618,6 @@ class LogChannelSettingView(discord.ui.View):
         settings = self.bot.storage.set_log_channel(self.guild_id, channel_id)
         await interaction.response.edit_message(
             embed=build_log_channel_setting_embed(settings), view=self
-        )
-
-    @discord.ui.button(
-        label="反転モード切替", emoji="🔄", style=discord.ButtonStyle.secondary, row=1
-    )
-    async def toggle_invert_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
-            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
-            return
-        current = self.bot.storage.get_guild_settings(self.guild_id)
-        settings = self.bot.storage.set_tadocoin_excluded_channels_inverted(
-            self.guild_id, not current.tadocoin_excluded_channels_inverted
-        )
-        mode_text = (
-            "ON（選択チャンネル**のみ**獲得可能）"
-            if settings.tadocoin_excluded_channels_inverted
-            else "OFF（選択チャンネルを除外）"
-        )
-        await interaction.response.edit_message(
-            content=f"🔄 反転モード: **{mode_text}**",
-            embed=build_tadocoin_excluded_embed(settings),
-            view=self,
         )
 
     @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=1)
@@ -666,6 +696,7 @@ class SelfRoleSettingView(discord.ui.View):
         super().__init__(timeout=300)
         self.bot = bot
         self.guild_id = guild_id
+        self.remove_selected = False
 
     @discord.ui.select(
         cls=discord.ui.RoleSelect,
@@ -708,7 +739,23 @@ class SelfRoleSettingView(discord.ui.View):
             )
             return
 
-        role_ids = [r.id for r in selected_roles]
+        current_ids = self.bot.storage.get_guild_settings(
+            self.guild_id
+        ).self_assignable_role_ids
+        role_ids = _merge_selected_ids(
+            current_ids,
+            [role.id for role in selected_roles],
+            remove=self.remove_selected,
+        )
+        if self.remove_selected:
+            settings = self.bot.storage.set_self_assignable_roles(
+                self.guild_id, role_ids
+            )
+            await interaction.response.edit_message(
+                embed=build_self_role_setting_embed(settings), view=self
+            )
+            return
+
         if warning_roles:
             await interaction.response.edit_message(
                 embed=build_self_role_warning_embed(warning_roles),
@@ -746,27 +793,32 @@ class SelfRoleSettingView(discord.ui.View):
         )
 
     @discord.ui.button(
-        label="反転モード切替", emoji="🔄", style=discord.ButtonStyle.secondary, row=1
+        label="選択を追加", style=discord.ButtonStyle.secondary, row=1
     )
-    async def toggle_invert_button(
+    async def toggle_selection_mode_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
+        self.remove_selected = not self.remove_selected
+        button.label = "選択を削除" if self.remove_selected else "選択を追加"
         current = self.bot.storage.get_guild_settings(self.guild_id)
-        settings = self.bot.storage.set_tadocoin_excluded_channels_inverted(
-            self.guild_id, not current.tadocoin_excluded_channels_inverted
-        )
-        mode_text = (
-            "ON（選択チャンネル**のみ**獲得可能）"
-            if settings.tadocoin_excluded_channels_inverted
-            else "OFF（選択チャンネルを除外）"
-        )
         await interaction.response.edit_message(
-            content=f"🔄 反転モード: **{mode_text}**",
-            embed=build_tadocoin_excluded_embed(settings),
+            embed=build_self_role_setting_embed(current),
             view=self,
+        )
+
+    @discord.ui.button(label="全件解除", style=discord.ButtonStyle.danger, row=1)
+    async def clear_roles_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        settings = self.bot.storage.set_self_assignable_roles(self.guild_id, [])
+        await interaction.response.edit_message(
+            embed=build_self_role_setting_embed(settings), view=self
         )
 
     @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=1)
@@ -790,6 +842,7 @@ class TadocoinExcludedChannelView(discord.ui.View):
         super().__init__(timeout=300)
         self.bot = bot
         self.guild_id = guild_id
+        self.remove_selected = False
 
     @discord.ui.select(
         cls=discord.ui.ChannelSelect,
@@ -798,7 +851,7 @@ class TadocoinExcludedChannelView(discord.ui.View):
             discord.ChannelType.public_thread,
             discord.ChannelType.private_thread,
         ],
-        placeholder="タドコイン獲得を除外するチャンネルを選択（未選択で解除）",
+        placeholder="タドコイン獲得対象外にするチャンネルを選択",
         min_values=0,
         max_values=25,
         row=0,
@@ -810,8 +863,47 @@ class TadocoinExcludedChannelView(discord.ui.View):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
         channel_ids = [c.id for c in select.values]
+        current_ids = self.bot.storage.get_guild_settings(
+            self.guild_id
+        ).tadocoin_excluded_channel_ids
+        channel_ids = _merge_selected_ids(
+            current_ids,
+            [channel.id for channel in select.values],
+            remove=self.remove_selected,
+        )
         settings = self.bot.storage.set_tadocoin_excluded_channels(
             self.guild_id, channel_ids
+        )
+        await interaction.response.edit_message(
+            embed=build_tadocoin_excluded_embed(settings), view=self
+        )
+
+    @discord.ui.button(
+        label="選択を追加", style=discord.ButtonStyle.secondary, row=1
+    )
+    async def toggle_selection_mode_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        self.remove_selected = not self.remove_selected
+        button.label = "選択を削除" if self.remove_selected else "選択を追加"
+        current = self.bot.storage.get_guild_settings(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_tadocoin_excluded_embed(current),
+            view=self,
+        )
+
+    @discord.ui.button(label="全件解除", style=discord.ButtonStyle.danger, row=1)
+    async def clear_channels_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        settings = self.bot.storage.set_tadocoin_excluded_channels(
+            self.guild_id, []
         )
         await interaction.response.edit_message(
             embed=build_tadocoin_excluded_embed(settings), view=self
@@ -933,30 +1025,6 @@ class TadocoinOverrideView(discord.ui.View):
             TadocoinOverrideModal(self.bot, self.guild_id, target, self)
         )
 
-    @discord.ui.button(
-        label="反転モード切替", emoji="🔄", style=discord.ButtonStyle.secondary, row=1
-    )
-    async def toggle_invert_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
-            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
-            return
-        current = self.bot.storage.get_guild_settings(self.guild_id)
-        settings = self.bot.storage.set_tadocoin_excluded_channels_inverted(
-            self.guild_id, not current.tadocoin_excluded_channels_inverted
-        )
-        mode_text = (
-            "ON（選択チャンネル**のみ**獲得可能）"
-            if settings.tadocoin_excluded_channels_inverted
-            else "OFF（選択チャンネルを除外）"
-        )
-        await interaction.response.edit_message(
-            content=f"🔄 反転モード: **{mode_text}**",
-            embed=build_tadocoin_excluded_embed(settings),
-            view=self,
-        )
-
     @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=1)
     async def back_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -1050,30 +1118,6 @@ class SubRolePlanView(discord.ui.View):
             return
         await interaction.response.send_modal(
             SubRoleCostModal(self.bot, self.guild_id, role, self)
-        )
-
-    @discord.ui.button(
-        label="反転モード切替", emoji="🔄", style=discord.ButtonStyle.secondary, row=1
-    )
-    async def toggle_invert_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
-            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
-            return
-        current = self.bot.storage.get_guild_settings(self.guild_id)
-        settings = self.bot.storage.set_tadocoin_excluded_channels_inverted(
-            self.guild_id, not current.tadocoin_excluded_channels_inverted
-        )
-        mode_text = (
-            "ON（選択チャンネル**のみ**獲得可能）"
-            if settings.tadocoin_excluded_channels_inverted
-            else "OFF（選択チャンネルを除外）"
-        )
-        await interaction.response.edit_message(
-            content=f"🔄 反転モード: **{mode_text}**",
-            embed=build_tadocoin_excluded_embed(settings),
-            view=self,
         )
 
     @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=1)
@@ -1225,16 +1269,16 @@ class AdminPanelView(discord.ui.View):
 
 def build_binjou_settings_embed(settings: GuildSettings) -> discord.Embed:
     """便乗機能設定の現在値を表示する Embed を生成する。"""
-    channels_text = (
-        ", ".join(f"<#{cid}>" for cid in settings.binjou_channel_ids)
-        if settings.binjou_channel_ids
-        else "未設定（どのチャンネルでも発動しません）"
+    channels_text = _format_id_mentions(
+        settings.binjou_channel_ids,
+        "channel",
+        "未設定（どのチャンネルでも発動しません）",
     )
     embed = discord.Embed(
         title="🗣️ 便乗機能設定",
         description=(
             "便乗ボットの仮再現機能の設定をするゾ。腹減ったなぁ～\n"
-            "下の選択メニューから有効にするチャンネルを選んでくれよな～"
+            "選択メニューは25件ずつ追加・削除できます。全件解除ボタンで設定を空にできます。"
         ),
         color=discord.Color.blue(),
     )
@@ -1293,6 +1337,7 @@ class BinjouSettingsView(discord.ui.View):
         super().__init__(timeout=300)
         self.bot = bot
         self.guild_id = guild_id
+        self.remove_selected = False
 
     @discord.ui.select(
         cls=discord.ui.ChannelSelect,
@@ -1312,7 +1357,14 @@ class BinjouSettingsView(discord.ui.View):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        channel_ids = [c.id for c in select.values]
+        current_ids = self.bot.storage.get_guild_settings(
+            self.guild_id
+        ).binjou_channel_ids
+        channel_ids = _merge_selected_ids(
+            current_ids,
+            [channel.id for channel in select.values],
+            remove=self.remove_selected,
+        )
         settings = self.bot.storage.set_binjou_channels(self.guild_id, channel_ids)
         await interaction.response.edit_message(
             embed=build_binjou_settings_embed(settings), view=self
@@ -1329,6 +1381,34 @@ class BinjouSettingsView(discord.ui.View):
             return
         await interaction.response.send_modal(
             BinjouProbabilityModal(self.bot, self.guild_id, self)
+        )
+
+    @discord.ui.button(
+        label="選択を追加", style=discord.ButtonStyle.secondary, row=1
+    )
+    async def toggle_selection_mode_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        self.remove_selected = not self.remove_selected
+        button.label = "選択を削除" if self.remove_selected else "選択を追加"
+        current = self.bot.storage.get_guild_settings(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_binjou_settings_embed(current), view=self
+        )
+
+    @discord.ui.button(label="全件解除", style=discord.ButtonStyle.danger, row=1)
+    async def clear_channels_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        settings = self.bot.storage.set_binjou_channels(self.guild_id, [])
+        await interaction.response.edit_message(
+            embed=build_binjou_settings_embed(settings), view=self
         )
 
     @discord.ui.button(

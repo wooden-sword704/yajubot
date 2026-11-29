@@ -1091,7 +1091,7 @@ class ShinkeiModeSelectView(discord.ui.View):
                 interaction.guild.id, "ikisugi", self.host_id
             )
         view = ShinkeiDifficultySelectView(
-            self.host_id, unlocked_super_ikisugi=unlocked
+            self.host_id, unlocked_super_ikisugi=unlocked, bot=self.bot
         )
         await interaction.response.edit_message(
             content="🃏 **神経衰弱**\n難易度を選択してください、なんでもしますから（なんでもするとは言ってない）",
