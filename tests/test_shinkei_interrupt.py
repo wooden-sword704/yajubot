@@ -9,9 +9,12 @@ import discord
 
 from yajubot.bot import YajuBot
 from yajubot.cogs.shinkei import (
+    CardState,
     DIFFICULTIES,
+    ShinkeiBoardView,
     ShinkeiCog,
     ShinkeiDifficultySelectView,
+    ShinkeiGame,
     ShinkeiInterruptConfirmView,
     ShinkeiModeSelectView,
 )
@@ -19,6 +22,41 @@ from yajubot.config import BotConfig
 
 
 class ShinkeiInterruptFlowTest(unittest.IsolatedAsyncioTestCase):
+    async def test_clear_releases_active_game_reservation(self) -> None:
+        bot = YajuBot(BotConfig(token="dummy-token"), storage=MagicMock())
+        self.assertIsNone(bot.try_acquire_game(42, "神経衰弱"))
+        emoji_a = MagicMock(spec=discord.Emoji)
+        emoji_a.id = 123
+        emoji_b = MagicMock(spec=discord.Emoji)
+        emoji_b.id = 123
+        cards = [
+            CardState(index=index, emoji=emoji_a, matched_by=42)
+            for index in range(10)
+        ]
+        cards.extend(
+            [CardState(index=10, emoji=emoji_a), CardState(index=11, emoji=emoji_b)]
+        )
+        game = ShinkeiGame(
+            guild_id=99,
+            host_id=42,
+            difficulty=DIFFICULTIES["easy"],
+            players=[42],
+            cards=cards,
+            first_pick=10,
+        )
+        view = ShinkeiBoardView(game, bot=bot)
+        interaction = self._make_interaction(42, 99)
+        interaction.client = bot
+
+        try:
+            await view._handle_card_click(interaction, 11)
+
+            self.assertTrue(game.is_finished)
+            self.assertNotIn(42, bot.active_games)
+        finally:
+            view.stop()
+            await bot.close()
+
     async def test_return_to_difficulty_view_releases_game_on_timeout(self) -> None:
         storage = MagicMock()
         storage.has_cleared_shinkei.return_value = False

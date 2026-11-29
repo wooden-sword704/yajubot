@@ -639,6 +639,7 @@ class ShinkeiBoardView(discord.ui.View):
                 self._rebuild_buttons()
                 try:
                     if self.game.is_finished:
+                        self.stop()
                         elapsed = time.monotonic() - self.game.started_at
                         forced = getattr(
                             interaction.client, "debug_next_shinkei_result", None
