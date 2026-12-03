@@ -516,7 +516,7 @@ class ShinkeiBoardView(discord.ui.View):
             value=f"{self.game.matched_pairs} / {diff.required_pairs} ペア（{self.game.moves}手）",
             inline=True,
         )
-        if diff.key == "super_ikisugi":
+        if diff.key == "super_ikisugi" and not self.game.is_multiplayer:
             embed.add_field(
                 name="制限時間",
                 value=f"<t:{self._deadline_unix}:T>（<t:{self._deadline_unix}:R>）",
