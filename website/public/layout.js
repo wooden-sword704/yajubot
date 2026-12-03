@@ -16,6 +16,7 @@
       //{ href: 'terms.html', label: '利用規約', page: 'terms.html' },
       { href: 'privacy.html', label: 'プライバシーポリシー', page: 'privacy.html' },
       { href: 'credits.html', label: 'クレジット', page: 'credits.html' },
+      { href: 'qa.html', label: 'Q&A', page: 'qa.html' },
     ];
 
     const footerItems = [
@@ -23,6 +24,7 @@
       //{ href: 'terms.html', label: '利用規約' },
       { href: 'privacy.html', label: 'プライバシーポリシー' },
       { href: 'credits.html', label: 'クレジット' },
+      { href: 'qa.html', label: 'Q&A' },
     ];
 
     const headerEl = document.querySelector('header.site-header');
