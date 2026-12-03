@@ -11,6 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
+from yajubot.ratelimit import safe_discord_call
 from yajubot.storage import ProxyStorage
 
 _ROLE_USER_LOCKS: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = (
@@ -246,14 +247,14 @@ class SelfRoleToggleView(discord.ui.View):
             )
             if not eligible_roles:
                 self.stop()
-                try:
-                    await interaction.edit_original_response(
+                await safe_discord_call(
+                    lambda: interaction.edit_original_response(
                         content="付け外し可能なロールが現在ないゾ。",
                         embed=None,
                         view=None,
-                    )
-                except discord.HTTPException:
-                    pass
+                    ),
+                    context="roles.empty_edit",
+                )
                 return
 
             displayed_map = {

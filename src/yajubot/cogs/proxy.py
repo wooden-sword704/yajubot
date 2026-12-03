@@ -16,6 +16,13 @@ from discord import app_commands
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
+from yajubot.ratelimit import (
+    extract_retry_after,
+    format_ratelimit_message,
+    is_ratelimited_error,
+    retry_on_ratelimit,
+    safe_discord_call,
+)
 from yajubot.storage import JST, OWNER_USER_ID, ProxyMessageRecord, ProxyStorage
 
 logger = logging.getLogger(__name__)
@@ -230,41 +237,6 @@ def extract_editable_content(raw_content: str) -> str:
         if REPLY1_EMOJI in lines[0] or ":reply1:" in lines[0]:
             return ""
     return cleaned.strip()
-
-
-def is_ratelimited_error(error: Exception) -> bool:
-    """発生した例外がレート制限（429 / RateLimited / CommandOnCooldown）であるかを判定する。"""
-    if isinstance(error, (discord.RateLimited, app_commands.CommandOnCooldown)):
-        return True
-    if isinstance(error, discord.HTTPException) and getattr(error, "status", None) == 429:
-        return True
-    return False
-
-
-def extract_retry_after(error: Exception) -> float | None:
-    """レート制限例外からリトライ可能秒数を抽出する。"""
-    if isinstance(error, (discord.RateLimited, app_commands.CommandOnCooldown)):
-        return getattr(error, "retry_after", None)
-    if isinstance(error, discord.HTTPException) and getattr(error, "status", None) == 429:
-        text = getattr(error, "text", "") or str(error)
-        m = re.search(r"retry[_-]?after.*?([0-9.]+)", text, re.IGNORECASE)
-        if m:
-            try:
-                return float(m.group(1))
-            except ValueError:
-                pass
-    return None
-
-
-def format_ratelimit_message(
-    error: Exception | None = None, retry_after: float | None = None
-) -> str:
-    """レート制限発生時の案内メッセージを生成する。"""
-    if retry_after is None and error is not None:
-        retry_after = extract_retry_after(error)
-    if retry_after is not None and retry_after > 0:
-        return f"レート制限冷えてるか～？あと {retry_after:.1f} 秒待ってからやり直してくれよな～頼むよ～"
-    return "レート制限冷えてるか～？ちょっと時間をおいてからやり直してくれよな～頼むよ～"
 
 
 def encode_proxy_author_id(author_id: int) -> str:

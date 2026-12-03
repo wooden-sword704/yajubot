@@ -17,6 +17,7 @@ from discord.ext import commands, tasks
 
 from yajubot.bot import YajuBot
 from yajubot.cogs.proxy import can_manage_bot
+from yajubot.ratelimit import safe_discord_call
 from yajubot.storage import RouletteCandidateRecord, RouletteRecord
 
 logger = logging.getLogger(__name__)
@@ -1090,16 +1091,20 @@ class RouletteCog(commands.Cog):
             if not isinstance(channel, (discord.TextChannel, discord.Thread)):
                 return
             candidates = self.bot.storage.list_roulette_candidates(roulette_id)
-            try:
-                msg = await channel.fetch_message(roulette.message_id)
-                await msg.edit(
-                    embed=build_roulette_embed(roulette, candidates),
-                    view=build_roulette_public_view(
-                        roulette.id, is_open=(roulette.status == "open")
+            msg = await safe_discord_call(
+                lambda: channel.fetch_message(roulette.message_id),
+                context="roulette.fetch_message",
+            )
+            if msg is not None:
+                await safe_discord_call(
+                    lambda: msg.edit(
+                        embed=build_roulette_embed(roulette, candidates),
+                        view=build_roulette_public_view(
+                            roulette.id, is_open=(roulette.status == "open")
+                        ),
                     ),
+                    context="roulette.refresh_edit",
                 )
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                pass
 
     async def close_and_delete_roulette(self, roulette_id: int) -> None:
         async with self._get_roulette_lock(roulette_id):
@@ -1175,13 +1180,13 @@ class RouletteCog(commands.Cog):
                             custom_id=f"roulette:start:{current.id}",
                         )
                     )
-                    try:
-                        await channel.send(
+                    await safe_discord_call(
+                        lambda: channel.send(
                             content=f"<@{current.owner_id}> ルーレット #{current.id} の募集時間が終了しました！開始ボタンを押してルーレットを回してくれよな～頼むよ～",
                             view=view,
-                        )
-                    except (discord.Forbidden, discord.HTTPException):
-                        pass
+                        ),
+                        context="roulette.deadline_send",
+                    )
         except Exception:
             logger.exception("ルーレット締切監視ループでエラーが発生しました。")
 

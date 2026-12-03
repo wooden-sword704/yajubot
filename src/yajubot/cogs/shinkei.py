@@ -13,6 +13,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
+from yajubot.ratelimit import retry_on_ratelimit, safe_discord_call
 from yajubot.storage import ProxyStorage
 
 
@@ -337,6 +338,8 @@ class ShinkeiBoardView(discord.ui.View):
         self._board_message: discord.Message | None = board_message
         self._deadline_unix: int = int(time.time() + game.difficulty.timeout_seconds)
         self._deadline_task: asyncio.Task[None] | None = None
+        self._edit_lock = asyncio.Lock()
+        self._render_seq: int = 0
         self._card_buttons: dict[int, discord.ui.Button] = {}
         self._quit_button: discord.ui.Button | None = None
         self._init_buttons()
@@ -363,6 +366,42 @@ class ShinkeiBoardView(discord.ui.View):
     async def on_timeout(self) -> None:
         await self._expire_game("**時間制限でゲームが終わっちゃっ...たぁ！**\n「みんな、時間制限なんかやめよう！馬鹿らしいよ！」\n「おい！みんな見てみろよ！ラブアンドピース！（パッチギ）」\n-# 「アーイク、アァ、アァ、アァ…」\n## 「終わり！閉廷！以上！皆解散！」")
 
+    async def _sync_board_message(
+        self,
+        interaction: discord.Interaction | None,
+        embed: discord.Embed,
+        *,
+        target_seq: int | None = None,
+    ) -> bool:
+        """盤面メッセージをレート制限リトライ付きで安全に更新する。"""
+        async with self._edit_lock:
+            if target_seq is not None and target_seq < self._render_seq:
+                return True
+            if interaction is not None and interaction.response.is_done():
+                try:
+                    await retry_on_ratelimit(
+                        lambda: interaction.edit_original_response(
+                            embed=embed, view=self
+                        ),
+                        context="shinkei.edit_original_response",
+                    )
+                    return True
+                except (
+                    discord.NotFound,
+                    discord.Forbidden,
+                    discord.RateLimited,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                ):
+                    pass
+            if self._board_message is not None:
+                res = await safe_discord_call(
+                    lambda: self._board_message.edit(embed=embed, view=self),  # type: ignore[union-attr]
+                    context="shinkei.board_message.edit",
+                )
+                return res is not None
+            return False
+
     async def _expire_game(self, reason: str) -> None:
         async with self.game.lock:
             if self.game.is_finished or self.game.is_aborted:
@@ -370,14 +409,11 @@ class ShinkeiBoardView(discord.ui.View):
             self.game.is_aborted = True
             self.game.is_busy = False
             self._rebuild_buttons()
+            self._render_seq += 1
+            seq = self._render_seq
+            expire_embed = self.build_embed(reason)
             self.stop()
-            if self._board_message is not None:
-                try:
-                    await self._board_message.edit(
-                        embed=self.build_embed(reason), view=self
-                    )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                    pass
+        await self._sync_board_message(None, expire_embed, target_seq=seq)
 
     def _init_buttons(self) -> None:
         cols = self.game.difficulty.cols
@@ -437,7 +473,8 @@ class ShinkeiBoardView(discord.ui.View):
                 btn.emoji = None
                 btn.label = "⠀❓⠀"
                 btn.style = discord.ButtonStyle.secondary
-                btn.disabled = self.game.is_busy or ended
+                # is_busy 中もボタン自体は有効のままにし、通信失敗で全ボタン無効のまま詰むのを防ぐ
+                btn.disabled = ended
 
         if self._quit_button is not None:
             self._quit_button.disabled = ended
@@ -540,9 +577,16 @@ class ShinkeiBoardView(discord.ui.View):
         await interaction.response.send_message(msg, view=confirm_view, ephemeral=True)
 
     async def _safe_defer(self, interaction: discord.Interaction) -> None:
+        if interaction.response.is_done():
+            return
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (
+            discord.NotFound,
+            discord.RateLimited,
+            discord.HTTPException,
+            aiohttp.ClientError,
+        ):
             pass
 
     async def _handle_card_click(
@@ -550,9 +594,17 @@ class ShinkeiBoardView(discord.ui.View):
     ) -> None:
         if self._board_message is None and interaction.message is not None:
             self._board_message = interaction.message
+        # 3秒タイムアウト防止のためロック取得前に先行 defer する
+        await self._safe_defer(interaction)
+
+        action_kind = "noop"
+        action_embed: discord.Embed | None = None
+        ephemeral_notice: str | None = None
+        render_seq = 0
+        expected_epoch = 0
+
         async with self.game.lock:
             if self.game.is_finished or self.game.is_aborted or self.game.is_busy:
-                await self._safe_defer(interaction)
                 return
             if (
                 not self.game.is_multiplayer
@@ -562,136 +614,125 @@ class ShinkeiBoardView(discord.ui.View):
                 self.game.is_aborted = True
                 self.game.is_busy = False
                 self._rebuild_buttons()
+                self._render_seq += 1
+                render_seq = self._render_seq
+                action_embed = self.build_embed(
+                    "**時間制限でゲームが終わっちゃっ...たぁ！**\n「みんな、時間制限なんかやめよう！馬鹿らしいよ！」\n「おい！みんな見てみろよ！ラブアンドピース！（パッチギ）」\n-# 「アーイク、アァ、アァ、アァ…」\n## 「終わり！閉廷！以上！皆解散！」"
+                )
                 self.stop()
-                try:
-                    await interaction.response.edit_message(
-                        embed=self.build_embed("**時間制限でゲームが終わっちゃっ...たぁ！**\n「みんな、時間制限なんかやめよう！馬鹿らしいよ！」\n「おい！みんな見てみろよ！ラブアンドピース！（パッチギ）」\n-# 「アーイク、アァ、アァ、アァ…」\n## 「終わり！閉廷！以上！皆解散！」"),
-                        view=self,
-                    )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                    pass
-                return
-
-            if interaction.user.id != self.game.current_player_id:
-                try:
-                    await interaction.response.send_message(
-                        f"今は <@{self.game.current_player_id}> の手番だゾ。",
-                        ephemeral=True,
-                    )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                    pass
-                return
-
-            card = self.game.cards[card_index]
-            if card.is_center or card.matched_by is not None:
-                await self._safe_defer(interaction)
-                return
-
-            if self.game.first_pick is None:
-                self.game.first_pick = card_index
-                self._rebuild_buttons()
-                try:
-                    await interaction.response.edit_message(
-                        embed=self.build_embed("1枚目をめくったゾ。2枚目を選んでくれよな～頼むよ～"),
-                        view=self,
-                    )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                    self.game.first_pick = None
+                action_kind = "edit"
+            elif interaction.user.id != self.game.current_player_id:
+                ephemeral_notice = f"今は <@{self.game.current_player_id}> の手番だゾ。"
+                action_kind = "ephemeral"
+            else:
+                card = self.game.cards[card_index]
+                if card.is_center or card.matched_by is not None:
+                    return
+                if self.game.first_pick is None:
+                    self.game.first_pick = card_index
                     self._rebuild_buttons()
-                return
+                    self._render_seq += 1
+                    render_seq = self._render_seq
+                    action_embed = self.build_embed(
+                        "1枚目をめくったゾ。2枚目を選んでくれよな～頼むよ～"
+                    )
+                    action_kind = "edit"
+                elif card_index == self.game.first_pick:
+                    return
+                else:
+                    # 2枚目
+                    self.game.second_pick = card_index
+                    self.game.moves += 1
+                    first_card = self.game.cards[self.game.first_pick]
+                    second_card = card
 
-            if card_index == self.game.first_pick:
-                await self._safe_defer(interaction)
-                return
-
-            # 2枚目
-            self.game.second_pick = card_index
-            self.game.moves += 1
-            first_card = self.game.cards[self.game.first_pick]
-            second_card = card
-
-            if (
-                first_card.emoji is not None
-                and second_card.emoji is not None
-                and first_card.emoji.id == second_card.emoji.id
-            ):
-                # 一致！
-                first_card.matched_by = interaction.user.id
-                second_card.matched_by = interaction.user.id
-                self.game.scores[interaction.user.id] = (
-                    self.game.scores.get(interaction.user.id, 0) + 1
-                )
-                self.game.first_pick = None
-                self.game.second_pick = None
-                self._rebuild_buttons()
-                try:
-                    if self.game.is_finished:
-                        self.stop()
-                        elapsed = time.monotonic() - self.game.started_at
-                        forced = getattr(
-                            interaction.client, "debug_next_shinkei_result", None
+                    if (
+                        first_card.emoji is not None
+                        and second_card.emoji is not None
+                        and first_card.emoji.id == second_card.emoji.id
+                    ):
+                        # 一致！
+                        first_card.matched_by = interaction.user.id
+                        second_card.matched_by = interaction.user.id
+                        self.game.scores[interaction.user.id] = (
+                            self.game.scores.get(interaction.user.id, 0) + 1
                         )
-                        if forced is not None:
-                            interaction.client.debug_next_shinkei_result = None  # type: ignore[attr-defined]
-                            apply_forced_shinkei_moves(self.game, forced)
-                        storage = getattr(interaction.client, "storage", None)
-                        reward_note = (
-                            _apply_shinkei_clear_rewards(storage, self.game, elapsed)
-                            if isinstance(storage, ProxyStorage)
-                            else None
-                        )
-                        end_embed = self.build_embed(reward_note=reward_note)
-                        try:
-                            await interaction.response.edit_message(
-                                embed=end_embed, view=self
+                        self.game.first_pick = None
+                        self.game.second_pick = None
+                        self._rebuild_buttons()
+                        self._render_seq += 1
+                        render_seq = self._render_seq
+                        if self.game.is_finished:
+                            self.stop()
+                            elapsed = time.monotonic() - self.game.started_at
+                            forced = getattr(
+                                interaction.client, "debug_next_shinkei_result", None
                             )
-                        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                            if self._board_message is not None:
-                                try:
-                                    await self._board_message.edit(
-                                        embed=end_embed, view=self
-                                    )
-                                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                                    pass
+                            if forced is not None:
+                                interaction.client.debug_next_shinkei_result = None  # type: ignore[attr-defined]
+                                apply_forced_shinkei_moves(self.game, forced)
+                            storage = getattr(interaction.client, "storage", None)
+                            reward_note = (
+                                _apply_shinkei_clear_rewards(storage, self.game, elapsed)
+                                if isinstance(storage, ProxyStorage)
+                                else None
+                            )
+                            action_embed = self.build_embed(reward_note=reward_note)
+                        else:
+                            note = f"✨ <@{interaction.user.id}> が {first_card.emoji} を揃えたゾ！"
+                            if self.game.is_multiplayer:
+                                note += " 連続手番！"
+                            action_embed = self.build_embed(note)
+                        action_kind = "edit"
                     else:
-                        note = f"✨ <@{interaction.user.id}> が {first_card.emoji} を揃えたゾ！"
-                        if self.game.is_multiplayer:
-                            note += " 連続手番！"
-                        match_embed = self.build_embed(note)
-                        try:
-                            await interaction.response.edit_message(
-                                embed=match_embed, view=self
-                            )
-                        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                            if self._board_message is not None:
-                                try:
-                                    await self._board_message.edit(
-                                        embed=match_embed, view=self
-                                    )
-                                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                                    pass
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                    pass
+                        # 不一致：一定時間見せてから裏に戻す
+                        self.game.is_busy = True
+                        expected_epoch = self.game.turn_epoch
+                        self._rebuild_buttons()
+                        self._render_seq += 1
+                        render_seq = self._render_seq
+                        action_embed = self.build_embed(
+                            "❌ ハズレ！まもなく裏に戻るゾ。みとけよみとけよ～"
+                        )
+                        action_kind = "mismatch"
+
+        if action_kind == "noop":
+            return
+        if action_kind == "ephemeral" and ephemeral_notice is not None:
+            if interaction.response.is_done():
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        ephemeral_notice, ephemeral=True
+                    ),
+                    context="shinkei.wrong_turn_followup",
+                )
+            return
+
+        if action_embed is not None:
+            synced = await self._sync_board_message(
+                interaction, action_embed, target_seq=render_seq
+            )
+            if action_kind == "mismatch" and not synced:
+                # 公開表示に失敗した場合は即座にリセットして次の操作を受け付ける
+                async with self.game.lock:
+                    if (
+                        not self.game.is_aborted
+                        and not self.game.is_finished
+                        and self.game.is_busy
+                    ):
+                        self.game.first_pick = None
+                        self.game.second_pick = None
+                        self.game.is_busy = False
+                        self._rebuild_buttons()
                 return
 
-            # 不一致：一定時間見せてから裏に戻す
-            self.game.is_busy = True
-            expected_epoch = self.game.turn_epoch
-            self._rebuild_buttons()
-            try:
-                await interaction.response.edit_message(
-                    embed=self.build_embed("❌ ハズレ！まもなく裏に戻るゾ。みとけよみとけよ～"),
-                    view=self,
-                )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                self.game.is_busy = False
-                self.game.first_pick = None
-                self.game.second_pick = None
-                self._rebuild_buttons()
-                return
+        if action_kind != "mismatch":
+            return
 
         await asyncio.sleep(self.game.difficulty.reveal_seconds)
 
+        next_embed: discord.Embed | None = None
+        next_seq = 0
         async with self.game.lock:
             self.game.first_pick = None
             self.game.second_pick = None
@@ -715,6 +756,8 @@ class ShinkeiBoardView(discord.ui.View):
             if self.game.is_multiplayer and self.game.turn_epoch == expected_epoch:
                 self.game.advance_turn()
             self._rebuild_buttons()
+            self._render_seq += 1
+            next_seq = self._render_seq
             note = (
                 f"次は <@{self.game.current_player_id}> の手番です！"
                 if self.game.is_multiplayer
@@ -732,18 +775,11 @@ class ShinkeiBoardView(discord.ui.View):
                         + note
                     )
             next_embed = self.build_embed(note)
-            try:
-                await interaction.edit_original_response(
-                    embed=next_embed, view=self
-                )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                if self._board_message is not None:
-                    try:
-                        await self._board_message.edit(
-                            embed=next_embed, view=self
-                        )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                        pass
+
+        if next_embed is not None:
+            await self._sync_board_message(
+                interaction, next_embed, target_seq=next_seq
+            )
 
 
 class ShinkeiQuitConfirmView(discord.ui.View):

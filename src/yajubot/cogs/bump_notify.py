@@ -14,6 +14,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
+from yajubot.ratelimit import retry_on_ratelimit, safe_discord_call
 from yajubot.cogs.proxy import can_manage_bot
 from yajubot.storage import BumpNotifySettings, BumpReminderRecord
 
@@ -256,14 +257,11 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
     async def _send_notification(self, reminder: BumpReminderRecord) -> None:
         channel = self.bot.get_channel(reminder.channel_id)
         if channel is None:
-            try:
-                channel = await self.bot.fetch_channel(reminder.channel_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
-                logger.warning(
-                    "通知先チャンネル (%s) の取得に失敗しました: %s",
-                    reminder.channel_id,
-                    exc,
-                )
+            channel = await safe_discord_call(
+                lambda: self.bot.fetch_channel(reminder.channel_id),
+                context="bump_notify.fetch_channel",
+            )
+            if channel is None:
                 return
 
         if not hasattr(channel, "send"):
@@ -277,14 +275,10 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
         )
         mention = f"<@{reminder.user_id}> " if reminder.user_id else ""
         content = f"{mention}{label['message']}"
-        try:
-            await channel.send(content)
-        except (discord.Forbidden, discord.HTTPException) as exc:
-            logger.warning(
-                "Bump/Up 通知の送信に失敗しました (channel=%s): %s",
-                reminder.channel_id,
-                exc,
-            )
+        await safe_discord_call(
+            lambda: channel.send(content),  # type: ignore[union-attr]
+            context="bump_notify.send_notification",
+        )
 
     async def _handle_bot_message(self, message: discord.Message) -> None:
         if message.guild is None:

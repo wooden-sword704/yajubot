@@ -242,8 +242,9 @@ class BinjouCog(commands.Cog):
             if random.random() < NANJIA_REPLY_PROBABILITY:
                 try:
                     await message.reply("⚠️全く似ていません⚠️")
-                except (discord.Forbidden, discord.HTTPException):
-                    pass
+                except (discord.Forbidden, discord.HTTPException, discord.RateLimited) as exc:
+                    if is_ratelimited_error(exc):
+                        self._silence_and_clear(message.guild.id, extract_retry_after(exc))
             return
         if settings.binjou_probability <= 0.0:
             return

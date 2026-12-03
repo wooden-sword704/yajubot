@@ -16,6 +16,7 @@ from yajubot.cogs.binjou import (
     _BINJOU_WEBHOOK_CACHE,
     _get_or_create_binjou_webhook,
 )
+from yajubot.ratelimit import retry_on_ratelimit, safe_discord_call
 from yajubot.cogs.proxy import (
     REPLY1_EMOJI,
     REPLY2_EMOJI,
@@ -182,39 +183,45 @@ class TranslateCog(commands.Cog):
                         webhook_channel, bot_user.id
                     )
                     try:
-                        await webhook.send(
-                            content=output,
-                            thread=thread,
-                            allowed_mentions=discord.AllowedMentions.none(),
+                        await retry_on_ratelimit(
+                            lambda: webhook.send(
+                                content=output,
+                                thread=thread,
+                                allowed_mentions=discord.AllowedMentions.none(),
+                            ),
+                            context="translate.webhook_send",
                         )
                     except discord.NotFound:
                         _BINJOU_WEBHOOK_CACHE.pop(webhook_channel.id, None)
                         webhook = await _get_or_create_binjou_webhook(
                             webhook_channel, bot_user.id
                         )
-                        await webhook.send(
-                            content=output,
-                            thread=thread,
-                            allowed_mentions=discord.AllowedMentions.none(),
+                        await retry_on_ratelimit(
+                            lambda: webhook.send(
+                                content=output,
+                                thread=thread,
+                                allowed_mentions=discord.AllowedMentions.none(),
+                            ),
+                            context="translate.webhook_send_retry",
                         )
                 try:
                     await interaction.delete_original_response()
-                except discord.HTTPException:
+                except (discord.HTTPException, discord.RateLimited):
                     pass
                 return
-            except (discord.Forbidden, discord.HTTPException) as exc:
+            except (discord.Forbidden, discord.HTTPException, discord.RateLimited) as exc:
                 logger.warning(
                     "ガバガバ翻訳の Webhook 送信に失敗したため通常応答へフォールバックします: %s",
                     exc,
                 )
 
-        try:
-            await interaction.followup.send(
+        await safe_discord_call(
+            lambda: interaction.followup.send(
                 output,
                 allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except discord.HTTPException:
-            pass
+            ),
+            context="translate.followup_send",
+        )
 
     async def gabagaba_context_menu(
         self,

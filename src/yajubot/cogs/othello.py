@@ -13,6 +13,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
+from yajubot.ratelimit import safe_discord_call
 from yajubot.othello_engine import (
     BLACK,
     WHITE,
@@ -337,15 +338,15 @@ class OthelloBoardView(discord.ui.View):
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError) as exc:
                 logger.warning("オセロ盤面の更新に失敗したゾ: %s", exc)
                 if self._board_message is not None:
-                    try:
-                        retry_file = discord.File(
-                            io.BytesIO(png_bytes), filename="othello.png"
-                        )
-                        await self._board_message.edit(
+                    retry_file = discord.File(
+                        io.BytesIO(png_bytes), filename="othello.png"
+                    )
+                    await safe_discord_call(
+                        lambda: self._board_message.edit(  # type: ignore[union-attr]
                             embed=embed, attachments=[retry_file], view=view_arg
-                        )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                        pass
+                        ),
+                        context="othello.board_edit",
+                    )
 
     async def _on_forfeit(self, interaction: discord.Interaction) -> None:
         try:

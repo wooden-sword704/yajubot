@@ -8,6 +8,7 @@ import discord
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
+from yajubot.ratelimit import retry_on_ratelimit, safe_discord_call
 
 logger = logging.getLogger(__name__)
 
@@ -36,7 +37,12 @@ class VcCameraGuardCog(commands.Cog):
             return
 
         try:
-            await member.move_to(None, reason="VCでカメラがオンになったため自動切断")
+            await retry_on_ratelimit(
+                lambda: member.move_to(
+                    None, reason="VCでカメラがオンになったため自動切断"
+                ),
+                context="vc_camera_guard.move_to",
+            )
         except discord.Forbidden:
             logger.warning(
                 "VC からの切断権限（メンバーを移動）がありません: guild=%s user=%s",
@@ -44,16 +50,16 @@ class VcCameraGuardCog(commands.Cog):
                 member.id,
             )
             return
-        except discord.HTTPException as exc:
+        except (discord.HTTPException, discord.RateLimited) as exc:
             logger.warning("VC からの切断に失敗しました: %s", exc)
             return
 
-        try:
-            await vc.send(
+        await safe_discord_call(
+            lambda: vc.send(
                 f"{member.mention} カメラをオンにしたため、VCから切断したゾ！（カメラはオフにしてから入り直してくれよな～）"
-            )
-        except (discord.Forbidden, discord.HTTPException) as exc:
-            logger.warning("VC チャットへの警告送信に失敗しました: %s", exc)
+            ),
+            context="vc_camera_guard.vc_send",
+        )
 
 
 async def setup(bot: YajuBot) -> None:

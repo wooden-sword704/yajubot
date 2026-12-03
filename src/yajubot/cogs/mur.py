@@ -17,6 +17,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
+from yajubot.ratelimit import retry_on_ratelimit, safe_discord_call
 from yajubot.cogs.proxy import REPLY1_EMOJI, REPLY2_EMOJI
 from yajubot.storage import JST
 
@@ -292,27 +293,33 @@ class MurCog(commands.Cog):
             try:
                 webhook = await _get_or_create_mur_webhook(webhook_channel, self.bot)
                 try:
-                    await webhook.send(
-                        content=output,
-                        username=MUR_WEBHOOK_NAME,
-                        thread=thread,
-                        allowed_mentions=discord.AllowedMentions.none(),
+                    await retry_on_ratelimit(
+                        lambda: webhook.send(
+                            content=output,
+                            username=MUR_WEBHOOK_NAME,
+                            thread=thread,
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        ),
+                        context="mur.webhook_send",
                     )
                 except discord.NotFound:
                     _MUR_WEBHOOK_CACHE.pop(webhook_channel.id, None)
                     webhook = await _get_or_create_mur_webhook(webhook_channel, self.bot)
-                    await webhook.send(
-                        content=output,
-                        username=MUR_WEBHOOK_NAME,
-                        thread=thread,
-                        allowed_mentions=discord.AllowedMentions.none(),
+                    await retry_on_ratelimit(
+                        lambda: webhook.send(
+                            content=output,
+                            username=MUR_WEBHOOK_NAME,
+                            thread=thread,
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        ),
+                        context="mur.webhook_send_retry",
                     )
                 try:
                     await interaction.delete_original_response()
-                except discord.HTTPException:
+                except (discord.HTTPException, discord.RateLimited):
                     pass
                 return
-            except (discord.Forbidden, discord.HTTPException) as exc:
+            except (discord.Forbidden, discord.HTTPException, discord.RateLimited) as exc:
                 logger.warning(
                     "MURはん Webhook 送信に失敗したため通常応答へフォールバックします: %s",
                     exc,

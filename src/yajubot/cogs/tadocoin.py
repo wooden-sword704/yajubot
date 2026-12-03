@@ -17,6 +17,7 @@ from discord.ext import commands, tasks
 
 from yajubot.bot import YajuBot
 from yajubot.cogs.roles import inspect_self_role
+from yajubot.ratelimit import safe_discord_call
 from yajubot.storage import JST
 
 _SUB_ROLE_USER_LOCKS: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = (
@@ -534,67 +535,82 @@ class TadocoinCog(commands.Cog):
 
         try:
             # 演出 1: 全リール回転開始
-            await interaction.edit_original_response(
-                embed=build_slot_spin_embed(
-                    interaction.user,
-                    bet,
-                    _spin_emoji(),
-                    _spin_emoji(),
-                    _spin_emoji(),
-                    "イキますよ〜イクイク",
-                )
+            await safe_discord_call(
+                lambda: interaction.edit_original_response(
+                    embed=build_slot_spin_embed(
+                        interaction.user,
+                        bet,
+                        _spin_emoji(),
+                        _spin_emoji(),
+                        _spin_emoji(),
+                        "イキますよ〜イクイク",
+                    )
+                ),
+                context="tadocoin.slot_1",
             )
 
             await asyncio.sleep(0.85)
             # 演出 2: 第1リール停止
-            await interaction.edit_original_response(
-                embed=build_slot_spin_embed(
-                    interaction.user,
-                    bet,
-                    r1,
-                    _spin_emoji(),
-                    _spin_emoji(),
-                    "いいよ、来いよ！",
-                )
+            await safe_discord_call(
+                lambda: interaction.edit_original_response(
+                    embed=build_slot_spin_embed(
+                        interaction.user,
+                        bet,
+                        r1,
+                        _spin_emoji(),
+                        _spin_emoji(),
+                        "いいよ、来いよ！",
+                    )
+                ),
+                context="tadocoin.slot_2",
             )
 
             await asyncio.sleep(0.85)
             # 演出 3: 第2リール停止（同じ絵柄ならリーチ演出！）
             if r1 == r2:
-                await interaction.edit_original_response(
-                    embed=build_slot_spin_embed(
-                        interaction.user,
-                        bet,
-                        r1,
-                        r2,
-                        "⚡",
-                        "アーイキソ",
-                        color=discord.Color.orange(),
-                    )
+                await safe_discord_call(
+                    lambda: interaction.edit_original_response(
+                        embed=build_slot_spin_embed(
+                            interaction.user,
+                            bet,
+                            r1,
+                            r2,
+                            "⚡",
+                            "アーイキソ",
+                            color=discord.Color.orange(),
+                        )
+                    ),
+                    context="tadocoin.slot_3_reach",
                 )
                 await asyncio.sleep(1.35)
             else:
-                await interaction.edit_original_response(
-                    embed=build_slot_spin_embed(
-                        interaction.user,
-                        bet,
-                        r1,
-                        r2,
-                        _spin_emoji(),
-                        "出…出ますよ…",
-                    )
+                await safe_discord_call(
+                    lambda: interaction.edit_original_response(
+                        embed=build_slot_spin_embed(
+                            interaction.user,
+                            bet,
+                            r1,
+                            r2,
+                            _spin_emoji(),
+                            "出…出ますよ…",
+                        )
+                    ),
+                    context="tadocoin.slot_3",
                 )
                 await asyncio.sleep(0.75)
 
             # 演出 4: 最終結果表示
-            await interaction.edit_original_response(
-                embed=build_slot_result_embed(
-                    interaction.user,
-                    bet,
-                    outcome,
-                    new_balance,
-                    symbols[0],
-                )
+            await safe_discord_call(
+                lambda: interaction.edit_original_response(
+                    embed=build_slot_result_embed(
+                        interaction.user,
+                        bet,
+                        outcome,
+                        new_balance,
+                        symbols[0],
+                    )
+                ),
+                context="tadocoin.slot_result",
             )
         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
             pass
@@ -745,17 +761,22 @@ async def _send_sub_dm(
     if target is None:
         target = bot.get_user(user_id)
     if target is None:
-        try:
-            target = await bot.fetch_user(user_id)
-        except (discord.NotFound, discord.HTTPException):
+        target = await safe_discord_call(
+            lambda: bot.fetch_user(user_id),
+            context="tadocoin.fetch_user",
+        )
+        if target is None:
             return
-    try:
-        if view is not None:
-            await target.send(embed=embed, view=view)
-        else:
-            await target.send(embed=embed)
-    except (discord.Forbidden, discord.HTTPException):
-        pass
+    if view is not None:
+        await safe_discord_call(
+            lambda: target.send(embed=embed, view=view),  # type: ignore[union-attr]
+            context="tadocoin.sub_dm",
+        )
+    else:
+        await safe_discord_call(
+            lambda: target.send(embed=embed),  # type: ignore[union-attr]
+            context="tadocoin.sub_dm",
+        )
 
 
 async def process_sub_role_billing(

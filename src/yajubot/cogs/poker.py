@@ -13,6 +13,7 @@ from discord.ext import commands
 
 from yajubot.bot import YajuBot
 from yajubot.poker_engine import PokerTable, evaluate_best_hand
+from yajubot.ratelimit import safe_discord_call
 
 logger = logging.getLogger(__name__)
 
@@ -529,10 +530,10 @@ class PokerTableView(discord.ui.View):
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError) as exc:
                 logger.warning("ポーカー盤面の更新に失敗したゾ: %s", exc)
                 if self._board_message is not None:
-                    try:
-                        await self._board_message.edit(embed=embed, view=view_arg)
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                        pass
+                    await safe_discord_call(
+                        lambda: self._board_message.edit(embed=embed, view=view_arg),  # type: ignore[union-attr]
+                        context="poker.board_edit",
+                    )
 
     async def _on_check_or_call(self, interaction: discord.Interaction) -> None:
         await self.handle_player_action(interaction, "check_or_call")
@@ -628,10 +629,10 @@ class PokerTableView(discord.ui.View):
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError) as exc:
                 logger.warning("ポーカー盤面の更新に失敗したゾ: %s", exc)
                 if self._board_message is not None:
-                    try:
-                        await self._board_message.edit(embed=embed, view=view_arg)
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                        pass
+                    await safe_discord_call(
+                        lambda: self._board_message.edit(embed=embed, view=view_arg),  # type: ignore[union-attr]
+                        context="poker.board_edit",
+                    )
 
     async def _on_cashout_leave(self, interaction: discord.Interaction) -> None:
         async with self.lock:
@@ -670,10 +671,10 @@ class PokerTableView(discord.ui.View):
                 await interaction.response.edit_message(embed=embed, view=view_arg)
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
                 if self._board_message is not None:
-                    try:
-                        await self._board_message.edit(embed=embed, view=view_arg)
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                        pass
+                    await safe_discord_call(
+                        lambda: self._board_message.edit(embed=embed, view=view_arg),  # type: ignore[union-attr]
+                        context="poker.board_edit",
+                    )
 
         unit = "タドコイン" if self.is_real_tadocoin else "練習チップ"
         try:
