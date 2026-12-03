@@ -123,6 +123,14 @@ def detect_bump_or_up_command(
         command_type = "up"
         if not settings.up_enabled:
             return None
+    elif author_id == settings.dicoall_bot_id:
+        command_type = "dicoall"
+        if not settings.dicoall_enabled:
+            return None
+    elif author_id == settings.dcafe_bot_id:
+        command_type = "dcafe"
+        if not settings.dcafe_enabled:
+            return None
     elif is_self_debug:
         command_type = "bump"
         if not settings.bump_enabled:
@@ -305,7 +313,7 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             allowed_mentions = discord.AllowedMentions.none()
 
         embed = discord.Embed(
-            title=f"🔔 {label['title']} 通知",
+            title=f"🔔 {label['title']} bumpしてみろよみろよ！",
             description=label["message"],
             color=discord.Color.green(),
         )
@@ -346,11 +354,13 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
         command_type, user_id = detected
         self._processed_message_ids.append(message.id)
 
-        delay_minutes = (
-            settings.bump_delay_minutes
-            if command_type == "bump"
-            else settings.up_delay_minutes
-        )
+        delay_map = {
+            "bump": settings.bump_delay_minutes,
+            "up": settings.up_delay_minutes,
+            "dicoall": settings.dicoall_delay_minutes,
+            "dcafe": settings.dcafe_delay_minutes,
+        }
+        delay_minutes = delay_map.get(command_type, settings.up_delay_minutes)
         target_channel_id = settings.channel_id or message.channel.id
         now_ts = time.time()
         notify_at = now_ts + delay_minutes * 60
@@ -397,7 +407,7 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
                 except (discord.NotFound, discord.HTTPException):
                     actor = None
 
-        user_name = actor.display_name if actor is not None else "みんな"
+        user_name = actor.display_name if actor is not None else "Unknown User"
         mention_text = f"<@{user_id}>" if user_id > 0 else None
         allowed_mentions = (
             discord.AllowedMentions(

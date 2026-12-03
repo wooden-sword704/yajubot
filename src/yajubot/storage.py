@@ -33,8 +33,12 @@ _SQLITE_INT64_MAX = (1 << 63) - 1
 
 DEFAULT_DISBOARD_BOT_ID: int = 302050872383242240
 DEFAULT_DISSOKU_BOT_ID: int = 761562078095867916
+DEFAULT_DICOALL_BOT_ID: int = 903541413298450462
+DEFAULT_DCAFE_BOT_ID: int = 850493201064132608
 DEFAULT_BUMP_DELAY_MINUTES: int = 120
 DEFAULT_UP_DELAY_MINUTES: int = 60
+DEFAULT_DICOALL_DELAY_MINUTES: int = 60
+DEFAULT_DCAFE_DELAY_MINUTES: int = 60
 _UNSET: object = object()
 
 
@@ -175,6 +179,12 @@ class BumpNotifySettings:
     up_delay_minutes: int = DEFAULT_UP_DELAY_MINUTES
     bump_bot_id: int = DEFAULT_DISBOARD_BOT_ID
     up_bot_id: int = DEFAULT_DISSOKU_BOT_ID
+    dicoall_enabled: bool = True
+    dcafe_enabled: bool = True
+    dicoall_delay_minutes: int = DEFAULT_DICOALL_DELAY_MINUTES
+    dcafe_delay_minutes: int = DEFAULT_DCAFE_DELAY_MINUTES
+    dicoall_bot_id: int = DEFAULT_DICOALL_BOT_ID
+    dcafe_bot_id: int = DEFAULT_DCAFE_BOT_ID
 
 
 @dataclass(frozen=True, slots=True)
@@ -538,7 +548,13 @@ class ProxyStorage:
                     bump_delay_minutes INTEGER NOT NULL DEFAULT {DEFAULT_BUMP_DELAY_MINUTES},
                     up_delay_minutes INTEGER NOT NULL DEFAULT {DEFAULT_UP_DELAY_MINUTES},
                     bump_bot_id INTEGER NOT NULL DEFAULT {DEFAULT_DISBOARD_BOT_ID},
-                    up_bot_id INTEGER NOT NULL DEFAULT {DEFAULT_DISSOKU_BOT_ID}
+                    up_bot_id INTEGER NOT NULL DEFAULT {DEFAULT_DISSOKU_BOT_ID},
+                    dicoall_enabled INTEGER NOT NULL DEFAULT 1,
+                    dcafe_enabled INTEGER NOT NULL DEFAULT 1,
+                    dicoall_delay_minutes INTEGER NOT NULL DEFAULT {DEFAULT_DICOALL_DELAY_MINUTES},
+                    dcafe_delay_minutes INTEGER NOT NULL DEFAULT {DEFAULT_DCAFE_DELAY_MINUTES},
+                    dicoall_bot_id INTEGER NOT NULL DEFAULT {DEFAULT_DICOALL_BOT_ID},
+                    dcafe_bot_id INTEGER NOT NULL DEFAULT {DEFAULT_DCAFE_BOT_ID}
                 );
                 """
             )
@@ -550,6 +566,18 @@ class ProxyStorage:
                 cur.execute(
                     "ALTER TABLE bump_notify_settings ADD COLUMN role_id INTEGER;"
                 )
+            for col_name, col_def in (
+                ("dicoall_enabled", "INTEGER NOT NULL DEFAULT 1"),
+                ("dcafe_enabled", "INTEGER NOT NULL DEFAULT 1"),
+                ("dicoall_delay_minutes", f"INTEGER NOT NULL DEFAULT {DEFAULT_DICOALL_DELAY_MINUTES}"),
+                ("dcafe_delay_minutes", f"INTEGER NOT NULL DEFAULT {DEFAULT_DCAFE_DELAY_MINUTES}"),
+                ("dicoall_bot_id", f"INTEGER NOT NULL DEFAULT {DEFAULT_DICOALL_BOT_ID}"),
+                ("dcafe_bot_id", f"INTEGER NOT NULL DEFAULT {DEFAULT_DCAFE_BOT_ID}"),
+            ):
+                if col_name not in bump_cols:
+                    cur.execute(
+                        f"ALTER TABLE bump_notify_settings ADD COLUMN {col_name} {col_def};"
+                    )
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS bump_reminders (
@@ -2103,7 +2131,10 @@ class ProxyStorage:
         row = self._conn.execute(
             """
             SELECT guild_id, channel_id, role_id, bump_enabled, up_enabled,
-                   bump_delay_minutes, up_delay_minutes, bump_bot_id, up_bot_id
+                   bump_delay_minutes, up_delay_minutes, bump_bot_id, up_bot_id,
+                   dicoall_enabled, dcafe_enabled,
+                   dicoall_delay_minutes, dcafe_delay_minutes,
+                   dicoall_bot_id, dcafe_bot_id
             FROM bump_notify_settings
             WHERE guild_id = ?
             """,
@@ -2122,6 +2153,12 @@ class ProxyStorage:
                 up_delay_minutes=max(1, int(row["up_delay_minutes"])),
                 bump_bot_id=int(row["bump_bot_id"]),
                 up_bot_id=int(row["up_bot_id"]),
+                dicoall_enabled=bool(row["dicoall_enabled"]),
+                dcafe_enabled=bool(row["dcafe_enabled"]),
+                dicoall_delay_minutes=max(1, int(row["dicoall_delay_minutes"])),
+                dcafe_delay_minutes=max(1, int(row["dcafe_delay_minutes"])),
+                dicoall_bot_id=int(row["dicoall_bot_id"]),
+                dcafe_bot_id=int(row["dcafe_bot_id"]),
             )
         if len(self._bump_settings_cache) >= 2000:
             self._bump_settings_cache.clear()
@@ -2140,6 +2177,12 @@ class ProxyStorage:
         up_delay_minutes: int | None = None,
         bump_bot_id: int | None = None,
         up_bot_id: int | None = None,
+        dicoall_enabled: bool | None = None,
+        dcafe_enabled: bool | None = None,
+        dicoall_delay_minutes: int | None = None,
+        dcafe_delay_minutes: int | None = None,
+        dicoall_bot_id: int | None = None,
+        dcafe_bot_id: int | None = None,
     ) -> BumpNotifySettings:
         with self._lock:
             with self._immediate_tx_locked():
@@ -2174,14 +2217,39 @@ class ProxyStorage:
                     current.bump_bot_id if bump_bot_id is None else int(bump_bot_id)
                 )
                 next_up_bot = current.up_bot_id if up_bot_id is None else int(up_bot_id)
+                next_dicoall_enabled = (
+                    current.dicoall_enabled if dicoall_enabled is None else bool(dicoall_enabled)
+                )
+                next_dcafe_enabled = (
+                    current.dcafe_enabled if dcafe_enabled is None else bool(dcafe_enabled)
+                )
+                next_dicoall_delay = (
+                    current.dicoall_delay_minutes
+                    if dicoall_delay_minutes is None
+                    else max(1, int(dicoall_delay_minutes))
+                )
+                next_dcafe_delay = (
+                    current.dcafe_delay_minutes
+                    if dcafe_delay_minutes is None
+                    else max(1, int(dcafe_delay_minutes))
+                )
+                next_dicoall_bot = (
+                    current.dicoall_bot_id if dicoall_bot_id is None else int(dicoall_bot_id)
+                )
+                next_dcafe_bot = (
+                    current.dcafe_bot_id if dcafe_bot_id is None else int(dcafe_bot_id)
+                )
 
                 self._conn.execute(
                     """
                     INSERT INTO bump_notify_settings (
                         guild_id, channel_id, role_id, bump_enabled, up_enabled,
-                        bump_delay_minutes, up_delay_minutes, bump_bot_id, up_bot_id
+                        bump_delay_minutes, up_delay_minutes, bump_bot_id, up_bot_id,
+                        dicoall_enabled, dcafe_enabled,
+                        dicoall_delay_minutes, dcafe_delay_minutes,
+                        dicoall_bot_id, dcafe_bot_id
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(guild_id) DO UPDATE SET
                         channel_id = excluded.channel_id,
                         role_id = excluded.role_id,
@@ -2190,7 +2258,13 @@ class ProxyStorage:
                         bump_delay_minutes = excluded.bump_delay_minutes,
                         up_delay_minutes = excluded.up_delay_minutes,
                         bump_bot_id = excluded.bump_bot_id,
-                        up_bot_id = excluded.up_bot_id
+                        up_bot_id = excluded.up_bot_id,
+                        dicoall_enabled = excluded.dicoall_enabled,
+                        dcafe_enabled = excluded.dcafe_enabled,
+                        dicoall_delay_minutes = excluded.dicoall_delay_minutes,
+                        dcafe_delay_minutes = excluded.dcafe_delay_minutes,
+                        dicoall_bot_id = excluded.dicoall_bot_id,
+                        dcafe_bot_id = excluded.dcafe_bot_id
                     """,
                     (
                         guild_id,
@@ -2202,6 +2276,12 @@ class ProxyStorage:
                         next_up_delay,
                         next_bump_bot,
                         next_up_bot,
+                        int(next_dicoall_enabled),
+                        int(next_dcafe_enabled),
+                        next_dicoall_delay,
+                        next_dcafe_delay,
+                        next_dicoall_bot,
+                        next_dcafe_bot,
                     ),
                 )
             self._bump_settings_cache.pop(guild_id, None)

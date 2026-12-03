@@ -331,7 +331,12 @@ def build_leaderboard_embed(
         lines = []
         for idx, (uid, best_sec, cmd_type, rta_count) in enumerate(rows, start=1):
             prefix = medals[idx - 1] if idx <= 3 else f"**{idx}.**"
-            cmd_label = "/bump" if cmd_type == "bump" else "/up"
+            cmd_label = {
+                "bump": "/bump",
+                "up": "/up",
+                "dicoall": "Dicoall",
+                "dcafe": "Dcafe",
+            }.get(cmd_type, cmd_type)
             lines.append(
                 f"{prefix} <@{uid}> — **{best_sec:.2f}秒**（`{cmd_label}` / {rta_count}回）"
             )
@@ -340,7 +345,12 @@ def build_leaderboard_embed(
             my_rank = bot.storage.get_bump_rta_user_rank(guild.id, user_id)
             if my_rank is not None:
                 r, best_sec, cmd_type, rta_count = my_rank
-                cmd_label = "/bump" if cmd_type == "bump" else "/up"
+                cmd_label = {
+                "bump": "/bump",
+                "up": "/up",
+                "dicoall": "Dicoall",
+                "dcafe": "Dcafe",
+            }.get(cmd_type, cmd_type)
                 embed.add_field(
                     name="あなたの順位",
                     value=f"**{r}位** — **{best_sec:.2f}秒**（`{cmd_label}` / {rta_count}回）",

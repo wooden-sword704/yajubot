@@ -1395,10 +1395,17 @@ def build_bump_notify_setting_embed(
     )
     bump_state = "✅ 有効" if settings.bump_enabled else "⛔ 無効"
     up_state = "✅ 有効" if settings.up_enabled else "⛔ 無効"
+    dicoall_state = "✅ 有効" if settings.dicoall_enabled else "⛔ 無効"
+    dcafe_state = "✅ 有効" if settings.dcafe_enabled else "⛔ 無効"
 
     reminders = {r.command_type: r for r in bot.storage.list_bump_reminders(guild_id)}
     next_lines: list[str] = []
-    for cmd_type, label in (("bump", "/bump"), ("up", "/up")):
+    for cmd_type, label in (
+        ("bump", "/bump"),
+        ("up", "/up"),
+        ("dicoall", "Dicoall"),
+        ("dcafe", "Dcafe"),
+    ):
         rec = reminders.get(cmd_type)
         if rec is not None:
             next_lines.append(f"• {label}: <t:{int(rec.notify_at)}:R> (<#{rec.channel_id}>)")
@@ -1407,7 +1414,7 @@ def build_bump_notify_setting_embed(
 
     embed = discord.Embed(
         title="🔔 Bump/Up 通知設定",
-        description="Bump/Up 通知のチャンネル・ロール・タイマー・監視対象 Bot ID を設定できます。",
+        description="DISBOARD・ディス速・Dicoall・Dcafe の通知チャンネル・ロール・タイマー・Bot ID を設定できます。",
         color=discord.Color.green(),
     )
     embed.add_field(name="通知チャンネル", value=ch_text, inline=True)
@@ -1420,6 +1427,16 @@ def build_bump_notify_setting_embed(
     embed.add_field(
         name="ディス速 (/up)",
         value=f"{up_state} / {settings.up_delay_minutes}分 / Bot: `{settings.up_bot_id}`",
+        inline=False,
+    )
+    embed.add_field(
+        name="Dicoall (/up)",
+        value=f"{dicoall_state} / {settings.dicoall_delay_minutes}分 / Bot: `{settings.dicoall_bot_id}`",
+        inline=False,
+    )
+    embed.add_field(
+        name="Dcafe (/up)",
+        value=f"{dcafe_state} / {settings.dcafe_delay_minutes}分 / Bot: `{settings.dcafe_bot_id}`",
         inline=False,
     )
     embed.add_field(name="次回通知予定", value="\n".join(next_lines), inline=False)
@@ -1503,6 +1520,90 @@ class BumpTimerBotModal(discord.ui.Modal, title="タイマー・Bot ID 設定"):
             up_delay_minutes=up_delay,
             bump_bot_id=bump_bot_id,
             up_bot_id=up_bot_id,
+        )
+        await interaction.response.edit_message(
+            embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
+            view=BumpNotifySettingView(self.bot, self.guild_id),
+        )
+
+
+class BumpDicoallDcafeModal(discord.ui.Modal, title="Dicoall・Dcafe 設定"):
+    """Dicoall/Dcafe の待機時間（分）および監視対象 Bot ID を設定するモーダル。"""
+
+    def __init__(
+        self, bot: YajuBot, guild_id: int, settings: BumpNotifySettings
+    ) -> None:
+        super().__init__(timeout=300)
+        self.bot = bot
+        self.guild_id = guild_id
+
+        self.dicoall_delay_input = discord.ui.TextInput(
+            label="Dicoall 待機時間（分: 1〜1440）",
+            default=str(settings.dicoall_delay_minutes),
+            required=True,
+            max_length=4,
+        )
+        self.dcafe_delay_input = discord.ui.TextInput(
+            label="Dcafe 待機時間（分: 1〜1440）",
+            default=str(settings.dcafe_delay_minutes),
+            required=True,
+            max_length=4,
+        )
+        self.dicoall_bot_input = discord.ui.TextInput(
+            label="Dicoall Bot ID",
+            default=str(settings.dicoall_bot_id),
+            required=True,
+            max_length=20,
+        )
+        self.dcafe_bot_input = discord.ui.TextInput(
+            label="Dcafe Bot ID",
+            default=str(settings.dcafe_bot_id),
+            required=True,
+            max_length=20,
+        )
+        self.add_item(self.dicoall_delay_input)
+        self.add_item(self.dcafe_delay_input)
+        self.add_item(self.dicoall_bot_input)
+        self.add_item(self.dcafe_bot_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+
+        try:
+            dicoall_delay = int(self.dicoall_delay_input.value.strip())
+            dcafe_delay = int(self.dcafe_delay_input.value.strip())
+            if not (1 <= dicoall_delay <= 1440 and 1 <= dcafe_delay <= 1440):
+                raise ValueError
+        except ValueError:
+            await interaction.response.send_message(
+                "待機時間は 1〜1440 の整数（分）で指定してください。", ephemeral=True
+            )
+            return
+
+        max_i64 = (1 << 63) - 1
+        raw_dicoall_bot = self.dicoall_bot_input.value.strip()
+        raw_dcafe_bot = self.dcafe_bot_input.value.strip()
+        if not (raw_dicoall_bot.isdigit() and raw_dcafe_bot.isdigit()):
+            await interaction.response.send_message(
+                "Bot ID は正の整数で指定してください。", ephemeral=True
+            )
+            return
+        dicoall_bot_id = int(raw_dicoall_bot)
+        dcafe_bot_id = int(raw_dcafe_bot)
+        if not (0 < dicoall_bot_id <= max_i64 and 0 < dcafe_bot_id <= max_i64):
+            await interaction.response.send_message(
+                "Bot ID は 64bit 整数範囲内で指定してください。", ephemeral=True
+            )
+            return
+
+        settings = self.bot.storage.update_bump_notify_settings(
+            self.guild_id,
+            dicoall_delay_minutes=dicoall_delay,
+            dcafe_delay_minutes=dcafe_delay,
+            dicoall_bot_id=dicoall_bot_id,
+            dcafe_bot_id=dcafe_bot_id,
         )
         await interaction.response.edit_message(
             embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
@@ -1612,7 +1713,45 @@ class BumpNotifySettingView(discord.ui.View):
             view=self,
         )
 
-    @discord.ui.button(label="タイマー・Bot ID 設定", style=discord.ButtonStyle.secondary, row=2)
+    @discord.ui.button(label="Dicoall ON/OFF", style=discord.ButtonStyle.secondary, row=2)
+    async def toggle_dicoall_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        current = self.bot.storage.get_bump_notify_settings(self.guild_id)
+        next_enabled = not current.dicoall_enabled
+        settings = self.bot.storage.update_bump_notify_settings(
+            self.guild_id, dicoall_enabled=next_enabled
+        )
+        if not next_enabled:
+            self._cancel_reminder_if_loaded("dicoall")
+        await interaction.response.edit_message(
+            embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
+            view=self,
+        )
+
+    @discord.ui.button(label="Dcafe ON/OFF", style=discord.ButtonStyle.secondary, row=2)
+    async def toggle_dcafe_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        current = self.bot.storage.get_bump_notify_settings(self.guild_id)
+        next_enabled = not current.dcafe_enabled
+        settings = self.bot.storage.update_bump_notify_settings(
+            self.guild_id, dcafe_enabled=next_enabled
+        )
+        if not next_enabled:
+            self._cancel_reminder_if_loaded("dcafe")
+        await interaction.response.edit_message(
+            embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
+            view=self,
+        )
+
+    @discord.ui.button(label="Bump/Up 設定", style=discord.ButtonStyle.secondary, row=3)
     async def timer_bot_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
@@ -1624,15 +1763,27 @@ class BumpNotifySettingView(discord.ui.View):
             BumpTimerBotModal(self.bot, self.guild_id, settings)
         )
 
-    @discord.ui.button(label="通知予定をクリア", style=discord.ButtonStyle.danger, row=2)
+    @discord.ui.button(label="Dicoall/Dcafe 設定", style=discord.ButtonStyle.secondary, row=3)
+    async def dicoall_dcafe_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        settings = self.bot.storage.get_bump_notify_settings(self.guild_id)
+        await interaction.response.send_modal(
+            BumpDicoallDcafeModal(self.bot, self.guild_id, settings)
+        )
+
+    @discord.ui.button(label="通知予定をクリア", style=discord.ButtonStyle.danger, row=3)
     async def clear_reminders_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        self._cancel_reminder_if_loaded("bump")
-        self._cancel_reminder_if_loaded("up")
+        for cmd_type in ("bump", "up", "dicoall", "dcafe"):
+            self._cancel_reminder_if_loaded(cmd_type)
         settings = self.bot.storage.get_bump_notify_settings(self.guild_id)
         await interaction.response.edit_message(
             embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
