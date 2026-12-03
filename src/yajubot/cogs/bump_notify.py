@@ -381,8 +381,23 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
 
         # 感謝メッセージ送信
         cmd_upper = "BUMP" if command_type == "bump" else "UP"
-        member = message.guild.get_member(user_id) if user_id > 0 else None
-        user_name = member.display_name if member is not None else "みんな"
+        actor: discord.abc.User | None = (
+            message.guild.get_member(user_id) if user_id > 0 else None
+        )
+        if actor is None and user_id > 0:
+            meta = getattr(message, "interaction_metadata", None)
+            inter = getattr(message, "interaction", None)
+            actor = getattr(meta, "user", None) or getattr(inter, "user", None)
+        if actor is None and user_id > 0:
+            try:
+                actor = await message.guild.fetch_member(user_id)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                try:
+                    actor = await self.bot.fetch_user(user_id)
+                except (discord.NotFound, discord.HTTPException):
+                    actor = None
+
+        user_name = actor.display_name if actor is not None else "みんな"
         mention_text = f"<@{user_id}>" if user_id > 0 else None
         allowed_mentions = (
             discord.AllowedMentions(
@@ -399,8 +414,8 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             description="サーバーがさらに成長するゾ～",
             color=discord.Color.blurple(),
         )
-        if member is not None:
-            thanks_embed.set_thumbnail(url=member.display_avatar.url)
+        if actor is not None:
+            thanks_embed.set_thumbnail(url=actor.display_avatar.url)
 
         if rta_seconds is not None:
             rta_text = (
