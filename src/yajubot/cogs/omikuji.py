@@ -198,7 +198,7 @@ class OmikujiCog(commands.Cog):
 
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             return
 
         today_jst = get_today_jst_str()
@@ -217,7 +217,7 @@ class OmikujiCog(commands.Cog):
                     result_name, drawn_at = existing
                     try:
                         await interaction.delete_original_response()
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                         pass
                     try:
                         await interaction.followup.send(
@@ -225,7 +225,7 @@ class OmikujiCog(commands.Cog):
                             "また明日（0:00 JST 以降）に引いてくれよな～頼むよ～",
                             ephemeral=True,
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                         pass
                     return
 
@@ -255,7 +255,7 @@ class OmikujiCog(commands.Cog):
                     )
                 else:
                     await interaction.edit_original_response(embed=embed)
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                 pass
 
 

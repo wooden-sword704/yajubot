@@ -1091,20 +1091,16 @@ class RouletteCog(commands.Cog):
             if not isinstance(channel, (discord.TextChannel, discord.Thread)):
                 return
             candidates = self.bot.storage.list_roulette_candidates(roulette_id)
-            msg = await safe_discord_call(
-                lambda: channel.fetch_message(roulette.message_id),
-                context="roulette.fetch_message",
-            )
-            if msg is not None:
-                await safe_discord_call(
-                    lambda: msg.edit(
-                        embed=build_roulette_embed(roulette, candidates),
-                        view=build_roulette_public_view(
-                            roulette.id, is_open=(roulette.status == "open")
-                        ),
+            partial_msg = channel.get_partial_message(roulette.message_id)
+            await safe_discord_call(
+                lambda: partial_msg.edit(
+                    embed=build_roulette_embed(roulette, candidates),
+                    view=build_roulette_public_view(
+                        roulette.id, is_open=(roulette.status == "open")
                     ),
-                    context="roulette.refresh_edit",
-                )
+                ),
+                context="roulette.refresh_edit",
+            )
 
     async def close_and_delete_roulette(self, roulette_id: int) -> None:
         async with self._get_roulette_lock(roulette_id):

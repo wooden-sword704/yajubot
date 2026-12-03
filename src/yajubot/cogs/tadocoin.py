@@ -379,7 +379,7 @@ class TadocoinCog(commands.Cog):
                     await message.channel.send(
                         "🔔 ロールの更新通知を再開したゾ。"
                     )
-                except (discord.Forbidden, discord.HTTPException):
+                except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
                     pass
             return
         if self.bot.user is not None and self.bot.user in message.mentions:
@@ -388,7 +388,7 @@ class TadocoinCog(commands.Cog):
                     await message.author.send(
                         "🔔 ロールの更新通知を再開したゾ。"
                     )
-                except (discord.Forbidden, discord.HTTPException):
+                except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
                     pass
 
         now = time.monotonic()
@@ -485,7 +485,7 @@ class TadocoinCog(commands.Cog):
 
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             return
 
         ok, current_balance = self.bot.storage.try_spend_tadocoin(
@@ -494,14 +494,14 @@ class TadocoinCog(commands.Cog):
         if not ok:
             try:
                 await interaction.delete_original_response()
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                 pass
             try:
                 await interaction.followup.send(
                     f"タドコインが足りないゾ！（賭け金: **{bet:,}** / 所持数: **{current_balance:,}**）",
                     ephemeral=True,
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                 pass
             return
 
@@ -612,7 +612,7 @@ class TadocoinCog(commands.Cog):
                 ),
                 context="tadocoin.slot_result",
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             pass
 
     @app_commands.command(
@@ -828,14 +828,14 @@ async def process_sub_role_billing(
                 if member is None:
                     try:
                         member = await guild.fetch_member(uid)
-                    except (discord.NotFound, discord.HTTPException):
+                    except (discord.NotFound, discord.HTTPException, discord.RateLimited):
                         member = None
                 if member is not None and role in member.roles:
                     try:
                         await member.remove_roles(
                             role, reason="ロール購入終了のため解除"
                         )
-                    except (discord.Forbidden, discord.HTTPException):
+                    except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
                         pass
                 revoked += 1
                 continue
@@ -878,14 +878,14 @@ async def process_sub_role_billing(
             if member is None:
                 try:
                     member = await guild.fetch_member(uid)
-                except (discord.NotFound, discord.HTTPException):
+                except (discord.NotFound, discord.HTTPException, discord.RateLimited):
                     member = None
             if member is not None and role in member.roles:
                 try:
                     await member.remove_roles(
                         role, reason="タドコイン残高不足"
                     )
-                except (discord.Forbidden, discord.HTTPException):
+                except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
                     skipped += 1
                     continue
             bot.storage.unsubscribe_user_role(gid, uid, rid)
@@ -1005,7 +1005,7 @@ class SubRoleView(discord.ui.View):
 
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             return
 
         rid = int(interaction.data["values"][0])  # type: ignore[index]
@@ -1023,7 +1023,7 @@ class SubRoleView(discord.ui.View):
                     await interaction.followup.send(
                         "そのロールは現在利用できないゾ。", ephemeral=True
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
 
@@ -1032,13 +1032,13 @@ class SubRoleView(discord.ui.View):
                 try:
                     if role in member.roles:
                         await member.remove_roles(role, reason="ロール解約")
-                except (discord.Forbidden, discord.HTTPException):
+                except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
                     try:
                         await interaction.followup.send(
                             "ロールの消去に失敗したゾ（Bot権限・順位を確認してくれよな～）。",
                             ephemeral=True,
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                         pass
                     return
                 self.bot.storage.unsubscribe_user_role(
@@ -1054,7 +1054,7 @@ class SubRoleView(discord.ui.View):
                             f"{role.mention} は高度な権限が付与されているため購入できないゾ。",
                             ephemeral=True,
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                         pass
                     return
                 # 加入（初回分を即時引き落とし）
@@ -1067,12 +1067,12 @@ class SubRoleView(discord.ui.View):
                             f"タドコインが足りないゾ！（必要: **{cost:,}** / 所持: **{current:,}**）",
                             ephemeral=True,
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                         pass
                     return
                 try:
                     await member.add_roles(role, reason="ロール加入")
-                except (discord.Forbidden, discord.HTTPException):
+                except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
                     # ロール付与失敗時は返金
                     self.bot.storage.add_tadocoin(interaction.guild.id, member.id, cost)
                     try:
@@ -1080,7 +1080,7 @@ class SubRoleView(discord.ui.View):
                             "ロールの付与に失敗したため返金したゾ（Bot権限・順位を確認してくれよな～）。",
                             ephemeral=True,
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                         pass
                     return
                 next_ts = int(time.time()) + SUB_ROLE_BILLING_SECONDS
@@ -1104,7 +1104,7 @@ class SubRoleView(discord.ui.View):
                         self.bot, interaction.guild, member.id, plans, new_subs
                     ),
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                 pass
 
 

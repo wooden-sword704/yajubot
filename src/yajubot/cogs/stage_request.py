@@ -126,21 +126,21 @@ class StageRejectTimeoutView(discord.ui.View):
         if self.request_message is not None:
             try:
                 await self.request_message.edit(embed=embed, view=None)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException, discord.RateLimited):
                 pass
 
         try:
             await interaction.edit_original_response(
                 content=f"リクエストを拒否したゾ。{timeout_note}", view=None
             )
-        except discord.HTTPException:
+        except (discord.HTTPException, discord.RateLimited):
             pass
         if self.request_message is not None:
             try:
                 await self.request_message.channel.send(
                     f"❌ <@{rv.requester_id}> のスピーカーリクエストは拒否されたゾ。（対応: <@{interaction.user.id}>）{timeout_note}"
                 )
-            except (discord.Forbidden, discord.HTTPException):
+            except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
                 pass
 
 
@@ -232,17 +232,17 @@ class StageRequestView(discord.ui.View):
                     "Bot にステージでスピーカーを招待する権限（メンバーをミュート/移動）がないゾ。",
                     ephemeral=True,
                 )
-            except discord.HTTPException:
+            except (discord.HTTPException, discord.RateLimited):
                 pass
             return
-        except discord.HTTPException as exc:
+        except (discord.HTTPException, discord.RateLimited) as exc:
             self._handled = False
             try:
                 await interaction.followup.send(
                     f"スピーカー招待の送信に失敗したゾ: {exc}",
                     ephemeral=True,
                 )
-            except discord.HTTPException:
+            except (discord.HTTPException, discord.RateLimited):
                 pass
             return
 
@@ -253,13 +253,13 @@ class StageRequestView(discord.ui.View):
                 embed=self._build_embed("承認済み", discord.Color.green(), interaction.user.id),
                 view=None,
             )
-        except discord.HTTPException:
+        except (discord.HTTPException, discord.RateLimited):
             pass
         try:
             await interaction.followup.send(
                 f"✅ <@{self.requester_id}> にスピーカー招待を送信したゾ！（承認: <@{interaction.user.id}>）"
             )
-        except discord.HTTPException:
+        except (discord.HTTPException, discord.RateLimited):
             pass
 
     @discord.ui.button(label="拒否", emoji="❌", style=discord.ButtonStyle.danger)
@@ -367,7 +367,7 @@ class StageHandRaisePromptView(discord.ui.View):
         if interaction.message is not None:
             try:
                 await interaction.message.delete()
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException, discord.RateLimited):
                 pass
 
         try:
@@ -378,19 +378,19 @@ class StageHandRaisePromptView(discord.ui.View):
                 mention=True,
                 reason=None,
             )
-        except (discord.Forbidden, discord.HTTPException):
+        except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
             try:
                 await interaction.followup.send(
                     "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
                     ephemeral=True,
                 )
-            except discord.HTTPException:
+            except (discord.HTTPException, discord.RateLimited):
                 pass
             return
 
         try:
             await interaction.followup.send("ん、おかのした", ephemeral=True)
-        except discord.HTTPException:
+        except (discord.HTTPException, discord.RateLimited):
             pass
 
     @discord.ui.button(label="無視", emoji="🗑️", style=discord.ButtonStyle.secondary)
@@ -411,7 +411,7 @@ class StageHandRaisePromptView(discord.ui.View):
         if interaction.message is not None:
             try:
                 await interaction.message.delete()
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException, discord.RateLimited):
                 pass
 
 
@@ -556,7 +556,7 @@ class StageRequestCog(commands.Cog):
                     allowed_mentions=discord.AllowedMentions(users=True),
                     delete_after=15,
                 )
-            except (discord.Forbidden, discord.HTTPException):
+            except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
                 pass
             return
 
@@ -574,7 +574,7 @@ class StageRequestCog(commands.Cog):
                 allowed_mentions=discord.AllowedMentions(users=True),
                 delete_after=60,
             )
-        except (discord.Forbidden, discord.HTTPException):
+        except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
             pass
 
     @app_commands.command(
@@ -626,7 +626,7 @@ class StageRequestCog(commands.Cog):
                 mention=mention,
                 reason=reason,
             )
-        except (discord.Forbidden, discord.HTTPException):
+        except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
             await interaction.followup.send(
                 "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
                 ephemeral=True,

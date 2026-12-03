@@ -149,13 +149,13 @@ class TranslateCog(commands.Cog):
             )
         except TranslationError as exc:
             logger.warning("ガバガバ翻訳に失敗しました: %s", exc)
-            try:
-                await interaction.followup.send(
+            await safe_discord_call(
+                lambda: interaction.followup.send(
                     "翻訳に失敗しちゃっ...たぁ！ちょ、ちょ、ちょっと待って下さい！待って！助けて！待って下さい！お願いします！ｱｱｱｱｱｱｱｱ！",
                     ephemeral=True,
-                )
-            except discord.HTTPException:
-                pass
+                ),
+                context="translate.error_followup",
+            )
             return
 
         header = self._build_reply_header(

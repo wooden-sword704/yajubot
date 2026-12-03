@@ -798,7 +798,7 @@ class ShinkeiQuitConfirmView(discord.ui.View):
     ) -> None:
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             return
 
         game = self.board_view.game
@@ -808,7 +808,7 @@ class ShinkeiQuitConfirmView(discord.ui.View):
                     await interaction.edit_original_response(
                         content="ゲームはすでに閉廷してるゾ", view=None
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
             outcome = game.forfeit_player(interaction.user.id)
@@ -817,7 +817,7 @@ class ShinkeiQuitConfirmView(discord.ui.View):
                     await interaction.edit_original_response(
                         content="このゲームに参加してないゾ", view=None
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
             if outcome == "aborted":
@@ -829,7 +829,7 @@ class ShinkeiQuitConfirmView(discord.ui.View):
                         embed=self.board_view.build_embed(),
                         view=None if outcome == "aborted" else self.board_view,
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
 
         msg = (
@@ -839,7 +839,7 @@ class ShinkeiQuitConfirmView(discord.ui.View):
         )
         try:
             await interaction.edit_original_response(content=msg, view=None)
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             pass
 
 
@@ -862,7 +862,7 @@ class ShinkeiLobbyLeaveConfirmView(discord.ui.View):
     ) -> None:
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             return
 
         lv = self.lobby_view
@@ -872,7 +872,7 @@ class ShinkeiLobbyLeaveConfirmView(discord.ui.View):
                     await interaction.edit_original_response(
                         content="このロビーはすでに閉廷・開始されているゾ。", view=None
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
 
@@ -881,7 +881,7 @@ class ShinkeiLobbyLeaveConfirmView(discord.ui.View):
                     await interaction.edit_original_response(
                         content="すでにロビーから退出しているゾ。", view=None
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
 
@@ -896,13 +896,13 @@ class ShinkeiLobbyLeaveConfirmView(discord.ui.View):
                 if self.lobby_message is not None:
                     try:
                         await self.lobby_message.edit(embed=closed_embed, view=None)
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                         pass
                 try:
                     await interaction.edit_original_response(
                         content="ロビーを途中閉廷したゾ。", view=None
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
 
@@ -912,13 +912,13 @@ class ShinkeiLobbyLeaveConfirmView(discord.ui.View):
             if self.lobby_message is not None:
                 try:
                     await self.lobby_message.edit(embed=lv.build_embed(), view=lv)
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
             try:
                 await interaction.edit_original_response(
                     content="ロビーから退出したゾ。", view=None
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                 pass
 
     @discord.ui.button(label="キャンセル", style=discord.ButtonStyle.secondary)
@@ -962,7 +962,7 @@ class ShinkeiLobbyView(discord.ui.View):
                 )
                 try:
                     await self._lobby_message.edit(embed=embed, view=None)
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
 
     def build_embed(self) -> discord.Embed:
@@ -1006,7 +1006,7 @@ class ShinkeiLobbyView(discord.ui.View):
                 button.disabled = True
             try:
                 await interaction.response.edit_message(embed=self.build_embed(), view=self)
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                 if interaction.user.id in self.players:
                     self.players.remove(interaction.user.id)
                 button.disabled = len(self.players) >= MAX_MULTIPLAYER_PLAYERS
@@ -1045,7 +1045,7 @@ class ShinkeiLobbyView(discord.ui.View):
                 await interaction.response.edit_message(
                     content=None, embed=board.build_embed(), view=board
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                 board.stop()
 
     @discord.ui.button(label="退出 / 閉廷", emoji="🚪", style=discord.ButtonStyle.danger)
@@ -1117,7 +1117,7 @@ class ShinkeiModeSelectView(discord.ui.View):
             await interaction.response.edit_message(
                 content=None, embed=board.build_embed(), view=board
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             board.stop()
 
     @discord.ui.button(
@@ -1146,7 +1146,7 @@ class ShinkeiModeSelectView(discord.ui.View):
             await interaction.response.edit_message(
                 content=None, embed=lobby.build_embed(), view=lobby
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             lobby.is_closed = True
             lobby.stop()
 

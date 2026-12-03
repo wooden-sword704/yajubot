@@ -11,6 +11,7 @@ import weakref
 from datetime import datetime
 from typing import Any
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -38,6 +39,9 @@ MAX_MEDIA_SIZE_BYTES = 10 * 1024 * 1024
 # 残り 80GB を 31 日で割った値を 1 日のメディア中継クォーター（約 2.58GB/日）とする。
 DAILY_MEDIA_QUOTA_BYTES = (80 * 1024 * 1024 * 1024) // 31
 ALLOWED_MEDIA_CONTENT_PREFIXES = ("image/", "video/", "audio/")
+BLOCKED_MEDIA_CONTENT_TYPES = (
+    "image/svg+xml",
+)
 ALLOWED_TEXT_CONTENT_TYPES = (
     "text/plain",
     "text/csv",
@@ -118,6 +122,10 @@ REPLY2_EMOJI = "<:reply2:1574689100873732237>"
 class ProxyError(RuntimeError):
     """代替送信処理におけるユーザーへ通知可能なエラー。"""
 
+    def __init__(self, message: str, *, restore_pending: bool = True) -> None:
+        super().__init__(message)
+        self.restore_pending = restore_pending
+
 
 def build_launcher_embed() -> discord.Embed:
     """送信開始ボタン付きの待機メッセージ用 Embed を生成する。"""
@@ -150,24 +158,32 @@ def expand_custom_emojis(content: str, emoji_map: dict[str, str]) -> str:
     return EMOJI_TOKEN_PATTERN.sub(_repl, content)
 
 
+# 返信1行目のヘッダーパターン（削除検知および編集時のヘッダー保持用）
+REPLY_HEADER_PATTERN = re.compile(
+    r"(?P<emojis>(?:<:reply1:1574689082640961567>|:reply1:)(?:<:reply2:1574689100873732237>|:reply2:))"
+    r"(?P<summary>(?:@|<@!?\d+>).*?\s*:\s*\[(?:\\.|[^\]])*?\])"
+    r"(?P<link>\((?P<url>https://discord\.com/channels/\d+/\d+/(?P<msg_id>\d+))\))?"
+)
+DELETED_REPLY_HEADER_PATTERN = re.compile(
+    r"^(?:<:reply1:1574689082640961567>|:reply1:)(?:<:reply2:1574689100873732237>|:reply2:)削除されたメッセージ$"
+)
+
+
+def is_reply_header_line(line: str) -> bool:
+    """1行目が返信ヘッダー（通常または削除済み表記）であるか判定する。"""
+    return bool(
+        REPLY_HEADER_PATTERN.match(line) or DELETED_REPLY_HEADER_PATTERN.match(line)
+    )
+
+
 def strip_reply_header(text: str) -> str:
     """返信メッセージの場合、1行目の返信ヘッダー部分を取り除いて本文（2行目以降）を返す。"""
     if not text:
         return ""
     lines = text.split("\n")
-    if len(lines) > 1:
-        first_line = lines[0]
-        if REPLY1_EMOJI in first_line or ":reply1:" in first_line:
-            return "\n".join(lines[1:]).strip()
+    if len(lines) > 1 and is_reply_header_line(lines[0]):
+        return "\n".join(lines[1:]).strip()
     return text.strip()
-
-
-# 返信1行目のヘッダーパターン（削除検知および編集時のヘッダー保持用）
-REPLY_HEADER_PATTERN = re.compile(
-    r"(?P<emojis>(?:<:reply1:1574689082640961567>|:reply1:)(?:<:reply2:1574689100873732237>|:reply2:))"
-    r"(?P<summary>(?:@|<@!?\d+>).*?\s*:\s*\[.*?\])"
-    r"(?P<link>\((?P<url>https://discord\.com/channels/\d+/\d+/(?P<msg_id>\d+))\))?"
-)
 
 
 def extract_reply_header(text: str) -> str | None:
@@ -175,10 +191,8 @@ def extract_reply_header(text: str) -> str | None:
     if not text:
         return None
     lines = text.split("\n")
-    if len(lines) > 1:
-        first_line = lines[0]
-        if REPLY1_EMOJI in first_line or ":reply1:" in first_line:
-            return first_line
+    if len(lines) > 1 and is_reply_header_line(lines[0]):
+        return lines[0]
     return None
 
 
@@ -229,13 +243,10 @@ def extract_editable_content(raw_content: str) -> str:
     """
     cleaned = strip_invisible_meta(raw_content)
     lines = cleaned.split("\n")
-    if len(lines) > 1:
-        first_line = lines[0]
-        if REPLY1_EMOJI in first_line or ":reply1:" in first_line:
-            return "\n".join(lines[1:]).strip()
-    elif len(lines) == 1:
-        if REPLY1_EMOJI in lines[0] or ":reply1:" in lines[0]:
-            return ""
+    if len(lines) > 1 and is_reply_header_line(lines[0]):
+        return "\n".join(lines[1:]).strip()
+    elif len(lines) == 1 and is_reply_header_line(lines[0]):
+        return ""
     return cleaned.strip()
 
 
@@ -352,8 +363,13 @@ def extract_proxy_author_id(
     return None
 
 
-def ensure_channel_send_permission(channel: Any, user: discord.abc.User) -> None:
-    """実行ユーザーが対象チャンネルでメッセージを送信する権限を持つか検証する。"""
+def ensure_channel_send_permission(
+    channel: Any,
+    user: discord.abc.User,
+    *,
+    require_attach_files: bool = False,
+) -> None:
+    """実行ユーザーが対象チャンネルでメッセージ送信（および必要に応じファイル添付）権限を持つか検証する。"""
     if not isinstance(user, discord.Member) or not hasattr(channel, "permissions_for"):
         return
     perms = channel.permissions_for(user)
@@ -364,6 +380,8 @@ def ensure_channel_send_permission(channel: Any, user: discord.abc.User) -> None
             raise ProxyError("このスレッドでメッセージを送信する権限がないゾ。")
     elif not perms.send_messages:
         raise ProxyError("このチャンネルでメッセージを送信する権限がないゾ。")
+    if require_attach_files and not perms.attach_files:
+        raise ProxyError("このチャンネルでファイルを添付する権限がないゾ。")
 
 
 def format_reply_header(
@@ -395,8 +413,8 @@ def format_reply_header(
     if has_attachments:
         content_text = "添付ファイル"
     else:
-        # メッセージ本文（キャッシュ、clean_content、contentの順で取得）
-        raw_text = cached_content or target_message.clean_content or target_message.content or ""
+        # メッセージ本文（最新の clean_content / content を優先し、取得不可時はキャッシュを使用）
+        raw_text = target_message.clean_content or target_message.content or cached_content or ""
         # 返信への返信の場合、1行目の返信ヘッダーを除去して本文から取得
         stripped_text = strip_reply_header(raw_text)
         single_line = " ".join(stripped_text.split())
@@ -538,21 +556,30 @@ async def delete_webhook_message(
             target_channel, thread = await resolve_webhook_target(target_message.channel)
             webhook = await get_or_create_proxy_webhook(target_channel, bot_user_id)
             if thread is not None:
-                await webhook.delete_message(target_message.id, thread=thread)
+                await retry_on_ratelimit(
+                    lambda: webhook.delete_message(target_message.id, thread=thread),
+                    context="proxy.delete_webhook_message",
+                )
             else:
-                await webhook.delete_message(target_message.id)
+                await retry_on_ratelimit(
+                    lambda: webhook.delete_message(target_message.id),
+                    context="proxy.delete_webhook_message",
+                )
             return
         except discord.NotFound:
             if target_channel is not None:
                 _invalidate_proxy_webhook_cache(target_channel)
             if not allow_fallback_delete:
                 raise
-        except (ProxyError, discord.Forbidden, discord.HTTPException):
+        except (ProxyError, discord.Forbidden, discord.RateLimited, discord.HTTPException):
             if not allow_fallback_delete:
                 raise
             # Webhook 削除が失敗した場合は Bot の通常削除へフォールバックする
 
-    await target_message.delete()
+    await retry_on_ratelimit(
+        lambda: target_message.delete(),
+        context="proxy.delete_fallback",
+    )
 
 
 def build_edit_audit_embed(
@@ -750,12 +777,16 @@ class ProxyMessageModal(discord.ui.Modal):
         *,
         is_reply: bool = False,
         reply_label: str | None = None,
+        direct_reply_target: tuple[int, str] | None = None,
+        expected_pending_target: tuple[int, str] | None = None,
     ) -> None:
         title = "返信メッセージを送信" if is_reply else "メッセージを送信"
         super().__init__(title=title, timeout=300)
         self.cog = cog
         self.launcher_message = launcher_message
         self.is_reply = is_reply
+        self.direct_reply_target = direct_reply_target
+        self.expected_pending_target = expected_pending_target
 
         self.mention_select: discord.ui.Label[discord.ui.Select] | None = None
         if is_reply:
@@ -810,21 +841,12 @@ class ProxyMessageModal(discord.ui.Modal):
 
         raw_content = self.message_input.component.value or ""
 
-        # ポップアップ経由でも事前にセットされた返信先があれば適用（競合消費防止のため先に pop）
+        # ポップアップ経由でも事前にセットされた返信先・直接返信先があれば適用
         channel = interaction.channel
         reply_message: discord.Message | None = None
         reply_content_override: str | None = None
-        pending_key = (interaction.user.id, channel.id) if channel else None
+        pending_key: tuple[int, int] | None = None
         pending_data: tuple[int, str] | None = None
-
-        if channel and pending_key:
-            pending_data = self.cog._pending_replies.pop(pending_key, None)
-            if pending_data:
-                target_msg_id, reply_content_override = pending_data
-                try:
-                    reply_message = await channel.fetch_message(target_msg_id)
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                    reply_message = None
 
         should_repost = (
             self.launcher_message is not None
@@ -832,6 +854,19 @@ class ProxyMessageModal(discord.ui.Modal):
         )
 
         try:
+            if channel is not None:
+                (
+                    reply_message,
+                    reply_content_override,
+                    pending_key,
+                    pending_data,
+                ) = await self.cog.resolve_reply_target(
+                    channel=channel,
+                    user_id=interaction.user.id,
+                    direct_reply_target=self.direct_reply_target,
+                    expected_pending_target=self.expected_pending_target,
+                )
+
             await self.cog.send_proxy_message(
                 interaction=interaction,
                 content=raw_content,
@@ -842,7 +877,12 @@ class ProxyMessageModal(discord.ui.Modal):
                 mention_author=mention_author,
             )
         except ProxyError as exc:
-            if pending_key and pending_data is not None and pending_key not in self.cog._pending_replies:
+            if (
+                exc.restore_pending
+                and pending_key
+                and pending_data is not None
+                and pending_key not in self.cog._pending_replies
+            ):
                 self.cog.set_pending_reply(pending_key, pending_data)
             await interaction.followup.send(str(exc), ephemeral=True)
         except Exception as exc:
@@ -970,11 +1010,17 @@ class ProxyEditModal(discord.ui.Modal, title="メッセージを編集"):
                 edit_kwargs["thread"] = thread
 
             try:
-                await webhook.edit_message(**edit_kwargs)
+                await retry_on_ratelimit(
+                    lambda: webhook.edit_message(**edit_kwargs),
+                    context="proxy.edit_modal",
+                )
             except discord.NotFound:
                 _invalidate_proxy_webhook_cache(target_channel)
                 webhook = await get_or_create_proxy_webhook(target_channel, bot_user.id)
-                await webhook.edit_message(**edit_kwargs)
+                await retry_on_ratelimit(
+                    lambda: webhook.edit_message(**edit_kwargs),
+                    context="proxy.edit_modal_retry",
+                )
             old_content, edited_at = self.cog.bot.storage.update_proxy_message_content(
                 self.target_message.id, processed_content
             )
@@ -1064,8 +1110,6 @@ class ReplyActionChoiceView(discord.ui.View):
             return
         self._handled = True
         self.stop()
-        key = (interaction.user.id, channel_id)
-        self.cog.set_pending_reply(key, (self.target_message.id, self.content_preview))
 
         reply_label = f"返信先: {self.display_author}"
         modal = ProxyMessageModal(
@@ -1073,6 +1117,7 @@ class ReplyActionChoiceView(discord.ui.View):
             launcher_message=None,
             is_reply=True,
             reply_label=reply_label,
+            direct_reply_target=(self.target_message.id, self.content_preview),
         )
         await interaction.response.send_modal(modal)
 
@@ -1130,6 +1175,7 @@ class ProxyLauncherView(discord.ui.View):
 
         is_reply = False
         reply_label: str | None = None
+        pending_data: tuple[int, str] | None = None
         if interaction.channel is not None:
             pending_key = (interaction.user.id, interaction.channel.id)
             pending_data = self.cog._pending_replies.get(pending_key)
@@ -1144,6 +1190,7 @@ class ProxyLauncherView(discord.ui.View):
             launcher_message=interaction.message,
             is_reply=is_reply,
             reply_label=reply_label,
+            expected_pending_target=pending_data,
         )
         await interaction.response.send_modal(modal)
 
@@ -1337,7 +1384,11 @@ class ProxyCog(commands.Cog):
         self.schedule_launcher_repost(channel)
 
     async def _handle_message_delete_event(
-        self, channel_id: int, deleted_message_id: int
+        self,
+        channel_id: int,
+        deleted_message_id: int,
+        *,
+        ignore_reply_msg_ids: set[int] | None = None,
     ) -> None:
         """メッセージ削除を検知し、削除ログ記録と該当返信概要の「削除されたメッセージ」更新を行う。"""
         # 1. 削除されたのがプロキシ送信メッセージ自身であれば削除済みフラグを立ててログチャンネルへ通知
@@ -1362,6 +1413,8 @@ class ProxyCog(commands.Cog):
         # チャンネルごとにまとめてピンポイントで更新（9000人規模でのAPI呼び出しを最小限に抑制）
         by_channel: dict[int, list[int]] = {}
         for ch_id, proxy_msg_id in reply_targets:
+            if ignore_reply_msg_ids and proxy_msg_id in ignore_reply_msg_ids:
+                continue
             by_channel.setdefault(ch_id, []).append(proxy_msg_id)
 
         for ch_id, msg_ids in by_channel.items():
@@ -1383,7 +1436,12 @@ class ProxyCog(commands.Cog):
 
             for proxy_msg_id in msg_ids:
                 try:
-                    msg = await channel.fetch_message(proxy_msg_id)
+                    msg = await safe_discord_call(
+                        lambda mid=proxy_msg_id, ch=channel: ch.fetch_message(mid),
+                        context="proxy.delete_sync.fetch_message",
+                    )
+                    if msg is None:
+                        continue
                     raw_content = msg.content or ""
                     new_content, changed = mark_reply_header_as_deleted(
                         raw_content, deleted_message_id=deleted_message_id
@@ -1392,15 +1450,22 @@ class ProxyCog(commands.Cog):
                         edit_kwargs: dict[str, Any] = {
                             "message_id": msg.id,
                             "content": new_content,
+                            "allowed_mentions": discord.AllowedMentions.none(),
                         }
                         if thread is not None:
                             edit_kwargs["thread"] = thread
                         try:
-                            await webhook.edit_message(**edit_kwargs)
+                            await retry_on_ratelimit(
+                                lambda kw=edit_kwargs, wh=webhook: wh.edit_message(**kw),
+                                context="proxy.delete_sync.edit_message",
+                            )
                         except discord.NotFound:
                             _invalidate_proxy_webhook_cache(target_channel)
                             webhook = await get_or_create_proxy_webhook(target_channel, bot_user.id)
-                            await webhook.edit_message(**edit_kwargs)
+                            await safe_discord_call(
+                                lambda kw=edit_kwargs, wh=webhook: wh.edit_message(**kw),
+                                context="proxy.delete_sync.edit_message_retry",
+                            )
                 except Exception as exc:
                     logger.debug("削除連動の返信ヘッダー更新に失敗しました: %s", exc)
 
@@ -1417,11 +1482,16 @@ class ProxyCog(commands.Cog):
     ) -> None:
         """メッセージ一括削除検知リスナー。"""
         message_ids = list(payload.message_ids)
+        deleted_set = set(message_ids)
 
         async def _process_bulk() -> None:
             for idx, msg_id in enumerate(message_ids):
                 try:
-                    await self._handle_message_delete_event(payload.channel_id, msg_id)
+                    await self._handle_message_delete_event(
+                        payload.channel_id,
+                        msg_id,
+                        ignore_reply_msg_ids=deleted_set,
+                    )
                 except Exception as exc:
                     logger.debug("一括削除イベント処理中にエラー: %s", exc)
                 if idx + 1 < len(message_ids):
@@ -1616,8 +1686,109 @@ class ProxyCog(commands.Cog):
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 pass
 
-    def _try_reserve_user_cooldown(self, user_id: int) -> float | None:
-        """ユーザー単位の 2 秒クールダウンを検査し、通過したら現在時刻を予約する。"""
+    async def resolve_reply_target(
+        self,
+        *,
+        channel: discord.abc.Messageable,
+        user_id: int,
+        reply_to: str | None = None,
+        direct_reply_target: tuple[int, str] | None = None,
+        expected_pending_target: tuple[int, str] | None = None,
+    ) -> tuple[discord.Message | None, str | None, tuple[int, int] | None, tuple[int, str] | None]:
+        """返信先メッセージとキャッシュ情報を解決する。
+
+        明示的に指定された返信先やセット済み返信先が取得できない場合は、
+        黙って通常送信せず ProxyError を送出する。
+        """
+        reply_message: discord.Message | None = None
+        reply_content_override: str | None = None
+        pending_key: tuple[int, int] | None = (user_id, channel.id)
+        pending_data: tuple[int, str] | None = None
+        target_msg_id: int | None = None
+        from_pending = False
+
+        if reply_to:
+            try:
+                target_msg_id = int(reply_to.strip())
+            except ValueError as exc:
+                raise ProxyError(
+                    "返信先のメッセージIDが不正だゾ。候補から選ぶか正しいメッセージIDを指定してくれよな～"
+                ) from exc
+        elif direct_reply_target is not None:
+            target_msg_id, reply_content_override = direct_reply_target
+        else:
+            if expected_pending_target is not None:
+                current_pending = self._pending_replies.get(pending_key)
+                if current_pending != expected_pending_target:
+                    raise ProxyError(
+                        "入力中に返信先が変更または解除されたゾ。もう一度やり直してくれよな～"
+                    )
+            pending_data = self._pending_replies.pop(pending_key, None)
+            if pending_data is not None:
+                target_msg_id, reply_content_override = pending_data
+                from_pending = True
+
+        if target_msg_id is not None:
+            if not hasattr(channel, "fetch_message"):
+                if from_pending and pending_data is not None:
+                    self.set_pending_reply(pending_key, pending_data)
+                raise ProxyError("このチャンネルでは返信先メッセージを取得できないゾ。")
+            try:
+                reply_message = await channel.fetch_message(target_msg_id)
+            except discord.NotFound as exc:
+                msg = (
+                    "返信先のメッセージが見つからないゾ（削除されたみたいだゾ）。返信先の指定を解除したゾ。"
+                    if from_pending
+                    else "返信先のメッセージが見つからないゾ（削除されたみたいだゾ）。"
+                )
+                raise ProxyError(msg, restore_pending=not from_pending) from exc
+            except discord.Forbidden as exc:
+                if from_pending and pending_data is not None:
+                    self.set_pending_reply(pending_key, pending_data)
+                raise ProxyError(
+                    "返信先のメッセージを読み取る権限がないゾ。"
+                ) from exc
+            except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as exc:
+                if from_pending and pending_data is not None:
+                    self.set_pending_reply(pending_key, pending_data)
+                raise ProxyError(
+                    "返信先メッセージの取得に失敗したゾ。ちょっと待ってからやり直してくれよな～"
+                ) from exc
+
+        return reply_message, reply_content_override, pending_key, pending_data
+
+    async def build_proxy_message_content(
+        self,
+        *,
+        guild: discord.Guild | None,
+        content: str,
+        reply_message: discord.Message | None = None,
+        reply_content_override: str | None = None,
+    ) -> tuple[str, str]:
+        """絵文字展開・返信ヘッダー付与・文字数検証を行い、(送信本文, DB記録用本文) を返す。"""
+        sanitized_content = strip_invisible_meta(content)
+        emoji_map = await self.get_available_emojis(guild)
+        processed_content = expand_custom_emojis(sanitized_content, emoji_map)
+
+        final_content = processed_content
+        if reply_message is not None:
+            reply_header = format_reply_header(
+                reply_message,
+                cached_content=reply_content_override,
+                storage=self.bot.storage,
+            )
+            final_content = f"{reply_header}\n{processed_content}"
+
+        if len(final_content) > DISCORD_MESSAGE_MAX_LENGTH:
+            raise ProxyError(
+                f"文字数制限（{DISCORD_MESSAGE_MAX_LENGTH}文字）を超えているゾ（現在 {len(final_content)} 文字）。"
+                "もう少し短くしてくれよな～頼むよ～"
+            )
+
+        return final_content, processed_content
+
+    def _try_reserve_user_cooldown(self, user_id: int) -> tuple[float | None, float]:
+        """ユーザー単位の 2 秒クールダウンを検査し、通過したら (旧時刻, 予約時刻) を返す。"""
         now = time.monotonic()
         prev_sent = self._user_cooldowns.get(user_id)
         if prev_sent is not None:
@@ -1629,9 +1800,17 @@ class ProxyCog(commands.Cog):
                 )
         self._user_cooldowns[user_id] = now
         self._trim_dict(self._user_cooldowns, MAX_CACHE_ENTRIES)
-        return prev_sent
+        return prev_sent, now
 
-    def _restore_user_cooldown(self, user_id: int, prev_sent: float | None) -> None:
+    def _restore_user_cooldown(
+        self, user_id: int, reservation: tuple[float | None, float] | None
+    ) -> None:
+        """自分が予約した時刻が別リクエストに上書きされていない場合のみクールダウンを復元する。"""
+        if reservation is None:
+            return
+        prev_sent, reserved_at = reservation
+        if self._user_cooldowns.get(user_id) != reserved_at:
+            return
         if prev_sent is None:
             self._user_cooldowns.pop(user_id, None)
         else:
@@ -1663,9 +1842,13 @@ class ProxyCog(commands.Cog):
                 "この機能を使う権限がないゾ。`/admin` で許可されたロールを確認してくれよな～"
             )
 
-        ensure_channel_send_permission(channel, interaction.user)
+        ensure_channel_send_permission(
+            channel,
+            interaction.user,
+            require_attach_files=(file is not None),
+        )
 
-        prev_cooldown: float | None = None
+        prev_cooldown: tuple[float | None, float] | None = None
         if not cooldown_reserved:
             prev_cooldown = self._try_reserve_user_cooldown(interaction.user.id)
 
@@ -1686,19 +1869,12 @@ class ProxyCog(commands.Cog):
                 username = (raw_name.strip() or "User")[:80]
                 avatar_url = interaction.user.display_avatar.url
 
-                # ユーザー入力内のゼロ幅偽装メタデータを除去してから絵文字展開
-                sanitized_content = strip_invisible_meta(content)
-                emoji_map = await self.get_available_emojis(interaction.guild)
-                processed_content = expand_custom_emojis(sanitized_content, emoji_map)
-
-                full_content = processed_content
-                if reply_message is not None:
-                    reply_header = format_reply_header(
-                        reply_message,
-                        cached_content=reply_content_override,
-                        storage=self.bot.storage,
-                    )
-                    full_content = f"{reply_header}\n{processed_content}"
+                final_content, processed_content = await self.build_proxy_message_content(
+                    guild=interaction.guild,
+                    content=content,
+                    reply_message=reply_message,
+                    reply_content_override=reply_content_override,
+                )
 
                 # メンション入切: 返信時のみ返信先ユーザー1名だけを許可し、本文中の任意ユーザーメンション爆撃を防止
                 if mention_author and reply_message is not None:
@@ -1718,14 +1894,6 @@ class ProxyCog(commands.Cog):
                 else:
                     allowed_mentions = discord.AllowedMentions.none()
 
-                final_content = full_content
-
-                if len(final_content) > DISCORD_MESSAGE_MAX_LENGTH:
-                    raise ProxyError(
-                        f"文字数制限（{DISCORD_MESSAGE_MAX_LENGTH}文字）を超えているゾ（現在 {len(final_content)} 文字）。"
-                        "もう少し短くしてくれよな～頼むよ～"
-                    )
-
                 send_kwargs: dict[str, Any] = {
                     "content": final_content,
                     "username": username,
@@ -1738,19 +1906,31 @@ class ProxyCog(commands.Cog):
                 if file is not None:
                     send_kwargs["file"] = file
 
+                async def _send_via_webhook(wh: discord.Webhook) -> discord.WebhookMessage:
+                    if file is not None:
+                        file.reset()
+                    return await wh.send(**send_kwargs)
+
                 try:
-                    sent_msg = await webhook.send(**send_kwargs)
+                    sent_msg = await retry_on_ratelimit(
+                        lambda: _send_via_webhook(webhook),
+                        context="proxy.webhook_send",
+                    )
                 except discord.NotFound:
                     _invalidate_proxy_webhook_cache(target_channel)
                     webhook = await get_or_create_proxy_webhook(target_channel, bot_user_id)
-                    if file is not None:
-                        file.reset()
-                    sent_msg = await webhook.send(**send_kwargs)
+                    sent_msg = await retry_on_ratelimit(
+                        lambda: _send_via_webhook(webhook),
+                        context="proxy.webhook_send_retry",
+                    )
 
                 self._user_cooldowns[interaction.user.id] = time.monotonic()
                 self._trim_dict(self._user_cooldowns, MAX_CACHE_ENTRIES)
 
                 # 暗号化ログ・返信ツリー逆引き用に DB へ記録
+                recorded_content = processed_content
+                if not recorded_content and file is not None:
+                    recorded_content = f"[添付ファイル: {file.filename}]"
                 sent_msg_id = getattr(sent_msg, "id", None)
                 if isinstance(sent_msg_id, int):
                     self.bot.storage.record_proxy_message(
@@ -1758,7 +1938,7 @@ class ProxyCog(commands.Cog):
                         guild_id=interaction.guild.id,
                         channel_id=channel.id,
                         author_id=interaction.user.id,
-                        content=processed_content,
+                        content=recorded_content,
                         reply_target_id=reply_message.id if reply_message is not None else None,
                     )
         except Exception:
@@ -1843,32 +2023,34 @@ class ProxyCog(commands.Cog):
             )
             return
 
-        reply_message: discord.Message | None = None
-        reply_content_override: str | None = None
-
-        # 1. 引数 reply_to が指定された場合（案4）
-        target_msg_id: int | None = None
-        if reply_to:
-            try:
-                target_msg_id = int(reply_to.strip())
-            except ValueError:
-                pass
-
-        # 2. 引数がなく、コンテキストメニューで事前にセットされていた場合（案3）
-        pending_key = (interaction.user.id, channel.id)
-        pending_data: tuple[int, str] | None = None
-        if target_msg_id is None:
-            pending_data = self._pending_replies.pop(pending_key, None)
-            if pending_data:
-                target_msg_id, reply_content_override = pending_data
-
-        if target_msg_id is not None:
-            try:
-                reply_message = await channel.fetch_message(target_msg_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                reply_message = None
+        if not can_use_proxy(interaction.user, self.bot.storage, guild.id):
+            await interaction.followup.send(
+                "この機能を使う権限がないゾ。`/admin` で許可されたロールを確認してくれよな～",
+                ephemeral=True,
+            )
+            return
 
         try:
+            ensure_channel_send_permission(channel, interaction.user)
+        except ProxyError as exc:
+            await interaction.followup.send(str(exc), ephemeral=True)
+            return
+
+        pending_key: tuple[int, int] | None = None
+        pending_data: tuple[int, str] | None = None
+
+        try:
+            (
+                reply_message,
+                reply_content_override,
+                pending_key,
+                pending_data,
+            ) = await self.resolve_reply_target(
+                channel=channel,
+                user_id=interaction.user.id,
+                reply_to=reply_to,
+            )
+
             # チャンネルに待機パネルが設置されている場合は、/say 実行後も最下部へ再送信する
             should_repost = channel.id in self._latest_launcher_ids
             await self.send_proxy_message(
@@ -1881,12 +2063,17 @@ class ProxyCog(commands.Cog):
                 mention_author=mention,
             )
         except ProxyError as exc:
-            if pending_data is not None and pending_key not in self._pending_replies:
+            if (
+                exc.restore_pending
+                and pending_key
+                and pending_data is not None
+                and pending_key not in self._pending_replies
+            ):
                 self.set_pending_reply(pending_key, pending_data)
             await interaction.followup.send(str(exc), ephemeral=True)
         except Exception as exc:
             if is_ratelimited_error(exc):
-                if pending_data is not None and pending_key not in self._pending_replies:
+                if pending_key and pending_data is not None and pending_key not in self._pending_replies:
                     self.set_pending_reply(pending_key, pending_data)
                 await interaction.followup.send(format_ratelimit_message(exc), ephemeral=True)
             elif isinstance(exc, discord.HTTPException):
@@ -1910,6 +2097,8 @@ class ProxyCog(commands.Cog):
     @app_commands.describe(
         file="送信するファイル（画像・動画・音声・テキスト / 最大10MB）",
         message="ファイルと一緒に送信するテキスト（省略可）",
+        reply_to="返信先メッセージ（候補から選択、またはメッセージID）",
+        mention="返信時に相手へ通知するか（デフォルト: ON）",
     )
     @app_commands.guild_only()
     async def media_proxy(
@@ -1917,6 +2106,8 @@ class ProxyCog(commands.Cog):
         interaction: discord.Interaction,
         file: discord.Attachment,
         message: app_commands.Range[str, 1, 2000] | None = None,
+        reply_to: str | None = None,
+        mention: bool = True,
     ) -> None:
         await interaction.response.defer(ephemeral=True)
         channel = interaction.channel
@@ -1936,7 +2127,11 @@ class ProxyCog(commands.Cog):
             return
 
         try:
-            ensure_channel_send_permission(channel, interaction.user)
+            ensure_channel_send_permission(
+                channel,
+                interaction.user,
+                require_attach_files=True,
+            )
         except ProxyError as exc:
             await interaction.followup.send(str(exc), ephemeral=True)
             return
@@ -1950,8 +2145,10 @@ class ProxyCog(commands.Cog):
             return
 
         raw_content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
-        is_allowed_mime = raw_content_type.startswith(ALLOWED_MEDIA_CONTENT_PREFIXES) or (
-            raw_content_type in ALLOWED_TEXT_CONTENT_TYPES
+        is_blocked_mime = raw_content_type in BLOCKED_MEDIA_CONTENT_TYPES
+        is_allowed_mime = not is_blocked_mime and (
+            raw_content_type.startswith(ALLOWED_MEDIA_CONTENT_PREFIXES)
+            or raw_content_type in ALLOWED_TEXT_CONTENT_TYPES
         )
         is_allowed_ext = (
             not raw_content_type or raw_content_type == "application/octet-stream"
@@ -1971,9 +2168,49 @@ class ProxyCog(commands.Cog):
             )
             return
 
+        # 10MB ダウンロード前に返信先解決と文字数上限チェックを完了させる
+        reply_message: discord.Message | None = None
+        reply_content_override: str | None = None
+        pending_key: tuple[int, int] | None = None
+        pending_data: tuple[int, str] | None = None
+        try:
+            (
+                reply_message,
+                reply_content_override,
+                pending_key,
+                pending_data,
+            ) = await self.resolve_reply_target(
+                channel=channel,
+                user_id=interaction.user.id,
+                reply_to=reply_to,
+            )
+            await self.build_proxy_message_content(
+                guild=guild,
+                content=message or "",
+                reply_message=reply_message,
+                reply_content_override=reply_content_override,
+            )
+        except ProxyError as exc:
+            if (
+                exc.restore_pending
+                and pending_key
+                and pending_data is not None
+                and pending_key not in self._pending_replies
+            ):
+                self.set_pending_reply(pending_key, pending_data)
+            await interaction.followup.send(str(exc), ephemeral=True)
+            return
+
         try:
             prev_cooldown = self._try_reserve_user_cooldown(interaction.user.id)
         except ProxyError as exc:
+            if (
+                exc.restore_pending
+                and pending_key
+                and pending_data is not None
+                and pending_key not in self._pending_replies
+            ):
+                self.set_pending_reply(pending_key, pending_data)
             await interaction.followup.send(str(exc), ephemeral=True)
             return
 
@@ -1987,6 +2224,8 @@ class ProxyCog(commands.Cog):
         )
         if not reserved:
             self._restore_user_cooldown(interaction.user.id, prev_cooldown)
+            if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                self.set_pending_reply(pending_key, pending_data)
             await interaction.followup.send(
                 "本日のメディア送信通信量クォーター上限に達したため、今日はもう添付できないゾ。",
                 ephemeral=True,
@@ -1994,19 +2233,25 @@ class ProxyCog(commands.Cog):
             return
 
         reserved_traffic = estimated_traffic
+        downloaded_bytes = 0
         sent_ok = False
         try:
             try:
                 data = await file.read()
-            except discord.HTTPException as exc:
+            except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as exc:
                 logger.warning("添付ファイルのダウンロードに失敗しました: %s", exc)
+                if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                    self.set_pending_reply(pending_key, pending_data)
                 await interaction.followup.send(
                     "ファイルの読み込みに失敗したゾ。もう一度試してくれよな～",
                     ephemeral=True,
                 )
                 return
 
+            downloaded_bytes = len(data)
             if len(data) > MAX_MEDIA_SIZE_BYTES:
+                if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                    self.set_pending_reply(pending_key, pending_data)
                 await interaction.followup.send(
                     "ファイルサイズが大きすぎるゾ（最大 10MB までだゾ）。",
                     ephemeral=True,
@@ -2021,6 +2266,8 @@ class ProxyCog(commands.Cog):
                     date_jst=reserve_date,
                 )
                 if not extra_ok:
+                    if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                        self.set_pending_reply(pending_key, pending_data)
                     await interaction.followup.send(
                         "本日のメディア送信通信量クォーター上限に達したため、今日はもう添付できないゾ。",
                         ephemeral=True,
@@ -2040,18 +2287,6 @@ class ProxyCog(commands.Cog):
                 spoiler=file.is_spoiler(),
             )
 
-            # 事前にセットされた返信先があれば適用（競合消費防止のため先に pop）
-            reply_message: discord.Message | None = None
-            reply_content_override: str | None = None
-            pending_key = (interaction.user.id, channel.id)
-            pending_data = self._pending_replies.pop(pending_key, None)
-            if pending_data:
-                target_msg_id, reply_content_override = pending_data
-                try:
-                    reply_message = await channel.fetch_message(target_msg_id)
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                    reply_message = None
-
             try:
                 should_repost = channel.id in self._latest_launcher_ids
                 await self.send_proxy_message(
@@ -2061,21 +2296,24 @@ class ProxyCog(commands.Cog):
                     repost_launcher=should_repost,
                     reply_message=reply_message,
                     reply_content_override=reply_content_override,
+                    mention_author=mention,
                     file=discord_file,
                     cooldown_reserved=True,
                 )
                 sent_ok = True
             except ProxyError as exc:
-                if pending_data is not None and pending_key not in self._pending_replies:
+                if pending_key and pending_data is not None and pending_key not in self._pending_replies:
                     self.set_pending_reply(pending_key, pending_data)
                 await interaction.followup.send(str(exc), ephemeral=True)
             except Exception as exc:
                 if is_ratelimited_error(exc):
-                    if pending_data is not None and pending_key not in self._pending_replies:
+                    if pending_key and pending_data is not None and pending_key not in self._pending_replies:
                         self.set_pending_reply(pending_key, pending_data)
                     await interaction.followup.send(format_ratelimit_message(exc), ephemeral=True)
                 elif isinstance(exc, discord.HTTPException):
                     logger.warning("メディア代替送信に失敗しました: %s", exc)
+                    if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                        self.set_pending_reply(pending_key, pending_data)
                     await interaction.followup.send(
                         "送信ダメみたいですね（失敗）ちょっと待ってから送りなおしてくれよな～頼むよ～",
                         ephemeral=True,
@@ -2090,13 +2328,15 @@ class ProxyCog(commands.Cog):
         finally:
             if not sent_ok:
                 self._restore_user_cooldown(interaction.user.id, prev_cooldown)
-                if reserved_traffic > 0:
+                refund_traffic = max(0, reserved_traffic - downloaded_bytes)
+                if refund_traffic > 0:
                     self.bot.storage.adjust_daily_media_traffic(
-                        -reserved_traffic,
+                        -refund_traffic,
                         date_jst=reserve_date,
                     )
 
     @say_proxy.autocomplete("reply_to")
+    @media_proxy.autocomplete("reply_to")
     async def say_reply_to_autocomplete(
         self, interaction: discord.Interaction, current: str
     ) -> list[app_commands.Choice[str]]:

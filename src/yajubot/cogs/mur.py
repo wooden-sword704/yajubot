@@ -325,13 +325,13 @@ class MurCog(commands.Cog):
                     exc,
                 )
 
-        try:
-            await interaction.followup.send(
+        await safe_discord_call(
+            lambda: interaction.followup.send(
                 output,
                 allowed_mentions=discord.AllowedMentions.none(),
-            )
-        except discord.HTTPException:
-            pass
+            ),
+            context="mur.followup_send",
+        )
 
 
 async def setup(bot: YajuBot) -> None:

@@ -228,7 +228,7 @@ class FallbackTranslator:
 
 
 # 一時フラグ: True の間は MyMemory API をバイパスして直接 Google 非公式翻訳を使う（False で元に戻る）
-BYPASS_MYMEMORY: bool = True
+BYPASS_MYMEMORY: bool = False
 
 
 def build_default_translator(

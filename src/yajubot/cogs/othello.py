@@ -106,7 +106,7 @@ class OthelloBoardView(discord.ui.View):
                         await self._board_message.edit(
                             embed=embed, attachments=[file], view=None
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                         pass
             else:
                 self.stop()
@@ -277,7 +277,7 @@ class OthelloBoardView(discord.ui.View):
                 await interaction.followup.send(msg, ephemeral=True)
             else:
                 await interaction.response.send_message(msg, ephemeral=True)
-        except (discord.NotFound, discord.HTTPException):
+        except (discord.NotFound, discord.HTTPException, discord.RateLimited):
             pass
 
     async def handle_move_select(
@@ -285,7 +285,7 @@ class OthelloBoardView(discord.ui.View):
     ) -> None:
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             return
 
         async with self.lock:
@@ -295,7 +295,7 @@ class OthelloBoardView(discord.ui.View):
                     await interaction.followup.send(
                         "この対局はすでに終了しているゾ。", ephemeral=True
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
             if interaction.user.id != self.game.current_player_id:
@@ -304,7 +304,7 @@ class OthelloBoardView(discord.ui.View):
                         f"今は {_format_player(self.game.current_player_id)} の手番だゾ。",
                         ephemeral=True,
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
 
@@ -314,7 +314,7 @@ class OthelloBoardView(discord.ui.View):
             except ValueError as exc:
                 try:
                     await interaction.followup.send(str(exc), ephemeral=True)
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
 
@@ -335,7 +335,7 @@ class OthelloBoardView(discord.ui.View):
                 await interaction.edit_original_response(
                     embed=embed, attachments=[file], view=view_arg
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError) as exc:
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited) as exc:
                 logger.warning("オセロ盤面の更新に失敗したゾ: %s", exc)
                 if self._board_message is not None:
                     retry_file = discord.File(
@@ -351,7 +351,7 @@ class OthelloBoardView(discord.ui.View):
     async def _on_forfeit(self, interaction: discord.Interaction) -> None:
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             return
 
         async with self.lock:
@@ -361,7 +361,7 @@ class OthelloBoardView(discord.ui.View):
                     await interaction.followup.send(
                         "この対局はすでに終了しているゾ。", ephemeral=True
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
             if self.game.color_of(interaction.user.id) is None:
@@ -369,7 +369,7 @@ class OthelloBoardView(discord.ui.View):
                     await interaction.followup.send(
                         "この対局のプレイヤーのみ投了できるゾ。", ephemeral=True
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
             self.game.is_aborted = True
@@ -383,7 +383,7 @@ class OthelloBoardView(discord.ui.View):
                 await interaction.edit_original_response(
                     embed=embed, attachments=[file], view=None
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError) as exc:
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited) as exc:
                 logger.warning("オセロ投了更新に失敗したゾ: %s", exc)
 
 
@@ -458,7 +458,7 @@ class OthelloLobbyView(discord.ui.View):
                 await interaction.response.edit_message(
                     embed=self.build_embed(), view=self
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                 if interaction.user.id in self.players:
                     self.players.remove(interaction.user.id)
                 if self.bet > 0:
@@ -495,7 +495,7 @@ class OthelloLobbyView(discord.ui.View):
                 )
                 try:
                     await interaction.response.edit_message(embed=embed, view=None)
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
 
@@ -508,7 +508,7 @@ class OthelloLobbyView(discord.ui.View):
                 await interaction.response.edit_message(
                     embed=self.build_embed(), view=self
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                 pass
 
     async def on_timeout(self) -> None:
@@ -529,7 +529,7 @@ class OthelloLobbyView(discord.ui.View):
                 )
                 try:
                     await self._lobby_message.edit(embed=embed, view=None)
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
 
     @discord.ui.button(label="対局開始", style=discord.ButtonStyle.primary)
@@ -538,7 +538,7 @@ class OthelloLobbyView(discord.ui.View):
     ) -> None:
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             return
 
         async with self.lock:
@@ -548,7 +548,7 @@ class OthelloLobbyView(discord.ui.View):
                     await interaction.followup.send(
                         "このロビーはすでに開始・終了しているゾ。", ephemeral=True
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
             if interaction.user.id != self.host_id:
@@ -556,7 +556,7 @@ class OthelloLobbyView(discord.ui.View):
                     await interaction.followup.send(
                         "対局を開始できるのはホストだけだゾ。", ephemeral=True
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
             if len(self.players) < 2:
@@ -564,7 +564,7 @@ class OthelloLobbyView(discord.ui.View):
                     await interaction.followup.send(
                         "対戦相手がまだ参加していないゾ！", ephemeral=True
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
                 return
 
@@ -584,7 +584,7 @@ class OthelloLobbyView(discord.ui.View):
                 await interaction.edit_original_response(
                     embed=embed, attachments=[file], view=board_view
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                 board_view.game.is_aborted = True
                 board_view._settle_bets_if_needed()
                 board_view.stop()
@@ -635,7 +635,7 @@ class OthelloModeSelectView(discord.ui.View):
             await interaction.response.edit_message(
                 embed=lobby.build_embed(), view=lobby
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             lobby.is_closed = True
             lobby.stop()
             if self.bet > 0:
@@ -697,7 +697,7 @@ class OthelloAiDifficultyView(discord.ui.View):
         self.stop()
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             return
         game = OthelloGame(black_user_id=self.host_id, white_user_id=CPU_USER_ID)
         board_view = OthelloBoardView(
@@ -715,7 +715,7 @@ class OthelloAiDifficultyView(discord.ui.View):
             await interaction.edit_original_response(
                 content=None, embed=embed, attachments=[file], view=board_view
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             board_view.stop()
 
     @discord.ui.button(label="かんたん", style=discord.ButtonStyle.success)
