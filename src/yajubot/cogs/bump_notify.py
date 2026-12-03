@@ -179,6 +179,13 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             logger.info("Bump/Up リマインダーを %d 件復元しました。", len(reminders))
         return len(reminders)
 
+    def _cancel_reminder(self, guild_id: int, command_type: str) -> None:
+        key = (guild_id, command_type)
+        existing = self._tasks.pop(key, None)
+        if existing is not None and not existing.done():
+            existing.cancel()
+        self.bot.storage.delete_bump_reminder(guild_id, command_type)
+
     def _schedule_task(self, reminder: BumpReminderRecord) -> None:
         key = (reminder.guild_id, reminder.command_type)
         existing = self._tasks.pop(key, None)
@@ -204,7 +211,33 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             if latest is None or abs(latest.notify_at - reminder.notify_at) > 1e-6:
                 return
 
-            await self._send_notification(latest)
+            settings = self.bot.storage.get_bump_notify_settings(reminder.guild_id)
+            is_enabled = (
+                settings.bump_enabled
+                if reminder.command_type == "bump"
+                else settings.up_enabled
+            )
+            if not is_enabled:
+                self.bot.storage.delete_bump_reminder(
+                    reminder.guild_id, reminder.command_type
+                )
+                return
+
+            target_channel_id = settings.channel_id or latest.channel_id
+            effective_reminder = (
+                latest
+                if target_channel_id == latest.channel_id
+                else BumpReminderRecord(
+                    guild_id=latest.guild_id,
+                    command_type=latest.command_type,
+                    channel_id=target_channel_id,
+                    user_id=latest.user_id,
+                    notify_at=latest.notify_at,
+                    created_at=latest.created_at,
+                )
+            )
+
+            await self._send_notification(effective_reminder)
             self.bot.storage.delete_bump_reminder(
                 reminder.guild_id, reminder.command_type
             )
@@ -396,6 +429,8 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
         self.bot.storage.update_bump_notify_settings(
             interaction.guild_id, channel_id=channel_id
         )
+        for cmd_type in ("bump", "up"):
+            self._cancel_reminder(interaction.guild_id, cmd_type)
         if channel is not None:
             msg = f"Bump/Up 通知先チャンネルを {channel.mention} に設定しました。"
         else:
@@ -466,6 +501,11 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
         if target.value in ("up", "all"):
             kwargs["up_enabled"] = enabled
         self.bot.storage.update_bump_notify_settings(interaction.guild_id, **kwargs)
+        if not enabled:
+            if target.value in ("bump", "all"):
+                self._cancel_reminder(interaction.guild_id, "bump")
+            if target.value in ("up", "all"):
+                self._cancel_reminder(interaction.guild_id, "up")
         state = "有効" if enabled else "無効"
         await interaction.response.send_message(
             f"**{target.name}** の通知を **{state}** にしました。",
@@ -495,12 +535,17 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             return
         assert interaction.guild_id is not None
         raw = bot_id.strip()
-        if not raw.isdigit() or int(raw) <= 0:
+        if not raw.isdigit() or len(raw) > 20:
             await interaction.response.send_message(
-                "Bot ID は正の整数で指定してください。", ephemeral=True
+                "Bot ID は正の整数（64bit 整数範囲内）で指定してください。", ephemeral=True
             )
             return
         parsed_id = int(raw)
+        if parsed_id <= 0 or parsed_id > (1 << 63) - 1:
+            await interaction.response.send_message(
+                "Bot ID は正の整数（64bit 整数範囲内）で指定してください。", ephemeral=True
+            )
+            return
         if command.value == "bump":
             self.bot.storage.update_bump_notify_settings(
                 interaction.guild_id, bump_bot_id=parsed_id

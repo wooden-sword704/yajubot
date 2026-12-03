@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import weakref
 
 import aiohttp
 import discord
@@ -10,7 +12,10 @@ from discord import app_commands
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
-from yajubot.cogs.binjou import _get_or_create_binjou_webhook
+from yajubot.cogs.binjou import (
+    _BINJOU_WEBHOOK_CACHE,
+    _get_or_create_binjou_webhook,
+)
 from yajubot.cogs.proxy import (
     REPLY1_EMOJI,
     REPLY2_EMOJI,
@@ -40,6 +45,9 @@ class TranslateCog(commands.Cog):
     ) -> None:
         self.bot = bot
         self._session: aiohttp.ClientSession | None = None
+        self._webhook_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
         self._translator: TranslatorBackend = translator or build_default_translator(
             self._get_session
         )
@@ -56,6 +64,13 @@ class TranslateCog(commands.Cog):
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
         return self._session
+
+    def _get_webhook_lock(self, channel_id: int) -> asyncio.Lock:
+        lock = self._webhook_locks.get(channel_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._webhook_locks[channel_id] = lock
+        return lock
 
     async def cog_load(self) -> None:
         self.bot.tree.add_command(self._context_menu)
@@ -133,10 +148,13 @@ class TranslateCog(commands.Cog):
             )
         except TranslationError as exc:
             logger.warning("ガバガバ翻訳に失敗しました: %s", exc)
-            await interaction.followup.send(
-                "翻訳に失敗しちゃっ...たぁ！ちょ、ちょ、ちょっと待って下さい！待って！助けて！待って下さい！お願いします！ｱｱｱｱｱｱｱｱ！",
-                ephemeral=True,
-            )
+            try:
+                await interaction.followup.send(
+                    "翻訳に失敗しちゃっ...たぁ！ちょ、ちょ、ちょっと待って下さい！待って！助けて！待って下さい！お願いします！ｱｱｱｱｱｱｱｱ！",
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
             return
 
         header = self._build_reply_header(
@@ -159,14 +177,26 @@ class TranslateCog(commands.Cog):
 
         if bot_user is not None and webhook_channel is not None:
             try:
-                webhook = await _get_or_create_binjou_webhook(
-                    webhook_channel, bot_user.id
-                )
-                await webhook.send(
-                    content=output,
-                    thread=thread,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+                async with self._get_webhook_lock(webhook_channel.id):
+                    webhook = await _get_or_create_binjou_webhook(
+                        webhook_channel, bot_user.id
+                    )
+                    try:
+                        await webhook.send(
+                            content=output,
+                            thread=thread,
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                    except discord.NotFound:
+                        _BINJOU_WEBHOOK_CACHE.pop(webhook_channel.id, None)
+                        webhook = await _get_or_create_binjou_webhook(
+                            webhook_channel, bot_user.id
+                        )
+                        await webhook.send(
+                            content=output,
+                            thread=thread,
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
                 try:
                     await interaction.delete_original_response()
                 except discord.HTTPException:
@@ -178,10 +208,13 @@ class TranslateCog(commands.Cog):
                     exc,
                 )
 
-        await interaction.followup.send(
-            output,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        try:
+            await interaction.followup.send(
+                output,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            pass
 
     async def gabagaba_context_menu(
         self,

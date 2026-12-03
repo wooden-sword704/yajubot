@@ -6,10 +6,13 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import os
 import sqlite3
 import threading
 import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -25,6 +28,7 @@ DEFAULT_DB_PATH = Path("data/yajubot.db")
 DEFAULT_KEY_PATH = Path("data/.log_key")
 DEFAULT_MAX_RECORDS = 1_000_000
 _ZLIB_MAGIC_HEADER = b"\x00ZLIB\x00"
+_SQLITE_INT64_MAX = (1 << 63) - 1
 
 DEFAULT_DISBOARD_BOT_ID: int = 302050872383242240
 DEFAULT_DISSOKU_BOT_ID: int = 761562078095867916
@@ -75,11 +79,23 @@ class LogCipher:
                 else:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     fernet_key = Fernet.generate_key()
-                    path.write_bytes(fernet_key)
                     try:
-                        os.chmod(path, 0o600)
-                    except OSError:
-                        pass
+                        fd = os.open(
+                            path,
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                            0o600,
+                        )
+                    except FileExistsError:
+                        fernet_key = _normalize_fernet_key(
+                            path.read_text(encoding="utf-8")
+                        )
+                    else:
+                        with os.fdopen(fd, "wb") as f:
+                            f.write(fernet_key)
+                        try:
+                            os.chmod(path, 0o600)
+                        except OSError:
+                            pass
             else:
                 fernet_key = Fernet.generate_key()
 
@@ -230,16 +246,37 @@ class ProxyStorage:
         self._guild_settings_cache: dict[int, GuildSettings] = {}
         self._bump_settings_cache: dict[int, BumpNotifySettings] = {}
         self._lock = threading.Lock()
+        self._closed = False
         self._conn = sqlite3.connect(self._db_path_str, check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
-        self._init_schema()
-        self._auto_restore_role_backup_if_empty()
+        try:
+            self._init_schema()
+            self._auto_restore_role_backup_if_empty()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    @contextmanager
+    def _immediate_tx_locked(self) -> Iterator[None]:
+        """`self._lock` 保持下で SQLite の BEGIN IMMEDIATE トランザクションを実行する。"""
+        if self._conn.in_transaction:
+            self._conn.commit()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+            raise
+        else:
+            if self._conn.in_transaction:
+                self._conn.commit()
 
     def _init_schema(self) -> None:
         with self._lock:
             cur = self._conn.cursor()
             cur.execute("PRAGMA foreign_keys = ON;")
-            cur.execute("PRAGMA busy_timeout = 5000;")
+            cur.execute("PRAGMA busy_timeout = 10000;")
             if not self._is_memory:
                 cur.execute("PRAGMA journal_mode=WAL;")
                 cur.execute("PRAGMA synchronous=NORMAL;")
@@ -523,11 +560,27 @@ class ProxyStorage:
                 );
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS proxy_launchers (
+                    channel_id INTEGER PRIMARY KEY,
+                    message_id INTEGER NOT NULL
+                );
+                """
+            )
+            self._enforce_record_limit_locked(force=True)
             self._conn.commit()
+
+    @property
+    def is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            if not self._closed:
+                self._closed = True
+                self._conn.close()
 
     # --- 日次メディア通信量 ---
 
@@ -548,33 +601,94 @@ class ProxyStorage:
         target_date = date_jst or _now_jst_str()[:10]
         added = max(0, int(bytes_count))
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO daily_media_traffic (date_jst, total_bytes)
-                VALUES (?, ?)
-                ON CONFLICT(date_jst) DO UPDATE SET
-                    total_bytes = daily_media_traffic.total_bytes + excluded.total_bytes
-                """,
-                (target_date, added),
-            )
-            self._conn.commit()
-            row = self._conn.execute(
-                "SELECT total_bytes FROM daily_media_traffic WHERE date_jst = ?",
-                (target_date,),
-            ).fetchone()
-            return int(row[0]) if row is not None else added
+            with self._immediate_tx_locked():
+                row = self._conn.execute(
+                    "SELECT total_bytes FROM daily_media_traffic WHERE date_jst = ?",
+                    (target_date,),
+                ).fetchone()
+                current = int(row[0]) if row is not None else 0
+                new_total = min(_SQLITE_INT64_MAX, current + added)
+                self._conn.execute(
+                    """
+                    INSERT INTO daily_media_traffic (date_jst, total_bytes)
+                    VALUES (?, ?)
+                    ON CONFLICT(date_jst) DO UPDATE SET
+                        total_bytes = excluded.total_bytes
+                    """,
+                    (target_date, new_total),
+                )
+                return new_total
+
+    def try_reserve_daily_media_traffic(
+        self,
+        byte_count: int,
+        daily_limit: int,
+        date_jst: str | None = None,
+    ) -> tuple[bool, int]:
+        """指定日（JST YYYY-MM-DD、省略時は本日）のメディア通信量枠を原子的に予約する。"""
+        target_date = date_jst or _now_jst_str()[:10]
+        reserve = max(0, int(byte_count))
+        limit = max(0, int(daily_limit))
+        with self._lock:
+            with self._immediate_tx_locked():
+                row = self._conn.execute(
+                    "SELECT total_bytes FROM daily_media_traffic WHERE date_jst = ?",
+                    (target_date,),
+                ).fetchone()
+                current = int(row[0]) if row is not None else 0
+                if current + reserve > limit:
+                    return False, current
+                new_total = min(_SQLITE_INT64_MAX, current + reserve)
+                self._conn.execute(
+                    """
+                    INSERT INTO daily_media_traffic (date_jst, total_bytes)
+                    VALUES (?, ?)
+                    ON CONFLICT(date_jst) DO UPDATE SET
+                        total_bytes = excluded.total_bytes
+                    """,
+                    (target_date, new_total),
+                )
+                return True, new_total
+
+    def adjust_daily_media_traffic(
+        self, delta: int, date_jst: str | None = None
+    ) -> int:
+        """指定日（JST YYYY-MM-DD、省略時は本日）の累計メディア通信量を原子的に増減（下限0）する。"""
+        target_date = date_jst or _now_jst_str()[:10]
+        diff = int(delta)
+        with self._lock:
+            with self._immediate_tx_locked():
+                row = self._conn.execute(
+                    "SELECT total_bytes FROM daily_media_traffic WHERE date_jst = ?",
+                    (target_date,),
+                ).fetchone()
+                current = int(row[0]) if row is not None else 0
+                new_total = max(0, min(_SQLITE_INT64_MAX, current + diff))
+                self._conn.execute(
+                    """
+                    INSERT INTO daily_media_traffic (date_jst, total_bytes)
+                    VALUES (?, ?)
+                    ON CONFLICT(date_jst) DO UPDATE SET
+                        total_bytes = excluded.total_bytes
+                    """,
+                    (target_date, new_total),
+                )
+                return new_total
 
     # --- ギルド設定 ---
 
     def get_guild_settings(self, guild_id: int) -> GuildSettings:
+        with self._lock:
+            return self._get_guild_settings_locked(guild_id)
+
+    def _get_guild_settings_locked(self, guild_id: int) -> GuildSettings:
         cached = self._guild_settings_cache.get(guild_id)
         if cached is not None:
             return cached
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT proxy_role_ids, admin_role_ids, log_channel_id, binjou_channel_ids, binjou_probability, stage_mod_role_ids, self_assignable_role_ids, tadocoin_excluded_channel_ids, binjou_channels_inverted, tadocoin_excluded_channels_inverted FROM guild_settings WHERE guild_id = ?",
-                (guild_id,),
-            ).fetchone()
+        row = self._conn.execute(
+            "SELECT proxy_role_ids, admin_role_ids, log_channel_id, binjou_channel_ids, binjou_probability, stage_mod_role_ids, self_assignable_role_ids, tadocoin_excluded_channel_ids, binjou_channels_inverted, tadocoin_excluded_channels_inverted FROM guild_settings WHERE guild_id = ?",
+            (guild_id,),
+        ).fetchone()
         if row is None:
             result = GuildSettings(guild_id=guild_id)
             if len(self._guild_settings_cache) >= 2000:
@@ -634,115 +748,120 @@ class ProxyStorage:
         self._guild_settings_cache[guild_id] = result
         return result
 
-    def _invalidate_guild_settings(self, guild_id: int) -> None:
+    def _invalidate_guild_settings_locked(self, guild_id: int) -> None:
         self._guild_settings_cache.pop(guild_id, None)
 
     def set_log_channel(
         self, guild_id: int, channel_id: int | None
     ) -> GuildSettings:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO guild_settings (guild_id, log_channel_id)
-                VALUES (?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET log_channel_id = excluded.log_channel_id
-                """,
-                (guild_id, channel_id),
-            )
-            self._conn.commit()
-        self._invalidate_guild_settings(guild_id)
-        return self.get_guild_settings(guild_id)
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, log_channel_id)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET log_channel_id = excluded.log_channel_id
+                    """,
+                    (guild_id, channel_id),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
 
     def set_proxy_roles(self, guild_id: int, role_ids: list[int]) -> GuildSettings:
         serialized = json.dumps(sorted(set(int(r) for r in role_ids)))
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO guild_settings (guild_id, proxy_role_ids)
-                VALUES (?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET proxy_role_ids = excluded.proxy_role_ids
-                """,
-                (guild_id, serialized),
-            )
-            self._conn.commit()
-        self._invalidate_guild_settings(guild_id)
-        return self.get_guild_settings(guild_id)
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, proxy_role_ids)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET proxy_role_ids = excluded.proxy_role_ids
+                    """,
+                    (guild_id, serialized),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
 
     def set_admin_roles(self, guild_id: int, role_ids: list[int]) -> GuildSettings:
         serialized = json.dumps(sorted(set(int(r) for r in role_ids)))
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO guild_settings (guild_id, admin_role_ids)
-                VALUES (?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET admin_role_ids = excluded.admin_role_ids
-                """,
-                (guild_id, serialized),
-            )
-            self._conn.commit()
-        self._invalidate_guild_settings(guild_id)
-        return self.get_guild_settings(guild_id)
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, admin_role_ids)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET admin_role_ids = excluded.admin_role_ids
+                    """,
+                    (guild_id, serialized),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
 
     def set_binjou_channels(self, guild_id: int, channel_ids: list[int]) -> GuildSettings:
         serialized = json.dumps(sorted(set(int(c) for c in channel_ids)))
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO guild_settings (guild_id, binjou_channel_ids)
-                VALUES (?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET binjou_channel_ids = excluded.binjou_channel_ids
-                """,
-                (guild_id, serialized),
-            )
-            self._conn.commit()
-        self._invalidate_guild_settings(guild_id)
-        return self.get_guild_settings(guild_id)
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, binjou_channel_ids)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET binjou_channel_ids = excluded.binjou_channel_ids
+                    """,
+                    (guild_id, serialized),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
 
     def set_binjou_probability(self, guild_id: int, probability: float) -> GuildSettings:
-        clamped = max(0.0, min(100.0, float(probability)))
+        val = float(probability)
+        if not math.isfinite(val):
+            raise ValueError("binjou_probability must be a finite number")
+        clamped = max(0.0, min(100.0, val))
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO guild_settings (guild_id, binjou_probability)
-                VALUES (?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET binjou_probability = excluded.binjou_probability
-                """,
-                (guild_id, clamped),
-            )
-            self._conn.commit()
-        self._invalidate_guild_settings(guild_id)
-        return self.get_guild_settings(guild_id)
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, binjou_probability)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET binjou_probability = excluded.binjou_probability
+                    """,
+                    (guild_id, clamped),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
 
     def set_stage_mod_roles(self, guild_id: int, role_ids: list[int]) -> GuildSettings:
         serialized = json.dumps(sorted(set(int(r) for r in role_ids)))
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO guild_settings (guild_id, stage_mod_role_ids)
-                VALUES (?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET stage_mod_role_ids = excluded.stage_mod_role_ids
-                """,
-                (guild_id, serialized),
-            )
-            self._conn.commit()
-        self._invalidate_guild_settings(guild_id)
-        return self.get_guild_settings(guild_id)
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, stage_mod_role_ids)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET stage_mod_role_ids = excluded.stage_mod_role_ids
+                    """,
+                    (guild_id, serialized),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
 
     def set_self_assignable_roles(self, guild_id: int, role_ids: list[int]) -> GuildSettings:
         serialized = json.dumps(sorted(set(int(r) for r in role_ids)))
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO guild_settings (guild_id, self_assignable_role_ids)
-                VALUES (?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET self_assignable_role_ids = excluded.self_assignable_role_ids
-                """,
-                (guild_id, serialized),
-            )
-            self._conn.commit()
+            try:
+                with self._immediate_tx_locked():
+                    self._conn.execute(
+                        """
+                        INSERT INTO guild_settings (guild_id, self_assignable_role_ids)
+                        VALUES (?, ?)
+                        ON CONFLICT(guild_id) DO UPDATE SET self_assignable_role_ids = excluded.self_assignable_role_ids
+                        """,
+                        (guild_id, serialized),
+                    )
+            finally:
+                self._invalidate_guild_settings_locked(guild_id)
             self._sync_role_toggle_backup_locked(overwrite_guild_settings_id=guild_id)
-        self._invalidate_guild_settings(guild_id)
-        return self.get_guild_settings(guild_id)
+            return self._get_guild_settings_locked(guild_id)
 
     def get_user_toggleable_roles(self, guild_id: int, user_id: int) -> set[int]:
         with self._lock:
@@ -758,17 +877,39 @@ class ProxyStorage:
         if not role_ids:
             return
         with self._lock:
-            cur = self._conn.executemany(
-                """
-                INSERT OR IGNORE INTO user_toggleable_roles (guild_id, user_id, role_id)
-                VALUES (?, ?, ?)
-                """,
-                [(guild_id, user_id, int(rid)) for rid in role_ids],
-            )
-            inserted = cur.rowcount
-            self._conn.commit()
+            with self._immediate_tx_locked():
+                cur = self._conn.executemany(
+                    """
+                    INSERT OR IGNORE INTO user_toggleable_roles (guild_id, user_id, role_id)
+                    VALUES (?, ?, ?)
+                    """,
+                    [(guild_id, user_id, int(rid)) for rid in role_ids],
+                )
+                inserted = cur.rowcount
             if inserted:
                 self._sync_role_toggle_backup_locked()
+
+    def remove_user_toggleable_roles(
+        self, guild_id: int, user_id: int, role_ids: list[int] | set[int]
+    ) -> None:
+        target_ids = sorted({int(rid) for rid in role_ids})
+        if not target_ids:
+            return
+        with self._lock:
+            placeholders = ",".join("?" for _ in target_ids)
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    f"""
+                    DELETE FROM user_toggleable_roles
+                    WHERE guild_id = ? AND user_id = ? AND role_id IN ({placeholders})
+                    """,
+                    (guild_id, user_id, *target_ids),
+                )
+                deleted = cur.rowcount or 0
+            if deleted > 0:
+                self._sync_role_toggle_backup_locked(
+                    overwrite_user_key=(guild_id, user_id)
+                )
 
     def _load_role_backup_raw(self) -> dict[str, dict]:
         if self._role_backup_path is None or not self._role_backup_path.exists():
@@ -782,7 +923,10 @@ class ProxyStorage:
         return {"guilds": {}}
 
     def _sync_role_toggle_backup_locked(
-        self, *, overwrite_guild_settings_id: int | None = None
+        self,
+        *,
+        overwrite_guild_settings_id: int | None = None,
+        overwrite_user_key: tuple[int, int] | None = None,
     ) -> None:
         """ロール付け外し設定と対象ユーザー履歴を非暗号化 JSON に同期する。"""
         if self._role_backup_path is None:
@@ -808,6 +952,12 @@ class ProxyStorage:
                 entry.setdefault("self_assignable_role_ids", [])
             entry.setdefault("users", {})
 
+        if overwrite_user_key is not None:
+            ow_gid, ow_uid = overwrite_user_key
+            ow_entry = guilds_map.get(str(ow_gid))
+            if isinstance(ow_entry, dict) and isinstance(ow_entry.get("users"), dict):
+                ow_entry["users"].pop(str(ow_uid), None)
+
         for row in self._conn.execute(
             "SELECT guild_id, user_id, role_id FROM user_toggleable_roles"
         ).fetchall():
@@ -818,17 +968,30 @@ class ProxyStorage:
                 gid_key, {"self_assignable_role_ids": [], "users": {}}
             )
             users_map = entry.setdefault("users", {})
-            existing = set(int(x) for x in users_map.get(uid_key, []))
+            existing: set[int] = set()
+            for x in users_map.get(uid_key, []):
+                try:
+                    existing.add(int(x))
+                except (ValueError, TypeError):
+                    continue
             existing.add(rid)
             users_map[uid_key] = sorted(existing)
 
-        self._role_backup_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self._role_backup_path.with_suffix(".json.tmp")
-        tmp_path.write_text(
-            json.dumps(backup, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        os.replace(tmp_path, self._role_backup_path)
+        try:
+            self._role_backup_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path.write_text(
+                json.dumps(backup, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            os.replace(tmp_path, self._role_backup_path)
+        except OSError as exc:
+            logger.warning("非暗号化ロールバックアップの保存に失敗しました: %s", exc)
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
 
     def _auto_restore_role_backup_if_empty(self) -> None:
         if self._role_backup_path is None or not self._role_backup_path.exists():
@@ -882,18 +1045,23 @@ class ProxyStorage:
                         except (ValueError, TypeError):
                             current_roles = []
                     if not current_roles:
-                        serialized = json.dumps(
-                            sorted({int(r) for r in raw_self_roles})
-                        )
-                        self._conn.execute(
-                            """
-                            INSERT INTO guild_settings (guild_id, self_assignable_role_ids)
-                            VALUES (?, ?)
-                            ON CONFLICT(guild_id) DO UPDATE SET self_assignable_role_ids = excluded.self_assignable_role_ids
-                            """,
-                            (gid, serialized),
-                        )
-                        restored_guilds += 1
+                        parsed_roles: set[int] = set()
+                        for r in raw_self_roles:
+                            try:
+                                parsed_roles.add(int(r))
+                            except (ValueError, TypeError):
+                                continue
+                        if parsed_roles:
+                            serialized = json.dumps(sorted(parsed_roles))
+                            self._conn.execute(
+                                """
+                                INSERT INTO guild_settings (guild_id, self_assignable_role_ids)
+                                VALUES (?, ?)
+                                ON CONFLICT(guild_id) DO UPDATE SET self_assignable_role_ids = excluded.self_assignable_role_ids
+                                """,
+                                (gid, serialized),
+                            )
+                            restored_guilds += 1
 
                 users_map = gdata.get("users", {})
                 if isinstance(users_map, dict):
@@ -919,7 +1087,7 @@ class ProxyStorage:
                             if cur.rowcount and cur.rowcount > 0:
                                 restored_entries += 1
             self._conn.commit()
-        self._guild_settings_cache.clear()
+            self._guild_settings_cache.clear()
         return (restored_guilds, restored_entries)
 
     def set_tadocoin_excluded_channels(
@@ -927,17 +1095,17 @@ class ProxyStorage:
     ) -> GuildSettings:
         serialized = json.dumps(sorted(set(int(c) for c in channel_ids)))
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO guild_settings (guild_id, tadocoin_excluded_channel_ids)
-                VALUES (?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET tadocoin_excluded_channel_ids = excluded.tadocoin_excluded_channel_ids
-                """,
-                (guild_id, serialized),
-            )
-            self._conn.commit()
-        self._invalidate_guild_settings(guild_id)
-        return self.get_guild_settings(guild_id)
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, tadocoin_excluded_channel_ids)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET tadocoin_excluded_channel_ids = excluded.tadocoin_excluded_channel_ids
+                    """,
+                    (guild_id, serialized),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
 
     # --- タドコイン & リーダーボード ---
 
@@ -951,35 +1119,35 @@ class ProxyStorage:
 
     def add_tadocoin(self, guild_id: int, user_id: int, delta: int) -> int:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
-                (guild_id, user_id),
-            ).fetchone()
-            current = int(row["balance"]) if row is not None else 0
-            new_balance = max(0, current + int(delta))
-            self._conn.execute(
-                """
-                INSERT INTO tadocoin_balances (guild_id, user_id, balance)
-                VALUES (?, ?, ?)
-                ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
-                """,
-                (guild_id, user_id, new_balance),
-            )
-            self._conn.commit()
-        return new_balance
+            with self._immediate_tx_locked():
+                row = self._conn.execute(
+                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                current = int(row["balance"]) if row is not None else 0
+                new_balance = max(0, min(_SQLITE_INT64_MAX, current + int(delta)))
+                self._conn.execute(
+                    """
+                    INSERT INTO tadocoin_balances (guild_id, user_id, balance)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
+                    """,
+                    (guild_id, user_id, new_balance),
+                )
+                return new_balance
 
     def set_tadocoin(self, guild_id: int, user_id: int, amount: int) -> int:
-        new_balance = max(0, int(amount))
+        new_balance = max(0, min(_SQLITE_INT64_MAX, int(amount)))
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO tadocoin_balances (guild_id, user_id, balance)
-                VALUES (?, ?, ?)
-                ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
-                """,
-                (guild_id, user_id, new_balance),
-            )
-            self._conn.commit()
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO tadocoin_balances (guild_id, user_id, balance)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
+                    """,
+                    (guild_id, user_id, new_balance),
+                )
         return new_balance
 
     def try_spend_tadocoin(
@@ -989,24 +1157,24 @@ class ProxyStorage:
         if cost <= 0:
             return False, self.get_tadocoin_balance(guild_id, user_id)
         with self._lock:
-            row = self._conn.execute(
-                "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
-                (guild_id, user_id),
-            ).fetchone()
-            current = int(row["balance"]) if row is not None else 0
-            if current < cost:
-                return False, current
-            new_balance = current - cost
-            self._conn.execute(
-                """
-                INSERT INTO tadocoin_balances (guild_id, user_id, balance)
-                VALUES (?, ?, ?)
-                ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
-                """,
-                (guild_id, user_id, new_balance),
-            )
-            self._conn.commit()
-        return True, new_balance
+            with self._immediate_tx_locked():
+                row = self._conn.execute(
+                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                current = int(row["balance"]) if row is not None else 0
+                if current < cost:
+                    return False, current
+                new_balance = current - cost
+                self._conn.execute(
+                    """
+                    INSERT INTO tadocoin_balances (guild_id, user_id, balance)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
+                    """,
+                    (guild_id, user_id, new_balance),
+                )
+                return True, new_balance
 
     def get_tadocoin_leaderboard(
         self, guild_id: int, *, limit: int = 10
@@ -1028,35 +1196,35 @@ class ProxyStorage:
         self, guild_id: int, inverted: bool
     ) -> GuildSettings:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO guild_settings (guild_id, binjou_channels_inverted)
-                VALUES (?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET
-                    binjou_channels_inverted = excluded.binjou_channels_inverted
-                """,
-                (guild_id, 1 if inverted else 0),
-            )
-            self._conn.commit()
-        self._invalidate_guild_settings(guild_id)
-        return self.get_guild_settings(guild_id)
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, binjou_channels_inverted)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET
+                        binjou_channels_inverted = excluded.binjou_channels_inverted
+                    """,
+                    (guild_id, 1 if inverted else 0),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
 
     def set_tadocoin_excluded_channels_inverted(
         self, guild_id: int, inverted: bool
     ) -> GuildSettings:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO guild_settings (guild_id, tadocoin_excluded_channels_inverted)
-                VALUES (?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET
-                    tadocoin_excluded_channels_inverted = excluded.tadocoin_excluded_channels_inverted
-                """,
-                (guild_id, 1 if inverted else 0),
-            )
-            self._conn.commit()
-        self._invalidate_guild_settings(guild_id)
-        return self.get_guild_settings(guild_id)
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, tadocoin_excluded_channels_inverted)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET
+                        tadocoin_excluded_channels_inverted = excluded.tadocoin_excluded_channels_inverted
+                    """,
+                    (guild_id, 1 if inverted else 0),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
 
     def has_cleared_shinkei(
         self, guild_id: int, difficulty: str, user_id: int
@@ -1084,27 +1252,27 @@ class ProxyStorage:
         """神経衰弱のクリアタイムを記録し、自己ベスト更新なら True を返す。"""
         now_str = _now_jst_str()
         with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT best_time_sec FROM shinkei_records
-                WHERE guild_id = ? AND difficulty = ? AND user_id = ?
-                """,
-                (guild_id, difficulty, user_id),
-            ).fetchone()
-            if row is not None and float(row["best_time_sec"]) <= elapsed_sec:
-                return False
-            self._conn.execute(
-                """
-                INSERT INTO shinkei_records (guild_id, difficulty, user_id, best_time_sec, moves, achieved_at)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(guild_id, difficulty, user_id) DO UPDATE SET
-                    best_time_sec = excluded.best_time_sec,
-                    moves = excluded.moves,
-                    achieved_at = excluded.achieved_at
-                """,
-                (guild_id, difficulty, user_id, float(elapsed_sec), int(moves), now_str),
-            )
-            self._conn.commit()
+            with self._immediate_tx_locked():
+                row = self._conn.execute(
+                    """
+                    SELECT best_time_sec FROM shinkei_records
+                    WHERE guild_id = ? AND difficulty = ? AND user_id = ?
+                    """,
+                    (guild_id, difficulty, user_id),
+                ).fetchone()
+                if row is not None and float(row["best_time_sec"]) <= elapsed_sec:
+                    return False
+                self._conn.execute(
+                    """
+                    INSERT INTO shinkei_records (guild_id, difficulty, user_id, best_time_sec, moves, achieved_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, difficulty, user_id) DO UPDATE SET
+                        best_time_sec = excluded.best_time_sec,
+                        moves = excluded.moves,
+                        achieved_at = excluded.achieved_at
+                    """,
+                    (guild_id, difficulty, user_id, float(elapsed_sec), int(moves), now_str),
+                )
         return True
 
     def get_shinkei_leaderboard(
@@ -1132,21 +1300,21 @@ class ProxyStorage:
         self, guild_id: int, role_id: int, weekly_cost: int
     ) -> None:
         with self._lock:
-            if weekly_cost <= 0:
-                self._conn.execute(
-                    "DELETE FROM sub_role_plans WHERE guild_id = ? AND role_id = ?",
-                    (guild_id, role_id),
-                )
-            else:
-                self._conn.execute(
-                    """
-                    INSERT INTO sub_role_plans (guild_id, role_id, weekly_cost)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(guild_id, role_id) DO UPDATE SET weekly_cost = excluded.weekly_cost
-                    """,
-                    (guild_id, role_id, int(weekly_cost)),
-                )
-            self._conn.commit()
+            with self._immediate_tx_locked():
+                if weekly_cost <= 0:
+                    self._conn.execute(
+                        "DELETE FROM sub_role_plans WHERE guild_id = ? AND role_id = ?",
+                        (guild_id, role_id),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        INSERT INTO sub_role_plans (guild_id, role_id, weekly_cost)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(guild_id, role_id) DO UPDATE SET weekly_cost = excluded.weekly_cost
+                        """,
+                        (guild_id, role_id, int(weekly_cost)),
+                    )
 
     def get_sub_role_plans(self, guild_id: int) -> dict[int, int]:
         with self._lock:
@@ -1160,25 +1328,25 @@ class ProxyStorage:
         self, guild_id: int, user_id: int, role_id: int, next_billing_ts: int
     ) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO user_role_subscriptions (guild_id, user_id, role_id, next_billing_ts)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(guild_id, user_id, role_id) DO UPDATE SET next_billing_ts = excluded.next_billing_ts
-                """,
-                (guild_id, user_id, role_id, int(next_billing_ts)),
-            )
-            self._conn.commit()
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO user_role_subscriptions (guild_id, user_id, role_id, next_billing_ts)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(guild_id, user_id, role_id) DO UPDATE SET next_billing_ts = excluded.next_billing_ts
+                    """,
+                    (guild_id, user_id, role_id, int(next_billing_ts)),
+                )
 
     def unsubscribe_user_role(
         self, guild_id: int, user_id: int, role_id: int
     ) -> None:
         with self._lock:
-            self._conn.execute(
-                "DELETE FROM user_role_subscriptions WHERE guild_id = ? AND user_id = ? AND role_id = ?",
-                (guild_id, user_id, role_id),
-            )
-            self._conn.commit()
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    "DELETE FROM user_role_subscriptions WHERE guild_id = ? AND user_id = ? AND role_id = ?",
+                    (guild_id, user_id, role_id),
+                )
 
     def get_user_subscriptions(self, guild_id: int, user_id: int) -> dict[int, int]:
         with self._lock:
@@ -1239,15 +1407,15 @@ class ProxyStorage:
         self, guild_id: int, user_id: int, role_id: int, next_billing_ts: int
     ) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                UPDATE user_role_subscriptions
-                SET next_billing_ts = ?
-                WHERE guild_id = ? AND user_id = ? AND role_id = ?
-                """,
-                (int(next_billing_ts), guild_id, user_id, role_id),
-            )
-            self._conn.commit()
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    UPDATE user_role_subscriptions
+                    SET next_billing_ts = ?
+                    WHERE guild_id = ? AND user_id = ? AND role_id = ?
+                    """,
+                    (int(next_billing_ts), guild_id, user_id, role_id),
+                )
 
     def is_sub_notify_muted(
         self, guild_id: int, user_id: int, *, role_id: int | None = None
@@ -1275,26 +1443,26 @@ class ProxyStorage:
     ) -> None:
         val = 1 if muted else 0
         with self._lock:
-            if role_id is None:
-                self._conn.execute(
-                    "UPDATE user_role_subscriptions SET notify_muted = ? WHERE guild_id = ? AND user_id = ?",
-                    (val, guild_id, user_id),
-                )
-            else:
-                self._conn.execute(
-                    "UPDATE user_role_subscriptions SET notify_muted = ? WHERE guild_id = ? AND user_id = ? AND role_id = ?",
-                    (val, guild_id, user_id, role_id),
-                )
-            self._conn.commit()
+            with self._immediate_tx_locked():
+                if role_id is None:
+                    self._conn.execute(
+                        "UPDATE user_role_subscriptions SET notify_muted = ? WHERE guild_id = ? AND user_id = ?",
+                        (val, guild_id, user_id),
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE user_role_subscriptions SET notify_muted = ? WHERE guild_id = ? AND user_id = ? AND role_id = ?",
+                        (val, guild_id, user_id, role_id),
+                    )
 
     def unmute_user_sub_notifications(self, user_id: int) -> int:
         with self._lock:
-            cur = self._conn.execute(
-                "UPDATE user_role_subscriptions SET notify_muted = 0 WHERE user_id = ? AND notify_muted = 1",
-                (user_id,),
-            )
-            self._conn.commit()
-            return cur.rowcount or 0
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    "UPDATE user_role_subscriptions SET notify_muted = 0 WHERE user_id = ? AND notify_muted = 1",
+                    (user_id,),
+                )
+                return cur.rowcount or 0
 
     def get_meta(self, key: str) -> str | None:
         with self._lock:
@@ -1306,28 +1474,30 @@ class ProxyStorage:
 
     def set_meta(self, key: str, value: str) -> None:
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO bot_meta (key, value)
-                VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value
-                """,
-                (key, value),
-            )
-            self._conn.commit()
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO bot_meta (key, value)
+                    VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value
+                    """,
+                    (key, value),
+                )
 
     def reset_all_data(self) -> None:
         """DB 内の全テーブルおよび非暗号化ロールバックアップを完全に初期化する。"""
         with self._lock:
-            tables = [
-                r["name"]
-                for r in self._conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
-                ).fetchall()
-            ]
-            for table_name in tables:
-                self._conn.execute(f'DELETE FROM "{table_name}";')
-            self._conn.commit()
+            if self._closed:
+                return
+            with self._immediate_tx_locked():
+                tables = [
+                    r["name"]
+                    for r in self._conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                    ).fetchall()
+                ]
+                for table_name in tables:
+                    self._conn.execute(f'DELETE FROM "{table_name}";')
             self._guild_settings_cache.clear()
             self._bump_settings_cache.clear()
             if self._role_backup_path is not None and self._role_backup_path.exists():
@@ -1351,64 +1521,66 @@ class ProxyStorage:
         encrypted = self._cipher.encrypt(content)
         now = _now_jst_str()
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO proxy_messages (
-                    proxy_msg_id, guild_id, channel_id, author_id,
-                    reply_target_id, content_enc, created_at, edited_at,
-                    is_deleted, deleted_at
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO proxy_messages (
+                        proxy_msg_id, guild_id, channel_id, author_id,
+                        reply_target_id, content_enc, created_at, edited_at,
+                        is_deleted, deleted_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL)
+                    """,
+                    (
+                        proxy_msg_id,
+                        guild_id,
+                        channel_id,
+                        author_id,
+                        reply_target_id,
+                        encrypted,
+                        now,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL)
-                """,
-                (
-                    proxy_msg_id,
-                    guild_id,
-                    channel_id,
-                    author_id,
-                    reply_target_id,
-                    encrypted,
-                    now,
-                ),
-            )
-            self._enforce_record_limit_locked()
-            self._conn.commit()
+                self._enforce_record_limit_locked()
 
-    def _enforce_record_limit_locked(self) -> None:
+    def _enforce_record_limit_locked(self, *, force: bool = False) -> None:
         if self._max_records <= 0:
             return
-        self._write_ops_since_trim += 1
-        # 大容量本番設定時は 500 回書き込みごとにまとめて間引き、毎回の COUNT(*) を回避する
-        if self._max_records > 1000 and self._write_ops_since_trim < 500:
-            return
+        if not force:
+            self._write_ops_since_trim += 1
+            # 大容量本番設定時は 500 回書き込みごとにまとめて間引き、毎回のトリムを回避する
+            if self._max_records > 1000 and self._write_ops_since_trim < 500:
+                return
         self._write_ops_since_trim = 0
-        row = self._conn.execute("SELECT COUNT(*) AS cnt FROM proxy_messages").fetchone()
-        if row is not None and row["cnt"] > self._max_records:
-            excess = row["cnt"] - self._max_records
+
+        cutoff_row = self._conn.execute(
+            "SELECT proxy_msg_id FROM proxy_messages ORDER BY proxy_msg_id DESC LIMIT 1 OFFSET ?",
+            (self._max_records - 1,),
+        ).fetchone()
+        if cutoff_row is not None:
+            cutoff_msg_id = int(cutoff_row["proxy_msg_id"])
             self._conn.execute(
-                """
-                DELETE FROM proxy_messages
-                WHERE proxy_msg_id IN (
-                    SELECT proxy_msg_id FROM proxy_messages
-                    ORDER BY created_at ASC, proxy_msg_id ASC
-                    LIMIT ?
-                )
-                """,
-                (excess,),
+                "DELETE FROM proxy_messages WHERE proxy_msg_id < ?",
+                (cutoff_msg_id,),
             )
 
-        hist_row = self._conn.execute("SELECT COUNT(*) AS cnt FROM proxy_edit_history").fetchone()
-        if hist_row is not None and hist_row["cnt"] > self._max_records:
-            hist_excess = hist_row["cnt"] - self._max_records
+        # 親メッセージが存在しない孤立した編集履歴を削除
+        self._conn.execute(
+            """
+            DELETE FROM proxy_edit_history
+            WHERE proxy_msg_id NOT IN (SELECT proxy_msg_id FROM proxy_messages)
+            """
+        )
+
+        hist_cutoff = self._conn.execute(
+            "SELECT id FROM proxy_edit_history ORDER BY id DESC LIMIT 1 OFFSET ?",
+            (self._max_records - 1,),
+        ).fetchone()
+        if hist_cutoff is not None:
+            cutoff_hist_id = int(hist_cutoff["id"])
             self._conn.execute(
-                """
-                DELETE FROM proxy_edit_history
-                WHERE id IN (
-                    SELECT id FROM proxy_edit_history
-                    ORDER BY id ASC
-                    LIMIT ?
-                )
-                """,
-                (hist_excess,),
+                "DELETE FROM proxy_edit_history WHERE id < ?",
+                (cutoff_hist_id,),
             )
 
     def update_proxy_message_content(
@@ -1420,34 +1592,42 @@ class ProxyStorage:
         """
         new_encrypted = self._cipher.encrypt(new_content)
         now = _now_jst_str()
-        old_content: str | None = None
+        old_encrypted: bytes | None = None
         with self._lock:
-            row = self._conn.execute(
-                "SELECT guild_id, content_enc FROM proxy_messages WHERE proxy_msg_id = ?",
-                (proxy_msg_id,),
-            ).fetchone()
-            if row is not None:
-                old_encrypted = bytes(row["content_enc"])
-                old_content = self._cipher.decrypt(old_encrypted)
-                self._conn.execute(
-                    """
-                    INSERT INTO proxy_edit_history (
-                        proxy_msg_id, guild_id, old_content_enc, new_content_enc, edited_at
+            with self._immediate_tx_locked():
+                row = self._conn.execute(
+                    "SELECT guild_id, content_enc FROM proxy_messages WHERE proxy_msg_id = ?",
+                    (proxy_msg_id,),
+                ).fetchone()
+                if row is not None:
+                    old_encrypted = bytes(row["content_enc"])
+                    self._conn.execute(
+                        """
+                        INSERT INTO proxy_edit_history (
+                            proxy_msg_id, guild_id, old_content_enc, new_content_enc, edited_at
+                        )
+                        VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            proxy_msg_id,
+                            int(row["guild_id"]),
+                            old_encrypted,
+                            new_encrypted,
+                            now,
+                        ),
                     )
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (proxy_msg_id, int(row["guild_id"]), old_encrypted, new_encrypted, now),
-                )
-                self._conn.execute(
-                    """
-                    UPDATE proxy_messages
-                    SET content_enc = ?, edited_at = ?
-                    WHERE proxy_msg_id = ?
-                    """,
-                    (new_encrypted, now, proxy_msg_id),
-                )
-                self._enforce_record_limit_locked()
-                self._conn.commit()
+                    self._conn.execute(
+                        """
+                        UPDATE proxy_messages
+                        SET content_enc = ?, edited_at = ?
+                        WHERE proxy_msg_id = ?
+                        """,
+                        (new_encrypted, now, proxy_msg_id),
+                    )
+                    self._enforce_record_limit_locked()
+        old_content = (
+            self._cipher.decrypt(old_encrypted) if old_encrypted is not None else None
+        )
         return old_content, now
 
     def get_edit_history(
@@ -1478,16 +1658,16 @@ class ProxyStorage:
     def mark_proxy_message_deleted(self, proxy_msg_id: int) -> bool:
         now = _now_jst_str()
         with self._lock:
-            cur = self._conn.execute(
-                """
-                UPDATE proxy_messages
-                SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?)
-                WHERE proxy_msg_id = ? AND is_deleted = 0
-                """,
-                (now, proxy_msg_id),
-            )
-            self._conn.commit()
-            return cur.rowcount > 0
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    """
+                    UPDATE proxy_messages
+                    SET is_deleted = 1, deleted_at = COALESCE(deleted_at, ?)
+                    WHERE proxy_msg_id = ? AND is_deleted = 0
+                    """,
+                    (now, proxy_msg_id),
+                )
+                return cur.rowcount > 0
 
     def get_proxy_author_id(self, proxy_msg_id: int) -> int | None:
         with self._lock:
@@ -1584,27 +1764,27 @@ class ProxyStorage:
         """おみくじ結果を保存し、引いた日時（JST）を返す。"""
         now = _now_jst_str()
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT OR REPLACE INTO omikuji_history (
-                    guild_id, user_id, drawn_date, result_name, drawn_at
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT OR REPLACE INTO omikuji_history (
+                        guild_id, user_id, drawn_date, result_name, drawn_at
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (guild_id, user_id, today_jst, result_name, now),
                 )
-                VALUES (?, ?, ?, ?, ?)
-                """,
-                (guild_id, user_id, today_jst, result_name, now),
-            )
-            self._conn.commit()
         return now
 
     def reset_omikuji_cooldown(self, guild_id: int, user_id: int) -> bool:
         """デバッグ用：指定ユーザーのおみくじクールダウン（本日の記録）をリセットする。"""
         with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM omikuji_history WHERE guild_id = ? AND user_id = ?",
-                (guild_id, user_id),
-            )
-            self._conn.commit()
-            return cur.rowcount > 0
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    "DELETE FROM omikuji_history WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                )
+                return cur.rowcount > 0
 
     # --- ルーレット機能 ---
 
@@ -1620,17 +1800,17 @@ class ProxyStorage:
         description: str = "",
     ) -> RouletteRecord:
         with self._lock:
-            cur = self._conn.execute(
-                """
-                INSERT INTO roulettes (
-                    guild_id, channel_id, owner_id, title, max_per_user, max_length, deadline_ts, description, status
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    """
+                    INSERT INTO roulettes (
+                        guild_id, channel_id, owner_id, title, max_per_user, max_length, deadline_ts, description, status
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open')
+                    """,
+                    (guild_id, channel_id, owner_id, title, max_per_user, max_length, deadline_ts, description),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open')
-                """,
-                (guild_id, channel_id, owner_id, title, max_per_user, max_length, deadline_ts, description),
-            )
-            self._conn.commit()
-            rid = int(cur.lastrowid)
+                rid = int(cur.lastrowid)
         return RouletteRecord(
             id=rid,
             guild_id=guild_id,
@@ -1647,19 +1827,41 @@ class ProxyStorage:
 
     def set_roulette_message_id(self, roulette_id: int, message_id: int) -> None:
         with self._lock:
-            self._conn.execute(
-                "UPDATE roulettes SET message_id = ? WHERE id = ?",
-                (message_id, roulette_id),
-            )
-            self._conn.commit()
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    "UPDATE roulettes SET message_id = ? WHERE id = ?",
+                    (message_id, roulette_id),
+                )
 
     def set_roulette_status(self, roulette_id: int, status: str) -> None:
         with self._lock:
-            self._conn.execute(
-                "UPDATE roulettes SET status = ? WHERE id = ?",
-                (status, roulette_id),
-            )
-            self._conn.commit()
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    "UPDATE roulettes SET status = ? WHERE id = ?",
+                    (status, roulette_id),
+                )
+
+    def try_claim_roulette_status(
+        self,
+        roulette_id: int,
+        expected_statuses: tuple[str, ...],
+        new_status: str,
+    ) -> bool:
+        """ルーレットのステータスが expected_statuses に一致する場合のみ原子的に更新する。"""
+        if not expected_statuses:
+            return False
+        placeholders = ",".join("?" for _ in expected_statuses)
+        with self._lock:
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    f"""
+                    UPDATE roulettes
+                    SET status = ?
+                    WHERE id = ? AND status IN ({placeholders})
+                    """,
+                    (new_status, roulette_id, *expected_statuses),
+                )
+                return (cur.rowcount or 0) > 0
 
     def get_roulette(self, roulette_id: int) -> RouletteRecord | None:
         with self._lock:
@@ -1739,27 +1941,27 @@ class ProxyStorage:
 
     def delete_roulette(self, roulette_id: int) -> bool:
         with self._lock:
-            self._conn.execute(
-                "DELETE FROM roulette_candidates WHERE roulette_id = ?",
-                (roulette_id,),
-            )
-            cur = self._conn.execute(
-                "DELETE FROM roulettes WHERE id = ?",
-                (roulette_id,),
-            )
-            self._conn.commit()
-            return cur.rowcount > 0
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    "DELETE FROM roulette_candidates WHERE roulette_id = ?",
+                    (roulette_id,),
+                )
+                cur = self._conn.execute(
+                    "DELETE FROM roulettes WHERE id = ?",
+                    (roulette_id,),
+                )
+                return cur.rowcount > 0
 
     def add_roulette_candidate(
         self, roulette_id: int, user_id: int, text: str
     ) -> RouletteCandidateRecord:
         with self._lock:
-            cur = self._conn.execute(
-                "INSERT INTO roulette_candidates (roulette_id, user_id, text) VALUES (?, ?, ?)",
-                (roulette_id, user_id, text),
-            )
-            self._conn.commit()
-            cid = int(cur.lastrowid)
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    "INSERT INTO roulette_candidates (roulette_id, user_id, text) VALUES (?, ?, ?)",
+                    (roulette_id, user_id, text),
+                )
+                cid = int(cur.lastrowid)
         return RouletteCandidateRecord(
             id=cid, roulette_id=roulette_id, user_id=user_id, text=text
         )
@@ -1790,29 +1992,32 @@ class ProxyStorage:
 
     def delete_roulette_candidate(self, candidate_id: int) -> bool:
         with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM roulette_candidates WHERE id = ?",
-                (candidate_id,),
-            )
-            self._conn.commit()
-            return cur.rowcount > 0
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    "DELETE FROM roulette_candidates WHERE id = ?",
+                    (candidate_id,),
+                )
+                return cur.rowcount > 0
 
     # --- Bump / Up 通知設定・リマインダー ---
 
     def get_bump_notify_settings(self, guild_id: int) -> BumpNotifySettings:
+        with self._lock:
+            return self._get_bump_notify_settings_locked(guild_id)
+
+    def _get_bump_notify_settings_locked(self, guild_id: int) -> BumpNotifySettings:
         cached = self._bump_settings_cache.get(guild_id)
         if cached is not None:
             return cached
-        with self._lock:
-            row = self._conn.execute(
-                """
-                SELECT guild_id, channel_id, bump_enabled, up_enabled,
-                       bump_delay_minutes, up_delay_minutes, bump_bot_id, up_bot_id
-                FROM bump_notify_settings
-                WHERE guild_id = ?
-                """,
-                (guild_id,),
-            ).fetchone()
+        row = self._conn.execute(
+            """
+            SELECT guild_id, channel_id, bump_enabled, up_enabled,
+                   bump_delay_minutes, up_delay_minutes, bump_bot_id, up_bot_id
+            FROM bump_notify_settings
+            WHERE guild_id = ?
+            """,
+            (guild_id,),
+        ).fetchone()
         if row is None:
             result = BumpNotifySettings(guild_id=guild_id)
         else:
@@ -1843,64 +2048,64 @@ class ProxyStorage:
         bump_bot_id: int | None = None,
         up_bot_id: int | None = None,
     ) -> BumpNotifySettings:
-        current = self.get_bump_notify_settings(guild_id)
-        next_channel = (
-            current.channel_id
-            if channel_id is _UNSET
-            else (int(channel_id) if channel_id is not None else None)
-        )
-        next_bump_enabled = (
-            current.bump_enabled if bump_enabled is None else bool(bump_enabled)
-        )
-        next_up_enabled = (
-            current.up_enabled if up_enabled is None else bool(up_enabled)
-        )
-        next_bump_delay = (
-            current.bump_delay_minutes
-            if bump_delay_minutes is None
-            else max(1, int(bump_delay_minutes))
-        )
-        next_up_delay = (
-            current.up_delay_minutes
-            if up_delay_minutes is None
-            else max(1, int(up_delay_minutes))
-        )
-        next_bump_bot = (
-            current.bump_bot_id if bump_bot_id is None else int(bump_bot_id)
-        )
-        next_up_bot = current.up_bot_id if up_bot_id is None else int(up_bot_id)
-
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO bump_notify_settings (
-                    guild_id, channel_id, bump_enabled, up_enabled,
-                    bump_delay_minutes, up_delay_minutes, bump_bot_id, up_bot_id
+            with self._immediate_tx_locked():
+                current = self._get_bump_notify_settings_locked(guild_id)
+                next_channel = (
+                    current.channel_id
+                    if channel_id is _UNSET
+                    else (int(channel_id) if channel_id is not None else None)
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(guild_id) DO UPDATE SET
-                    channel_id = excluded.channel_id,
-                    bump_enabled = excluded.bump_enabled,
-                    up_enabled = excluded.up_enabled,
-                    bump_delay_minutes = excluded.bump_delay_minutes,
-                    up_delay_minutes = excluded.up_delay_minutes,
-                    bump_bot_id = excluded.bump_bot_id,
-                    up_bot_id = excluded.up_bot_id
-                """,
-                (
-                    guild_id,
-                    next_channel,
-                    int(next_bump_enabled),
-                    int(next_up_enabled),
-                    next_bump_delay,
-                    next_up_delay,
-                    next_bump_bot,
-                    next_up_bot,
-                ),
-            )
-            self._conn.commit()
-        self._bump_settings_cache.pop(guild_id, None)
-        return self.get_bump_notify_settings(guild_id)
+                next_bump_enabled = (
+                    current.bump_enabled if bump_enabled is None else bool(bump_enabled)
+                )
+                next_up_enabled = (
+                    current.up_enabled if up_enabled is None else bool(up_enabled)
+                )
+                next_bump_delay = (
+                    current.bump_delay_minutes
+                    if bump_delay_minutes is None
+                    else max(1, int(bump_delay_minutes))
+                )
+                next_up_delay = (
+                    current.up_delay_minutes
+                    if up_delay_minutes is None
+                    else max(1, int(up_delay_minutes))
+                )
+                next_bump_bot = (
+                    current.bump_bot_id if bump_bot_id is None else int(bump_bot_id)
+                )
+                next_up_bot = current.up_bot_id if up_bot_id is None else int(up_bot_id)
+
+                self._conn.execute(
+                    """
+                    INSERT INTO bump_notify_settings (
+                        guild_id, channel_id, bump_enabled, up_enabled,
+                        bump_delay_minutes, up_delay_minutes, bump_bot_id, up_bot_id
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET
+                        channel_id = excluded.channel_id,
+                        bump_enabled = excluded.bump_enabled,
+                        up_enabled = excluded.up_enabled,
+                        bump_delay_minutes = excluded.bump_delay_minutes,
+                        up_delay_minutes = excluded.up_delay_minutes,
+                        bump_bot_id = excluded.bump_bot_id,
+                        up_bot_id = excluded.up_bot_id
+                    """,
+                    (
+                        guild_id,
+                        next_channel,
+                        int(next_bump_enabled),
+                        int(next_up_enabled),
+                        next_bump_delay,
+                        next_up_delay,
+                        next_bump_bot,
+                        next_up_bot,
+                    ),
+                )
+            self._bump_settings_cache.pop(guild_id, None)
+            return self._get_bump_notify_settings_locked(guild_id)
 
     def upsert_bump_reminder(
         self,
@@ -1913,21 +2118,21 @@ class ProxyStorage:
     ) -> BumpReminderRecord:
         now_ts = float(created_at if created_at is not None else datetime.now(timezone.utc).timestamp())
         with self._lock:
-            self._conn.execute(
-                """
-                INSERT INTO bump_reminders (
-                    guild_id, command_type, channel_id, user_id, notify_at, created_at
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO bump_reminders (
+                        guild_id, command_type, channel_id, user_id, notify_at, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, command_type) DO UPDATE SET
+                        channel_id = excluded.channel_id,
+                        user_id = excluded.user_id,
+                        notify_at = excluded.notify_at,
+                        created_at = excluded.created_at
+                    """,
+                    (guild_id, command_type, channel_id, user_id, float(notify_at), now_ts),
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(guild_id, command_type) DO UPDATE SET
-                    channel_id = excluded.channel_id,
-                    user_id = excluded.user_id,
-                    notify_at = excluded.notify_at,
-                    created_at = excluded.created_at
-                """,
-                (guild_id, command_type, channel_id, user_id, float(notify_at), now_ts),
-            )
-            self._conn.commit()
         return BumpReminderRecord(
             guild_id=guild_id,
             command_type=command_type,
@@ -1996,9 +2201,44 @@ class ProxyStorage:
 
     def delete_bump_reminder(self, guild_id: int, command_type: str) -> bool:
         with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM bump_reminders WHERE guild_id = ? AND command_type = ?",
-                (guild_id, command_type),
-            )
-            self._conn.commit()
-            return cur.rowcount > 0
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    "DELETE FROM bump_reminders WHERE guild_id = ? AND command_type = ?",
+                    (guild_id, command_type),
+                )
+                return cur.rowcount > 0
+
+    # --- プロキシランチャー永続化 ---
+
+    def set_proxy_launcher(self, channel_id: int, message_id: int | None) -> None:
+        with self._lock:
+            with self._immediate_tx_locked():
+                if message_id is None:
+                    self._conn.execute(
+                        "DELETE FROM proxy_launchers WHERE channel_id = ?",
+                        (channel_id,),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        INSERT INTO proxy_launchers (channel_id, message_id)
+                        VALUES (?, ?)
+                        ON CONFLICT(channel_id) DO UPDATE SET message_id = excluded.message_id
+                        """,
+                        (channel_id, int(message_id)),
+                    )
+
+    def get_proxy_launcher(self, channel_id: int) -> int | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT message_id FROM proxy_launchers WHERE channel_id = ?",
+                (channel_id,),
+            ).fetchone()
+        return int(row["message_id"]) if row is not None else None
+
+    def get_all_proxy_launchers(self) -> dict[int, int]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT channel_id, message_id FROM proxy_launchers"
+            ).fetchall()
+        return {int(r["channel_id"]): int(r["message_id"]) for r in rows}

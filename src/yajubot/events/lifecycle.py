@@ -93,6 +93,9 @@ class LifecycleEvents(commands.Cog):
                 self._status_task.start()
         else:
             logger.info("Gateway に再接続しました: %s", user)
+            await self._update_presence()
+            if not self._status_task.is_running():
+                self._status_task.start()
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:

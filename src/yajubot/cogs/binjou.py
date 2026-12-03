@@ -28,7 +28,9 @@ BINJOU_IMAGES_DIR: Path = (
 BINJOU_IMAGE_SUFFIXES: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 BINJOU_IMAGE_PROBABILITY: float = 0.001  # 通常便乗時の 0.1%
 BINJOU_OTHER_TEXT_PROBABILITY: float = 0.25  # 「そうだよ/そうですよ（便乗）」以外の割合 25%
-SPECIAL_BINJOU_BONUS_PERCENT: float = 10.0  # 特別便乗時のベース確率への加算 (+10%)
+SPECIAL_BINJOU_MIN_PERCENT: float = 10.0  # 特別便乗時の最低確率 (10%)
+SPECIAL_BINJOU_MULTIPLIER: float = 1.3  # 特別便乗時のベース確率倍率 (x1.3)
+NANJIA_REPLY_PROBABILITY: float = 0.5  # 「南佳也にそっくりよね」固定発動確率 (50%)
 BINJOU_RATELIMIT_SILENCE_SECONDS: float = 10.0  # レート制限時の最小サイレンス秒数
 
 MITENAI_PATTERN = re.compile(
@@ -237,16 +239,27 @@ class BinjouCog(commands.Cog):
         if not is_binjou_enabled:
             return
         if re.search(r"南佳也にそっくりよね", message.content or ""):
-            try:
-                await message.reply("⚠️全く似ていません⚠️")
-            except (discord.Forbidden, discord.HTTPException):
-                pass
+            if random.random() < NANJIA_REPLY_PROBABILITY:
+                try:
+                    await message.reply("⚠️全く似ていません⚠️")
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
             return
         if settings.binjou_probability <= 0.0:
             return
 
         special_text = _detect_special_binjou_text(message.content or "")
-        if special_text is None and random.random() * 100.0 >= settings.binjou_probability:
+        if special_text is not None:
+            special_prob = min(
+                100.0,
+                max(
+                    SPECIAL_BINJOU_MIN_PERCENT,
+                    settings.binjou_probability * SPECIAL_BINJOU_MULTIPLIER,
+                ),
+            )
+            if random.random() * 100.0 >= special_prob:
+                return
+        elif random.random() * 100.0 >= settings.binjou_probability:
             return
 
         bot_user = self.bot.user

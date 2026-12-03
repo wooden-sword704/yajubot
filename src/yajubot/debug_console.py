@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import random
+import signal
 import sys
 import threading
 import time
@@ -15,6 +16,7 @@ from dataclasses import dataclass
 from yajubot.bot import YajuBot
 from yajubot.cogs.binjou import BINJOU_MESSAGES
 from yajubot.cogs.tadocoin import process_sub_role_billing
+from yajubot.logging_setup import STDOUT_LOCK
 from yajubot.omikuji_data import OMIKUJI_TIERS
 
 logger = logging.getLogger(__name__)
@@ -82,6 +84,10 @@ def _read_key(stop_event: threading.Event) -> str | None:
     old_settings = termios.tcgetattr(fd)
     try:
         tty.setraw(fd)
+        # 出力フラグ (oflag) は元の設定を保持し、並行ログ出力の改行崩れを防ぐ
+        raw_settings = termios.tcgetattr(fd)
+        raw_settings[1] = old_settings[1]
+        termios.tcsetattr(fd, termios.TCSANOW, raw_settings)
         while not stop_event.is_set():
             r, _, _ = select.select([sys.stdin], [], [], 0.1)
             if not r:
@@ -179,13 +185,20 @@ class DebugConsoleController:
         async def _send() -> str:
             for guild in self.bot.guilds:
                 settings = self.bot.storage.get_guild_settings(guild.id)
-                if settings.binjou_channel_ids:
-                    ch_id = settings.binjou_channel_ids[0]
-                    ch = self.bot.get_channel(ch_id)
-                    if ch is not None and hasattr(ch, "send"):
-                        msg = random.choice(BINJOU_MESSAGES)
-                        await ch.send(msg)
-                        return f"ギルド「{guild.name}」の <#{ch_id}> に便乗イベントを発火しました。"
+                if settings.binjou_channels_inverted:
+                    excluded = set(settings.binjou_channel_ids)
+                    for ch in guild.text_channels:
+                        if ch.id not in excluded:
+                            msg = random.choice(BINJOU_MESSAGES)
+                            await ch.send(msg)
+                            return f"ギルド「{guild.name}」の <#{ch.id}> に便乗イベントを発火しました。"
+                elif settings.binjou_channel_ids:
+                    for ch_id in settings.binjou_channel_ids:
+                        ch = self.bot.get_channel(ch_id)
+                        if ch is not None and hasattr(ch, "send"):
+                            msg = random.choice(BINJOU_MESSAGES)
+                            await ch.send(msg)
+                            return f"ギルド「{guild.name}」の <#{ch_id}> に便乗イベントを発火しました。"
             return "便乗有効チャンネルが設定されているギルドが見つかりませんでした。"
 
         return self._run_coro(_send())
@@ -195,6 +208,8 @@ class DebugConsoleController:
         return f"スラッシュコマンドを {len(synced)} 件強制再同期しました。"
 
     def _action_show_status(self) -> str:
+        if getattr(self.bot.storage, "is_closed", False):
+            return "ストレージは既にクローズされています。"
         subs = self.bot.storage.get_all_subscriptions()
         return (
             f"ギルド数: {len(self.bot.guilds)} / キャッシュユーザー数: {len(self.bot.users)} / "
@@ -205,12 +220,20 @@ class DebugConsoleController:
         try:
             loop = getattr(self.bot, "loop", None)
             if loop is not None and loop.is_running():
-                fut = asyncio.run_coroutine_threadsafe(self.bot.close(), loop)
-                try:
-                    fut.result(timeout=5.0)
-                except Exception:
-                    pass
+                if threading.get_ident() == getattr(loop, "_thread_id", None):
+                    loop.create_task(self.bot.close())
+                else:
+                    fut = asyncio.run_coroutine_threadsafe(self.bot.close(), loop)
+                    try:
+                        fut.result(timeout=5.0)
+                    except Exception:
+                        pass
+                return
         except AttributeError:
+            pass
+        try:
+            signal.raise_signal(signal.SIGINT)
+        except Exception:
             pass
 
     def _action_shutdown(self) -> str:
@@ -225,6 +248,8 @@ class DebugConsoleController:
         return "Bot の再起動処理を開始しました..."
 
     def _action_reset_all_data(self) -> str:
+        if self.bot.is_closed() or getattr(self.bot.storage, "is_closed", False):
+            return "Bot またはストレージが既にクローズされているため実行できません。"
         self.bot.storage.reset_all_data()
         self.menu_stack = ["root"]
         self.cursor_stack = [0]
@@ -498,8 +523,10 @@ def start_debug_console_thread(bot: YajuBot) -> tuple[threading.Thread, threadin
         # Bot の起動ログが少し落ち着いてから初回描画
         time.sleep(1.0)
         while not stop_event.is_set() and not controller.should_exit:
-            sys.stdout.write("\x1b[2J\x1b[H" + controller.render() + "\n")
-            sys.stdout.flush()
+            output = "\x1b[2J\x1b[H" + controller.render() + "\n"
+            with STDOUT_LOCK:
+                sys.stdout.write(output)
+                sys.stdout.flush()
             key = _read_key(stop_event)
             if key is None:
                 break

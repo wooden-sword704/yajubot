@@ -7,6 +7,7 @@ import io
 import logging
 import random
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -86,42 +87,28 @@ class OthelloBoardView(discord.ui.View):
 
         self._run_cpu_turns()
         self._rebuild_controls()
-        for user_id in (game.black_user_id, game.white_user_id):
-            self.bot.register_game_interrupt(
-                user_id, lambda uid=user_id: self._interrupt_user(uid)
-            )
 
     def stop(self) -> None:
-        self.bot.release_games([self.game.black_user_id, self.game.white_user_id])
         super().stop()
 
     async def on_timeout(self) -> None:
         async with self.lock:
             if not self.game.is_finished and not self.game.is_aborted:
                 self.game.is_aborted = True
-                self._settle_bets_if_needed()
-            self.stop()
-
-    async def _interrupt_user(self, user_id: int) -> discord.Message | None:
-        async with self.lock:
-            if self.game.is_finished or self.game.is_aborted:
-                return self._board_message
-            if self.game.color_of(user_id) is None:
-                return self._board_message
-            self.game.is_aborted = True
-            self.game.aborted_by = user_id
-            self.last_note = f"<@{user_id}> が別のゲームを始めるため投了したゾ。賭け金は返金されないゾ。"
-            self._rebuild_controls()
-            embed, file = self.build_embed_and_file()
-            self.stop()
-            if self._board_message is not None:
-                try:
-                    await self._board_message.edit(
-                        embed=embed, attachments=[file], view=None
-                    )
-                except (discord.NotFound, discord.HTTPException):
-                    pass
-            return self._board_message
+                self.last_note = "時間切れのため対局を終了したゾ。"
+                self._rebuild_controls()
+                png_bytes = await asyncio.to_thread(render_board_png, self.game)
+                embed, file = self.build_embed_and_file(png_bytes)
+                self.stop()
+                if self._board_message is not None:
+                    try:
+                        await self._board_message.edit(
+                            embed=embed, attachments=[file], view=None
+                        )
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                        pass
+            else:
+                self.stop()
 
     def _run_cpu_turns(self) -> None:
         if not self.is_practice or self.game.is_finished or self.game.is_aborted:
@@ -212,10 +199,12 @@ class OthelloBoardView(discord.ui.View):
         forfeit_btn.callback = self._on_forfeit
         self.add_item(forfeit_btn)
 
-    def build_embed_and_file(self) -> tuple[discord.Embed, discord.File]:
+    def build_embed_and_file(
+        self, png_bytes: bytes | None = None
+    ) -> tuple[discord.Embed, discord.File]:
         black_cnt, white_cnt = self.game.count_discs()
-        png_bytes = render_board_png(self.game)
-        file = discord.File(io.BytesIO(png_bytes), filename="othello.png")
+        raw_png = png_bytes if png_bytes is not None else render_board_png(self.game)
+        file = discord.File(io.BytesIO(raw_png), filename="othello.png")
 
         mode_tag = (
             f"AI対戦 / {AI_DIFFICULTY_LABELS.get(self.ai_difficulty, self.ai_difficulty)}"
@@ -293,25 +282,39 @@ class OthelloBoardView(discord.ui.View):
     async def handle_move_select(
         self, interaction: discord.Interaction, coord_str: str
     ) -> None:
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            return
+
         async with self.lock:
             self._board_message = interaction.message
             if self.game.is_finished or self.game.is_aborted:
-                await interaction.response.send_message(
-                    "この対局はすでに終了しているゾ。", ephemeral=True
-                )
+                try:
+                    await interaction.followup.send(
+                        "この対局はすでに終了しているゾ。", ephemeral=True
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
                 return
             if interaction.user.id != self.game.current_player_id:
-                await interaction.response.send_message(
-                    f"今は {_format_player(self.game.current_player_id)} の手番だゾ。",
-                    ephemeral=True,
-                )
+                try:
+                    await interaction.followup.send(
+                        f"今は {_format_player(self.game.current_player_id)} の手番だゾ。",
+                        ephemeral=True,
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
                 return
 
             try:
                 r, c = parse_coord_label(coord_str)
                 outcome = self.game.place_disc(r, c)
             except ValueError as exc:
-                await interaction.response.send_message(str(exc), ephemeral=True)
+                try:
+                    await interaction.followup.send(str(exc), ephemeral=True)
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
                 return
 
             self.last_note = f"<@{interaction.user.id}> が **{coord_str}** に置きました（{outcome.flipped_count}枚返し）"
@@ -320,35 +323,67 @@ class OthelloBoardView(discord.ui.View):
 
             self._run_cpu_turns()
             self._rebuild_controls()
-            if self.game.is_finished or self.game.is_aborted:
+            ended = self.game.is_finished or self.game.is_aborted
+            if ended:
                 self.stop()
 
-            embed, file = self.build_embed_and_file()
-            await interaction.response.edit_message(
-                embed=embed, attachments=[file], view=self
-            )
+            png_bytes = await asyncio.to_thread(render_board_png, self.game)
+            embed, file = self.build_embed_and_file(png_bytes)
+            view_arg: discord.ui.View | None = None if ended else self
+            try:
+                await interaction.edit_original_response(
+                    embed=embed, attachments=[file], view=view_arg
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError) as exc:
+                logger.warning("オセロ盤面の更新に失敗したゾ: %s", exc)
+                if self._board_message is not None:
+                    try:
+                        retry_file = discord.File(
+                            io.BytesIO(png_bytes), filename="othello.png"
+                        )
+                        await self._board_message.edit(
+                            embed=embed, attachments=[retry_file], view=view_arg
+                        )
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                        pass
 
     async def _on_forfeit(self, interaction: discord.Interaction) -> None:
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            return
+
         async with self.lock:
+            self._board_message = interaction.message
             if self.game.is_finished or self.game.is_aborted:
-                await interaction.response.send_message(
-                    "この対局はすでに終了しているゾ。", ephemeral=True
-                )
+                try:
+                    await interaction.followup.send(
+                        "この対局はすでに終了しているゾ。", ephemeral=True
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
                 return
             if self.game.color_of(interaction.user.id) is None:
-                await interaction.response.send_message(
-                    "この対局のプレイヤーのみ投了できるゾ。", ephemeral=True
-                )
+                try:
+                    await interaction.followup.send(
+                        "この対局のプレイヤーのみ投了できるゾ。", ephemeral=True
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
                 return
             self.game.is_aborted = True
             self.game.aborted_by = interaction.user.id
             self.last_note = f"<@{interaction.user.id}> が投了したゾ。"
             self._rebuild_controls()
             self.stop()
-            embed, file = self.build_embed_and_file()
-            await interaction.response.edit_message(
-                embed=embed, attachments=[file], view=self
-            )
+            png_bytes = await asyncio.to_thread(render_board_png, self.game)
+            embed, file = self.build_embed_and_file(png_bytes)
+            try:
+                await interaction.edit_original_response(
+                    embed=embed, attachments=[file], view=None
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError) as exc:
+                logger.warning("オセロ投了更新に失敗したゾ: %s", exc)
 
 
 class OthelloLobbyView(discord.ui.View):
@@ -366,9 +401,6 @@ class OthelloLobbyView(discord.ui.View):
         self.lock = asyncio.Lock()
         self.is_closed = False
         self._lobby_message: discord.Message | None = None
-        self.bot.register_game_interrupt(
-            host_id, lambda: self._interrupt_user(host_id)
-        )
 
     def build_embed(self) -> discord.Embed:
         bet_text = f"**{self.bet:,}** タドコイン" if self.bet > 0 else "無料（賭けなし）"
@@ -388,35 +420,6 @@ class OthelloLobbyView(discord.ui.View):
             inline=False,
         )
         return embed
-
-    async def _interrupt_user(self, user_id: int) -> discord.Message | None:
-        async with self.lock:
-            if self.is_closed or user_id not in self.players:
-                return self._lobby_message
-            if user_id == self.host_id:
-                self.is_closed = True
-                self.bot.release_games(self.players)
-                self.stop()
-                embed = discord.Embed(
-                    title="オセロ募集終了",
-                    description="ホストが別のゲームを始めるため募集を終了したゾ。参加費・賭け金は返金されないゾ。",
-                    color=discord.Color.dark_grey(),
-                )
-                if self._lobby_message is not None:
-                    try:
-                        await self._lobby_message.edit(embed=embed, view=None)
-                    except (discord.NotFound, discord.HTTPException):
-                        pass
-                return self._lobby_message
-
-            self.players.remove(user_id)
-            self.bot.release_game(user_id)
-            if self._lobby_message is not None:
-                try:
-                    await self._lobby_message.edit(embed=self.build_embed(), view=self)
-                except (discord.NotFound, discord.HTTPException):
-                    pass
-            return self._lobby_message
 
     @discord.ui.button(label="参加する", style=discord.ButtonStyle.success)
     async def join_button(
@@ -439,32 +442,28 @@ class OthelloLobbyView(discord.ui.View):
                     "すでに満員（2人）だゾ。", ephemeral=True
                 )
                 return
-            existing = self.bot.try_acquire_game(interaction.user.id, "オセロ")
-            if existing is not None:
-                await interaction.response.send_message(
-                    f"現在「{existing}」をプレイ中/募集中のため、同時に別のゲームには参加できないゾ。",
-                    ephemeral=True,
-                )
-                return
             if self.bet > 0:
                 ok, bal = self.bot.storage.try_spend_tadocoin(
                     self.guild_id, interaction.user.id, self.bet
                 )
                 if not ok:
-                    self.bot.release_game(interaction.user.id)
                     await interaction.response.send_message(
                         f"タドコインが足りないゾ！（必要: **{self.bet:,}** / 所持: **{bal:,}**）",
                         ephemeral=True,
                     )
                     return
             self.players.append(interaction.user.id)
-            self.bot.register_game_interrupt(
-                interaction.user.id,
-                lambda uid=interaction.user.id: self._interrupt_user(uid),
-            )
-            await interaction.response.edit_message(
-                embed=self.build_embed(), view=self
-            )
+            try:
+                await interaction.response.edit_message(
+                    embed=self.build_embed(), view=self
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                if interaction.user.id in self.players:
+                    self.players.remove(interaction.user.id)
+                if self.bet > 0:
+                    self.bot.storage.add_tadocoin(
+                        self.guild_id, interaction.user.id, self.bet
+                    )
 
     @discord.ui.button(label="抜ける / 解散", style=discord.ButtonStyle.secondary)
     async def leave_button(
@@ -487,25 +486,29 @@ class OthelloLobbyView(discord.ui.View):
                 if self.bet > 0:
                     for uid in self.players:
                         self.bot.storage.add_tadocoin(self.guild_id, uid, self.bet)
-                self.bot.release_games(self.players)
                 self.stop()
                 embed = discord.Embed(
                     title="オセロ募集解散",
                     description="ホストが解散したゾ。",
                     color=discord.Color.dark_grey(),
                 )
-                await interaction.response.edit_message(embed=embed, view=None)
+                try:
+                    await interaction.response.edit_message(embed=embed, view=None)
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
                 return
 
             self.players.remove(interaction.user.id)
-            self.bot.release_game(interaction.user.id)
             if self.bet > 0:
                 self.bot.storage.add_tadocoin(
                     self.guild_id, interaction.user.id, self.bet
                 )
-            await interaction.response.edit_message(
-                embed=self.build_embed(), view=self
-            )
+            try:
+                await interaction.response.edit_message(
+                    embed=self.build_embed(), view=self
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                pass
 
     async def on_timeout(self) -> None:
         async with self.lock:
@@ -515,28 +518,53 @@ class OthelloLobbyView(discord.ui.View):
             if self.bet > 0:
                 for uid in self.players:
                     self.bot.storage.add_tadocoin(self.guild_id, uid, self.bet)
-            self.bot.release_games(self.players)
+            self.stop()
+            if self._lobby_message is not None:
+                embed = discord.Embed(
+                    title="オセロ募集終了",
+                    description="募集時間切れのため解散したゾ。"
+                    + ("（賭け金を返金したゾ）" if self.bet > 0 else ""),
+                    color=discord.Color.dark_grey(),
+                )
+                try:
+                    await self._lobby_message.edit(embed=embed, view=None)
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
 
     @discord.ui.button(label="対局開始", style=discord.ButtonStyle.primary)
     async def start_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            return
+
         async with self.lock:
             self._lobby_message = interaction.message
             if self.is_closed:
-                await interaction.response.send_message(
-                    "このロビーはすでに開始・終了しているゾ。", ephemeral=True
-                )
+                try:
+                    await interaction.followup.send(
+                        "このロビーはすでに開始・終了しているゾ。", ephemeral=True
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
                 return
             if interaction.user.id != self.host_id:
-                await interaction.response.send_message(
-                    "対局を開始できるのはホストだけだゾ。", ephemeral=True
-                )
+                try:
+                    await interaction.followup.send(
+                        "対局を開始できるのはホストだけだゾ。", ephemeral=True
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
                 return
             if len(self.players) < 2:
-                await interaction.response.send_message(
-                    "対戦相手がまだ参加していないゾ！", ephemeral=True
-                )
+                try:
+                    await interaction.followup.send(
+                        "対戦相手がまだ参加していないゾ！", ephemeral=True
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
                 return
 
             p_list = list(self.players)
@@ -549,10 +577,16 @@ class OthelloLobbyView(discord.ui.View):
                 self.bot, self.guild_id, game, bet=self.bet, is_practice=False
             )
             board_view._board_message = interaction.message
-            embed, file = board_view.build_embed_and_file()
-            await interaction.response.edit_message(
-                embed=embed, attachments=[file], view=board_view
-            )
+            png_bytes = await asyncio.to_thread(render_board_png, game)
+            embed, file = board_view.build_embed_and_file(png_bytes)
+            try:
+                await interaction.edit_original_response(
+                    embed=embed, attachments=[file], view=board_view
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                board_view.game.is_aborted = True
+                board_view._settle_bets_if_needed()
+                board_view.stop()
 
 
 class OthelloModeSelectView(discord.ui.View):
@@ -566,6 +600,7 @@ class OthelloModeSelectView(discord.ui.View):
         self.guild_id = guild_id
         self.host_id = host_id
         self.bet = bet
+        self._chosen = False
 
     @discord.ui.button(label="対人戦（募集）", style=discord.ButtonStyle.primary)
     async def pvp_btn(
@@ -575,6 +610,9 @@ class OthelloModeSelectView(discord.ui.View):
             await interaction.response.send_message(
                 "コマンドを実行した本人のみ選択できるゾ。", ephemeral=True
             )
+            return
+        if self._chosen:
+            await interaction.response.defer()
             return
         if self.bet > 0:
             ok, bal = self.bot.storage.try_spend_tadocoin(
@@ -586,14 +624,21 @@ class OthelloModeSelectView(discord.ui.View):
                     ephemeral=True,
                 )
                 return
+        self._chosen = True
         self.stop()
         lobby = OthelloLobbyView(
             self.bot, self.guild_id, self.host_id, bet=self.bet
         )
         lobby._lobby_message = interaction.message
-        await interaction.response.edit_message(
-            embed=lobby.build_embed(), view=lobby
-        )
+        try:
+            await interaction.response.edit_message(
+                embed=lobby.build_embed(), view=lobby
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            lobby.is_closed = True
+            lobby.stop()
+            if self.bet > 0:
+                self.bot.storage.add_tadocoin(self.guild_id, self.host_id, self.bet)
 
     @discord.ui.button(label="AI対戦", style=discord.ButtonStyle.success)
     async def ai_btn(
@@ -604,6 +649,10 @@ class OthelloModeSelectView(discord.ui.View):
                 "コマンドを実行した本人のみ選択できるゾ。", ephemeral=True
             )
             return
+        if self._chosen:
+            await interaction.response.defer()
+            return
+        self._chosen = True
         self.stop()
         view = OthelloAiDifficultyView(
             self.bot, self.guild_id, self.host_id, bet=self.bet
@@ -618,9 +667,6 @@ class OthelloModeSelectView(discord.ui.View):
         )
         await interaction.response.edit_message(embed=embed, view=view)
 
-    async def on_timeout(self) -> None:
-        self.bot.release_game(self.host_id)
-
 
 class OthelloAiDifficultyView(discord.ui.View):
     """オセロ AI対戦の難易度選択 View。"""
@@ -633,6 +679,7 @@ class OthelloAiDifficultyView(discord.ui.View):
         self.guild_id = guild_id
         self.host_id = host_id
         self.bet = bet
+        self._chosen = False
 
     async def _start_ai(
         self, interaction: discord.Interaction, difficulty: str
@@ -642,7 +689,15 @@ class OthelloAiDifficultyView(discord.ui.View):
                 "コマンドを実行した本人のみ選択できるゾ。", ephemeral=True
             )
             return
+        if self._chosen:
+            await interaction.response.defer()
+            return
+        self._chosen = True
         self.stop()
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            return
         game = OthelloGame(black_user_id=self.host_id, white_user_id=CPU_USER_ID)
         board_view = OthelloBoardView(
             self.bot,
@@ -653,10 +708,14 @@ class OthelloAiDifficultyView(discord.ui.View):
             ai_difficulty=difficulty,
         )
         board_view._board_message = interaction.message
-        embed, file = board_view.build_embed_and_file()
-        await interaction.response.edit_message(
-            content=None, embed=embed, attachments=[file], view=board_view
-        )
+        png_bytes = await asyncio.to_thread(render_board_png, game)
+        embed, file = board_view.build_embed_and_file(png_bytes)
+        try:
+            await interaction.edit_original_response(
+                content=None, embed=embed, attachments=[file], view=board_view
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            board_view.stop()
 
     @discord.ui.button(label="かんたん", style=discord.ButtonStyle.success)
     async def easy_btn(
@@ -685,6 +744,10 @@ class OthelloAiDifficultyView(discord.ui.View):
                 "コマンドを実行した本人のみ選択できるゾ。", ephemeral=True
             )
             return
+        if self._chosen:
+            await interaction.response.defer()
+            return
+        self._chosen = True
         self.stop()
         mode_view = OthelloModeSelectView(
             self.bot, self.guild_id, self.host_id, self.bet
@@ -695,9 +758,6 @@ class OthelloAiDifficultyView(discord.ui.View):
             color=discord.Color.blurple(),
         )
         await interaction.response.edit_message(embed=embed, view=mode_view)
-
-    async def on_timeout(self) -> None:
-        self.bot.release_game(self.host_id)
 
 
 class OthelloCog(commands.Cog):
@@ -721,14 +781,6 @@ class OthelloCog(commands.Cog):
         if guild is None:
             await interaction.response.send_message(
                 "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
-            )
-            return
-
-        existing = self.bot.try_acquire_game(interaction.user.id, "オセロ")
-        if existing is not None:
-            await interaction.response.send_message(
-                f"現在「{existing}」をプレイ中/募集中のため、同時に別のゲームは開始できないゾ。",
-                ephemeral=True,
             )
             return
 

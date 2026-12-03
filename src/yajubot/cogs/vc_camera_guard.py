@@ -30,7 +30,9 @@ class VcCameraGuardCog(commands.Cog):
         vc = after.channel
         if vc is None:
             return
-        if not after.self_video or before.self_video:
+        if not after.self_video:
+            return
+        if before.self_video and before.channel == after.channel:
             return
 
         try:

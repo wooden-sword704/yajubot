@@ -1,7 +1,7 @@
 # 環境変数ファイル（トークン等の秘密情報を含むため Git 管理しない）
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
 
 # Python 仮想環境・キャッシュ
 .venv/

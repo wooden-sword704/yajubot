@@ -94,15 +94,25 @@ class StageRejectTimeoutView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        if rv._handled:
+        if rv.is_finished():
+            self.stop()
             await interaction.response.edit_message(
-                content="このリクエストはすでに対応済みだゾ。", view=None
+                content="このリクエストはすでに対応済みまたは期限切れだゾ。", view=None
+            )
+            return
+        if rv._handled:
+            await interaction.response.send_message(
+                "他のモデレーターがこのリクエストを処理中だゾ。少し待ってから確認してくれよな～",
+                ephemeral=True,
             )
             return
 
         rv._handled = True
         rv.stop()
-        rv.cog.clear_pending(rv.guild_id, rv.requester_id)
+        self.stop()
+        rv.cog.clear_pending(rv.guild_id, rv.requester_id, expected_view=rv)
+
+        await interaction.response.defer()
 
         timeout_note = ""
         if self.selected_seconds > 0 and self.selected_label is not None:
@@ -119,13 +129,19 @@ class StageRejectTimeoutView(discord.ui.View):
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 pass
 
-        await interaction.response.edit_message(
-            content=f"リクエストを拒否したゾ。{timeout_note}", view=None
-        )
-        if self.request_message is not None:
-            await self.request_message.channel.send(
-                f"❌ <@{rv.requester_id}> のスピーカーリクエストは拒否されたゾ。（対応: <@{interaction.user.id}>）{timeout_note}"
+        try:
+            await interaction.edit_original_response(
+                content=f"リクエストを拒否したゾ。{timeout_note}", view=None
             )
+        except discord.HTTPException:
+            pass
+        if self.request_message is not None:
+            try:
+                await self.request_message.channel.send(
+                    f"❌ <@{rv.requester_id}> のスピーカーリクエストは拒否されたゾ。（対応: <@{interaction.user.id}>）{timeout_note}"
+                )
+            except (discord.Forbidden, discord.HTTPException):
+                pass
 
 
 class StageRequestView(discord.ui.View):
@@ -149,7 +165,8 @@ class StageRequestView(discord.ui.View):
         self._handled = False
 
     async def on_timeout(self) -> None:
-        self.cog.clear_pending(self.guild_id, self.requester_id)
+        self._handled = True
+        self.cog.clear_pending(self.guild_id, self.requester_id, expected_view=self)
 
     def _build_embed(
         self, status: str, color: discord.Color, moderator_id: int | None = None
@@ -177,7 +194,7 @@ class StageRequestView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        if self._handled:
+        if self._handled or self.is_finished():
             await interaction.response.defer()
             return
 
@@ -202,6 +219,7 @@ class StageRequestView(discord.ui.View):
             return
 
         self._handled = True
+        await interaction.response.defer()
         try:
             await member.edit(
                 suppress=False,
@@ -209,28 +227,40 @@ class StageRequestView(discord.ui.View):
             )
         except discord.Forbidden:
             self._handled = False
-            await interaction.response.send_message(
-                "Bot にステージでスピーカーを招待する権限（メンバーをミュート/移動）がないゾ。",
-                ephemeral=True,
-            )
+            try:
+                await interaction.followup.send(
+                    "Bot にステージでスピーカーを招待する権限（メンバーをミュート/移動）がないゾ。",
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
             return
         except discord.HTTPException as exc:
             self._handled = False
-            await interaction.response.send_message(
-                f"スピーカー招待の送信に失敗したゾ: {exc}",
-                ephemeral=True,
-            )
+            try:
+                await interaction.followup.send(
+                    f"スピーカー招待の送信に失敗したゾ: {exc}",
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
             return
 
         self.stop()
-        self.cog.clear_pending(self.guild_id, self.requester_id)
-        await interaction.response.edit_message(
-            embed=self._build_embed("承認済み", discord.Color.green(), interaction.user.id),
-            view=None,
-        )
-        await interaction.followup.send(
-            f"✅ <@{self.requester_id}> にスピーカー招待を送信したゾ！（承認: <@{interaction.user.id}>）"
-        )
+        self.cog.clear_pending(self.guild_id, self.requester_id, expected_view=self)
+        try:
+            await interaction.edit_original_response(
+                embed=self._build_embed("承認済み", discord.Color.green(), interaction.user.id),
+                view=None,
+            )
+        except discord.HTTPException:
+            pass
+        try:
+            await interaction.followup.send(
+                f"✅ <@{self.requester_id}> にスピーカー招待を送信したゾ！（承認: <@{interaction.user.id}>）"
+            )
+        except discord.HTTPException:
+            pass
 
     @discord.ui.button(label="拒否", emoji="❌", style=discord.ButtonStyle.danger)
     async def reject_button(
@@ -269,6 +299,7 @@ class StageHandRaisePromptView(discord.ui.View):
         self.guild_id = guild_id
         self.stage_channel_id = stage_channel_id
         self.requester_id = requester_id
+        self._handled = False
 
     @discord.ui.button(label="許可（申請する）", emoji="✅", style=discord.ButtonStyle.success)
     async def allow_button(
@@ -278,6 +309,9 @@ class StageHandRaisePromptView(discord.ui.View):
             await interaction.response.send_message(
                 "本人のみ操作できるゾ。", ephemeral=True
             )
+            return
+        if self._handled:
+            await interaction.response.defer()
             return
 
         if self.cog.is_pending(self.guild_id, self.requester_id):
@@ -295,27 +329,69 @@ class StageHandRaisePromptView(discord.ui.View):
             )
             return
 
+        member = (
+            interaction.guild.get_member(self.requester_id)
+            if interaction.guild is not None
+            else None
+        )
+        if member is None and isinstance(interaction.user, discord.Member):
+            member = interaction.user
+        if (
+            member is None
+            or member.voice is None
+            or member.voice.channel is None
+            or member.voice.channel.id != self.stage_channel_id
+        ):
+            self._handled = True
+            self.stop()
+            await interaction.response.send_message(
+                "現在このステージチャンネルに接続していないため申請できないゾ。",
+                ephemeral=True,
+            )
+            return
+
+        channel = self.cog.bot.get_channel(self.stage_channel_id)
+        if not isinstance(channel, discord.StageChannel):
+            self._handled = True
+            self.stop()
+            await interaction.response.send_message(
+                "ステージチャンネルが見つからないため申請できないゾ。",
+                ephemeral=True,
+            )
+            return
+
+        self._handled = True
         self.stop()
+        await interaction.response.defer(ephemeral=True)
+
         if interaction.message is not None:
             try:
                 await interaction.message.delete()
             except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                 pass
 
-        channel = self.cog.bot.get_channel(self.stage_channel_id)
-        if not isinstance(channel, discord.StageChannel):
+        try:
+            await self.cog.send_speaker_request(
+                channel=channel,
+                guild_id=self.guild_id,
+                requester_id=self.requester_id,
+                mention=True,
+                reason=None,
+            )
+        except (discord.Forbidden, discord.HTTPException):
+            try:
+                await interaction.followup.send(
+                    "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
+                    ephemeral=True,
+                )
+            except discord.HTTPException:
+                pass
             return
 
-        await self.cog.send_speaker_request(
-            channel=channel,
-            guild_id=self.guild_id,
-            requester_id=self.requester_id,
-            mention=True,
-            reason=None,
-        )
-        await interaction.response.send_message(
-            "ん、おかのした", ephemeral=True
-        )
+        try:
+            await interaction.followup.send("ん、おかのした", ephemeral=True)
+        except discord.HTTPException:
+            pass
 
     @discord.ui.button(label="無視", emoji="🗑️", style=discord.ButtonStyle.secondary)
     async def ignore_button(
@@ -326,6 +402,10 @@ class StageHandRaisePromptView(discord.ui.View):
                 "本人のみ操作できるゾ。", ephemeral=True
             )
             return
+        if self._handled:
+            await interaction.response.defer()
+            return
+        self._handled = True
         self.stop()
         await interaction.response.defer()
         if interaction.message is not None:
@@ -340,18 +420,34 @@ class StageRequestCog(commands.Cog):
 
     def __init__(self, bot: YajuBot) -> None:
         self.bot = bot
-        self._pending_requests: set[tuple[int, int]] = set()
+        self._pending_requests: dict[tuple[int, int], StageRequestView | None] = {}
         self._request_timeouts: dict[tuple[int, int], float] = {}
         self._hand_raise_cooldowns: dict[tuple[int, int], float] = {}
 
     def is_pending(self, guild_id: int, user_id: int) -> bool:
         return (guild_id, user_id) in self._pending_requests
 
-    def add_pending(self, guild_id: int, user_id: int) -> None:
-        self._pending_requests.add((guild_id, user_id))
+    def add_pending(
+        self,
+        guild_id: int,
+        user_id: int,
+        view: StageRequestView | None = None,
+    ) -> None:
+        self._pending_requests[(guild_id, user_id)] = view
 
-    def clear_pending(self, guild_id: int, user_id: int) -> None:
-        self._pending_requests.discard((guild_id, user_id))
+    def clear_pending(
+        self,
+        guild_id: int,
+        user_id: int,
+        *,
+        expected_view: StageRequestView | None = None,
+    ) -> None:
+        key = (guild_id, user_id)
+        if expected_view is not None:
+            current = self._pending_requests.get(key)
+            if current is not expected_view:
+                return
+        self._pending_requests.pop(key, None)
 
     def get_timeout_until(self, guild_id: int, user_id: int) -> float | None:
         until = self._request_timeouts.get((guild_id, user_id))
@@ -391,7 +487,6 @@ class StageRequestCog(commands.Cog):
                 )
                 allowed_mentions = discord.AllowedMentions(roles=True)
 
-        self.add_pending(guild_id, requester_id)
         view = StageRequestView(
             self,
             guild_id=guild_id,
@@ -399,6 +494,7 @@ class StageRequestCog(commands.Cog):
             requester_id=requester_id,
             reason=reason,
         )
+        self.add_pending(guild_id, requester_id, view)
         embed = view._build_embed("承認待ち", discord.Color.blurple())
         try:
             await channel.send(
@@ -408,7 +504,7 @@ class StageRequestCog(commands.Cog):
                 allowed_mentions=allowed_mentions,
             )
         except Exception:
-            self.clear_pending(guild_id, requester_id)
+            self.clear_pending(guild_id, requester_id, expected_view=view)
             raise
 
     @commands.Cog.listener()

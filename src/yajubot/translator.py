@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import random
 import re
@@ -263,7 +264,11 @@ async def gabagaba_translate(
     if len(active_route) < 2:
         raise ValueError("route には少なくとも2つの言語コード（開始・終了）が必要です。")
 
-    current = preprocess_for_gabagaba(cleaned) if preprocess else cleaned
+    current = (
+        await asyncio.to_thread(preprocess_for_gabagaba, cleaned)
+        if preprocess
+        else cleaned
+    )
     for source, target in zip(active_route, active_route[1:]):
         if source == target:
             continue

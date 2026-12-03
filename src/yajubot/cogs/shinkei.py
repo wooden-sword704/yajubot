@@ -225,6 +225,12 @@ class ShinkeiGame:
     scores: dict[int, int] = field(default_factory=dict)
     started_at: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    started_as_multiplayer: bool | None = None
+    turn_epoch: int = 0
+
+    def __post_init__(self) -> None:
+        if self.started_as_multiplayer is None:
+            self.started_as_multiplayer = len(self.players) > 1
 
     @property
     def current_player_id(self) -> int:
@@ -232,7 +238,7 @@ class ShinkeiGame:
 
     @property
     def is_multiplayer(self) -> bool:
-        return len(self.players) > 1
+        return bool(self.started_as_multiplayer)
 
     @property
     def matched_pairs(self) -> int:
@@ -243,6 +249,7 @@ class ShinkeiGame:
         return self.matched_pairs >= self.difficulty.required_pairs
 
     def advance_turn(self) -> None:
+        self.turn_epoch += 1
         self.turn_index = (self.turn_index + 1) % len(self.players)
 
     def forfeit_player(self, user_id: int) -> str:
@@ -251,15 +258,18 @@ class ShinkeiGame:
             return "not_in_game"
         if len(self.players) <= 1:
             self.is_aborted = True
+            self.turn_epoch += 1
             return "aborted"
         idx = self.players.index(user_id)
         self.players.pop(idx)
+        self.scores.pop(user_id, None)
         if idx < self.turn_index:
             self.turn_index -= 1
         elif idx == self.turn_index:
             self.first_pick = None
             self.second_pick = None
             self.turn_index %= len(self.players)
+            self.turn_epoch += 1
         return "forfeited"
 
     def shuffle_unmatched(self) -> bool:
@@ -331,11 +341,6 @@ class ShinkeiBoardView(discord.ui.View):
         self._quit_button: discord.ui.Button | None = None
         self._init_buttons()
         self._rebuild_buttons()
-        if self._bot is not None:
-            for user_id in game.players:
-                self._bot.register_game_interrupt(
-                    user_id, lambda uid=user_id: self._interrupt_user(uid)
-                )
         if not game.is_multiplayer:
             try:
                 loop = asyncio.get_running_loop()
@@ -346,31 +351,7 @@ class ShinkeiBoardView(discord.ui.View):
     def stop(self) -> None:
         if self._deadline_task is not None and not self._deadline_task.done():
             self._deadline_task.cancel()
-        if self._bot is not None:
-            self._bot.release_games(self.game.players)
         super().stop()
-
-    async def _interrupt_user(self, user_id: int) -> discord.Message | None:
-        async with self.game.lock:
-            if self.game.is_finished or self.game.is_aborted:
-                return self._board_message
-            outcome = self.game.forfeit_player(user_id)
-            if outcome in ("not_in_game", "aborted"):
-                self._rebuild_buttons()
-                if outcome == "aborted":
-                    self.stop()
-            else:
-                self._rebuild_buttons()
-            if self._board_message is not None:
-                try:
-                    reason = f"<@{user_id}> が別のゲームを始めるため退出しました。"
-                    await self._board_message.edit(
-                        embed=self.build_embed(reason),
-                        view=None if self.game.is_aborted else self,
-                    )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                    pass
-            return self._board_message
 
     async def _wait_for_deadline(self) -> None:
         try:
@@ -659,22 +640,43 @@ class ShinkeiBoardView(discord.ui.View):
                             if isinstance(storage, ProxyStorage)
                             else None
                         )
-                        await interaction.response.edit_message(
-                            embed=self.build_embed(reward_note=reward_note), view=self
-                        )
+                        end_embed = self.build_embed(reward_note=reward_note)
+                        try:
+                            await interaction.response.edit_message(
+                                embed=end_embed, view=self
+                            )
+                        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                            if self._board_message is not None:
+                                try:
+                                    await self._board_message.edit(
+                                        embed=end_embed, view=self
+                                    )
+                                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                                    pass
                     else:
                         note = f"✨ <@{interaction.user.id}> が {first_card.emoji} を揃えたゾ！"
                         if self.game.is_multiplayer:
                             note += " 連続手番！"
-                        await interaction.response.edit_message(
-                            embed=self.build_embed(note), view=self
-                        )
+                        match_embed = self.build_embed(note)
+                        try:
+                            await interaction.response.edit_message(
+                                embed=match_embed, view=self
+                            )
+                        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                            if self._board_message is not None:
+                                try:
+                                    await self._board_message.edit(
+                                        embed=match_embed, view=self
+                                    )
+                                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                                    pass
                 except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
                     pass
                 return
 
             # 不一致：一定時間見せてから裏に戻す
             self.game.is_busy = True
+            expected_epoch = self.game.turn_epoch
             self._rebuild_buttons()
             try:
                 await interaction.response.edit_message(
@@ -691,12 +693,12 @@ class ShinkeiBoardView(discord.ui.View):
         await asyncio.sleep(self.game.difficulty.reveal_seconds)
 
         async with self.game.lock:
-            if self.game.is_aborted or self.game.is_finished:
-                self.game.is_busy = False
-                return
             self.game.first_pick = None
             self.game.second_pick = None
             self.game.is_busy = False
+            if self.game.is_aborted or self.game.is_finished:
+                self._rebuild_buttons()
+                return
             shuffled = False
             forced_interval = self.game.difficulty.forced_shuffle_interval
             is_forced_shuffle = (
@@ -710,7 +712,7 @@ class ShinkeiBoardView(discord.ui.View):
             ):
                 shuffled = self.game.shuffle_unmatched()
 
-            if self.game.is_multiplayer:
+            if self.game.is_multiplayer and self.game.turn_epoch == expected_epoch:
                 self.game.advance_turn()
             self._rebuild_buttons()
             note = (
@@ -729,12 +731,19 @@ class ShinkeiBoardView(discord.ui.View):
                         "🌪️ **イキスギミック発動！残りのカードがシャッフルされたゾ！！（絶望）**\n"
                         + note
                     )
+            next_embed = self.build_embed(note)
             try:
                 await interaction.edit_original_response(
-                    embed=self.build_embed(note), view=self
+                    embed=next_embed, view=self
                 )
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                pass
+                if self._board_message is not None:
+                    try:
+                        await self._board_message.edit(
+                            embed=next_embed, view=self
+                        )
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                        pass
 
 
 class ShinkeiQuitConfirmView(discord.ui.View):
@@ -751,39 +760,51 @@ class ShinkeiQuitConfirmView(discord.ui.View):
     async def confirm_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            return
+
         game = self.board_view.game
         async with game.lock:
             if game.is_finished or game.is_aborted:
-                await interaction.response.edit_message(
-                    content="ゲームはすでに閉廷してるゾ", view=None
-                )
+                try:
+                    await interaction.edit_original_response(
+                        content="ゲームはすでに閉廷してるゾ", view=None
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
                 return
             outcome = game.forfeit_player(interaction.user.id)
             if outcome == "not_in_game":
-                await interaction.response.edit_message(
-                    content="このゲームに参加してないゾ", view=None
-                )
+                try:
+                    await interaction.edit_original_response(
+                        content="このゲームに参加してないゾ", view=None
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
                 return
+            if outcome == "aborted":
+                self.board_view.stop()
             self.board_view._rebuild_buttons()
             if self.board_message is not None:
                 try:
                     await self.board_message.edit(
-                        embed=self.board_view.build_embed(), view=self.board_view
+                        embed=self.board_view.build_embed(),
+                        view=None if outcome == "aborted" else self.board_view,
                     )
-                except (discord.NotFound, discord.HTTPException):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
                     pass
 
-        if outcome == "aborted":
-            self.board_view.stop()
-            await interaction.response.edit_message(
-                content="ゲームを途中閉廷したゾ", view=None
-            )
-        else:
-            if hasattr(interaction.client, "release_game"):
-                interaction.client.release_game(interaction.user.id)
-            await interaction.response.edit_message(
-                content="ゲームから離脱したゾ。この戦いは負けた判定になったゾ", view=None
-            )
+        msg = (
+            "ゲームを途中閉廷したゾ"
+            if outcome == "aborted"
+            else "ゲームから離脱したゾ。この戦いは負けた判定になったゾ"
+        )
+        try:
+            await interaction.edit_original_response(content=msg, view=None)
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            pass
 
 
 MAX_MULTIPLAYER_PLAYERS = 4
@@ -803,52 +824,66 @@ class ShinkeiLobbyLeaveConfirmView(discord.ui.View):
     async def confirm_leave(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            return
+
         lv = self.lobby_view
-        if lv.is_closed:
-            await interaction.response.edit_message(
-                content="このロビーはすでに閉廷・開始されているゾ。", view=None
-            )
-            return
-
-        if interaction.user.id not in lv.players:
-            await interaction.response.edit_message(
-                content="すでにロビーから退出しているゾ。", view=None
-            )
-            return
-
-        if interaction.user.id == lv.host_id:
-            lv.is_closed = True
-            lv.stop()
-            if hasattr(interaction.client, "release_games"):
-                interaction.client.release_games(lv.players)
-            closed_embed = discord.Embed(
-                title=f"🃏 神経衰弱 募集閉廷（{lv.difficulty.label}）",
-                description="ホストによりロビーが途中閉廷されたゾ",
-                color=discord.Color.dark_grey(),
-            )
-            if self.lobby_message is not None:
+        async with lv.lock:
+            if lv.is_closed:
                 try:
-                    await self.lobby_message.edit(embed=closed_embed, view=None)
+                    await interaction.edit_original_response(
+                        content="このロビーはすでに閉廷・開始されているゾ。", view=None
+                    )
                 except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
                     pass
-            await interaction.response.edit_message(
-                content="ロビーを途中閉廷したゾ。", view=None
-            )
-            return
+                return
 
-        lv.players.remove(interaction.user.id)
-        if hasattr(interaction.client, "release_game"):
-            interaction.client.release_game(interaction.user.id)
-        if len(lv.players) < MAX_MULTIPLAYER_PLAYERS:
-            lv.join_button.disabled = False
-        if self.lobby_message is not None:
+            if interaction.user.id not in lv.players:
+                try:
+                    await interaction.edit_original_response(
+                        content="すでにロビーから退出しているゾ。", view=None
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
+                return
+
+            if interaction.user.id == lv.host_id:
+                lv.is_closed = True
+                lv.stop()
+                closed_embed = discord.Embed(
+                    title=f"🃏 神経衰弱 募集閉廷（{lv.difficulty.label}）",
+                    description="ホストによりロビーが途中閉廷されたゾ",
+                    color=discord.Color.dark_grey(),
+                )
+                if self.lobby_message is not None:
+                    try:
+                        await self.lobby_message.edit(embed=closed_embed, view=None)
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                        pass
+                try:
+                    await interaction.edit_original_response(
+                        content="ロビーを途中閉廷したゾ。", view=None
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
+                return
+
+            lv.players.remove(interaction.user.id)
+            if len(lv.players) < MAX_MULTIPLAYER_PLAYERS:
+                lv.join_button.disabled = False
+            if self.lobby_message is not None:
+                try:
+                    await self.lobby_message.edit(embed=lv.build_embed(), view=lv)
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
             try:
-                await self.lobby_message.edit(embed=lv.build_embed(), view=lv)
+                await interaction.edit_original_response(
+                    content="ロビーから退出したゾ。", view=None
+                )
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
                 pass
-        await interaction.response.edit_message(
-            content="ロビーから退出したゾ。", view=None
-        )
 
     @discord.ui.button(label="キャンセル", style=discord.ButtonStyle.secondary)
     async def cancel_leave(
@@ -873,16 +908,26 @@ class ShinkeiLobbyView(discord.ui.View):
         self.difficulty = difficulty
         self.bot = bot
         self.players: list[int] = [host_id]
+        self.lock = asyncio.Lock()
         self.is_closed: bool = False
         self._lobby_message: discord.Message | None = None
-        if self.bot is not None:
-            self.bot.register_game_interrupt(
-                host_id, lambda: self._interrupt_user(host_id)
-            )
 
     async def on_timeout(self) -> None:
-        if not self.is_closed and self.bot is not None:
-            self.bot.release_games(self.players)
+        async with self.lock:
+            if self.is_closed:
+                return
+            self.is_closed = True
+            self.stop()
+            if self._lobby_message is not None:
+                embed = discord.Embed(
+                    title=f"🃏 神経衰弱 募集終了（{self.difficulty.label}）",
+                    description="募集時間切れのためロビーを終了したゾ。",
+                    color=discord.Color.dark_grey(),
+                )
+                try:
+                    await self._lobby_message.edit(embed=embed, view=None)
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
 
     def build_embed(self) -> discord.Embed:
         member_list = "\n".join(f"• <@{uid}>" for uid in self.players)
@@ -898,125 +943,98 @@ class ShinkeiLobbyView(discord.ui.View):
         )
         return embed
 
-    async def _interrupt_user(self, user_id: int) -> discord.Message | None:
-        if self.is_closed or user_id not in self.players:
-            return self._lobby_message
-        if user_id == self.host_id:
-            self.is_closed = True
-            self.stop()
-            if self.bot is not None:
-                self.bot.release_games(self.players)
-            if self._lobby_message is not None:
-                try:
-                    await self._lobby_message.edit(
-                        embed=discord.Embed(
-                            title=f"🃏 神経衰弱 募集閉廷（{self.difficulty.label}）",
-                            description="ホストが別のゲームを始めるためロビーを閉廷したゾ",
-                            color=discord.Color.dark_grey(),
-                        ),
-                        view=None,
-                    )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                    pass
-            return self._lobby_message
-
-        self.players.remove(user_id)
-        if self.bot is not None:
-            self.bot.release_game(user_id)
-        if len(self.players) < MAX_MULTIPLAYER_PLAYERS:
-            self.join_button.disabled = False
-        if self._lobby_message is not None:
-            try:
-                await self._lobby_message.edit(embed=self.build_embed(), view=self)
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                pass
-        return self._lobby_message
-
     @discord.ui.button(label="参加する", emoji="✋", style=discord.ButtonStyle.primary)
     async def join_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        self._lobby_message = interaction.message
-        if interaction.user.id in self.players:
-            await interaction.response.send_message(
-                "すでに参加してるゾ。", ephemeral=True
-            )
-            return
-        if len(self.players) >= MAX_MULTIPLAYER_PLAYERS:
-            await interaction.response.send_message(
-                f"最大 {MAX_MULTIPLAYER_PLAYERS} 人までしか参加できないゾ。",
-                ephemeral=True,
-            )
-            return
-        if hasattr(interaction.client, "try_acquire_game"):
-            existing = interaction.client.try_acquire_game(
-                interaction.user.id, "神経衰弱"
-            )
-            if existing is not None:
+        async with self.lock:
+            self._lobby_message = interaction.message
+            if self.is_closed:
                 await interaction.response.send_message(
-                    f"現在「{existing}」をプレイ中/募集中のため、同時に別のゲームには参加できないゾ。",
+                    "このロビーはすでに閉廷・開始されているゾ。", ephemeral=True
+                )
+                return
+            if interaction.user.id in self.players:
+                await interaction.response.send_message(
+                    "すでに参加してるゾ。", ephemeral=True
+                )
+                return
+            if len(self.players) >= MAX_MULTIPLAYER_PLAYERS:
+                await interaction.response.send_message(
+                    f"最大 {MAX_MULTIPLAYER_PLAYERS} 人までしか参加できないゾ。",
                     ephemeral=True,
                 )
                 return
-        self.players.append(interaction.user.id)
-        if self.bot is not None:
-            self.bot.register_game_interrupt(
-                interaction.user.id,
-                lambda uid=interaction.user.id: self._interrupt_user(uid),
-            )
-        if len(self.players) >= MAX_MULTIPLAYER_PLAYERS:
-            button.disabled = True
-        await interaction.response.edit_message(embed=self.build_embed(), view=self)
+            self.players.append(interaction.user.id)
+            if len(self.players) >= MAX_MULTIPLAYER_PLAYERS:
+                button.disabled = True
+            try:
+                await interaction.response.edit_message(embed=self.build_embed(), view=self)
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                if interaction.user.id in self.players:
+                    self.players.remove(interaction.user.id)
+                button.disabled = len(self.players) >= MAX_MULTIPLAYER_PLAYERS
 
     @discord.ui.button(label="ゲーム開始", emoji="▶️", style=discord.ButtonStyle.success)
     async def start_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        self._lobby_message = interaction.message
-        if interaction.user.id != self.host_id:
-            await interaction.response.send_message(
-                "ゲーム開始はホストのみ押せるゾ。", ephemeral=True
+        async with self.lock:
+            self._lobby_message = interaction.message
+            if self.is_closed:
+                await interaction.response.send_message(
+                    "このロビーはすでに閉廷・開始されているゾ。", ephemeral=True
+                )
+                return
+            if interaction.user.id != self.host_id:
+                await interaction.response.send_message(
+                    "ゲーム開始はホストのみ押せるゾ。", ephemeral=True
+                )
+                return
+            if interaction.guild is None:
+                return
+            try:
+                game = create_shinkei_game(interaction.guild, self.difficulty, self.players)
+            except ValueError as exc:
+                await interaction.response.send_message(str(exc), ephemeral=True)
+                return
+            board = ShinkeiBoardView(
+                game,
+                board_message=interaction.message,
+                bot=interaction.client if isinstance(interaction.client, YajuBot) else None,
             )
-            return
-        if interaction.guild is None:
-            return
-        game = None
-        try:
-            game = create_shinkei_game(interaction.guild, self.difficulty, self.players)
-        except ValueError as exc:
-            await interaction.response.send_message(str(exc), ephemeral=True)
-            return
-        board = ShinkeiBoardView(
-            game,
-            board_message=interaction.message,
-            bot=interaction.client if isinstance(interaction.client, YajuBot) else None,
-        )
-        self.is_closed = True
-        self.stop()
-        await interaction.response.edit_message(content=None, embed=board.build_embed(), view=board)
+            self.is_closed = True
+            self.stop()
+            try:
+                await interaction.response.edit_message(
+                    content=None, embed=board.build_embed(), view=board
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                board.stop()
 
     @discord.ui.button(label="退出 / 閉廷", emoji="🚪", style=discord.ButtonStyle.danger)
     async def leave_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
-        self._lobby_message = interaction.message
-        if self.is_closed:
-            await interaction.response.send_message(
-                "このロビーはすでに閉廷・開始されているゾ。", ephemeral=True
+        async with self.lock:
+            self._lobby_message = interaction.message
+            if self.is_closed:
+                await interaction.response.send_message(
+                    "このロビーはすでに閉廷・開始されているゾ。", ephemeral=True
+                )
+                return
+            if interaction.user.id not in self.players:
+                await interaction.response.send_message(
+                    "このロビーに参加していないゾ。", ephemeral=True
+                )
+                return
+            msg = (
+                "ホストが抜けるとロビーが途中閉廷になるゾ。"
+                if interaction.user.id == self.host_id
+                else "ロビーから退出するゾ？"
             )
-            return
-        if interaction.user.id not in self.players:
-            await interaction.response.send_message(
-                "このロビーに参加していないゾ。", ephemeral=True
-            )
-            return
-        msg = (
-            "ホストが抜けるとロビーが途中閉廷になるゾ。"
-            if interaction.user.id == self.host_id
-            else "ロビーから退出するゾ？"
-        )
-        confirm_view = ShinkeiLobbyLeaveConfirmView(self, interaction.message)
-        await interaction.response.send_message(msg, view=confirm_view, ephemeral=True)
+            confirm_view = ShinkeiLobbyLeaveConfirmView(self, interaction.message)
+            await interaction.response.send_message(msg, view=confirm_view, ephemeral=True)
 
 
 class ShinkeiModeSelectView(discord.ui.View):
@@ -1029,10 +1047,7 @@ class ShinkeiModeSelectView(discord.ui.View):
         self.host_id = host_id
         self.difficulty = difficulty
         self.bot = bot
-
-    async def on_timeout(self) -> None:
-        if self.bot is not None:
-            self.bot.release_game(self.host_id)
+        self._chosen = False
 
     @discord.ui.button(label="1人プレイ", emoji="👤", style=discord.ButtonStyle.primary)
     async def solo_button(
@@ -1043,6 +1058,9 @@ class ShinkeiModeSelectView(discord.ui.View):
                 "コマンドを実行した本人のみ選択できるゾ。", ephemeral=True
             )
             return
+        if self._chosen:
+            await interaction.response.defer()
+            return
         if interaction.guild is None:
             return
         try:
@@ -1052,13 +1070,19 @@ class ShinkeiModeSelectView(discord.ui.View):
         except ValueError as exc:
             await interaction.response.send_message(str(exc), ephemeral=True)
             return
+        self._chosen = True
         board = ShinkeiBoardView(
             game,
             board_message=interaction.message,
             bot=interaction.client if isinstance(interaction.client, YajuBot) else None,
         )
         self.stop()
-        await interaction.response.edit_message(content=None, embed=board.build_embed(), view=board)
+        try:
+            await interaction.response.edit_message(
+                content=None, embed=board.build_embed(), view=board
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            board.stop()
 
     @discord.ui.button(
         label="マルチプレイ（募集）", emoji="👥", style=discord.ButtonStyle.success
@@ -1071,6 +1095,10 @@ class ShinkeiModeSelectView(discord.ui.View):
                 "コマンドを実行した本人のみ選択できるゾ。", ephemeral=True
             )
             return
+        if self._chosen:
+            await interaction.response.defer()
+            return
+        self._chosen = True
         lobby = ShinkeiLobbyView(
             self.host_id,
             self.difficulty,
@@ -1078,7 +1106,13 @@ class ShinkeiModeSelectView(discord.ui.View):
         )
         lobby._lobby_message = interaction.message
         self.stop()
-        await interaction.response.edit_message(content=None, embed=lobby.build_embed(), view=lobby)
+        try:
+            await interaction.response.edit_message(
+                content=None, embed=lobby.build_embed(), view=lobby
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            lobby.is_closed = True
+            lobby.stop()
 
     @discord.ui.button(
         label="戻る", emoji="↩️", style=discord.ButtonStyle.secondary
@@ -1091,6 +1125,10 @@ class ShinkeiModeSelectView(discord.ui.View):
                 "コマンドを実行した本人のみ選択できるゾ。", ephemeral=True
             )
             return
+        if self._chosen:
+            await interaction.response.defer()
+            return
+        self._chosen = True
         self.stop()
         unlocked = False
         if interaction.guild is not None and hasattr(interaction.client, "storage"):
@@ -1135,12 +1173,9 @@ class ShinkeiDifficultySelectView(discord.ui.View):
         super().__init__(timeout=120)
         self.host_id = host_id
         self.bot = bot
+        self._chosen = False
         if not unlocked_super_ikisugi:
             self.remove_item(self.super_ikisugi_btn)
-
-    async def on_timeout(self) -> None:
-        if self.bot is not None:
-            self.bot.release_game(self.host_id)
 
     async def _choose(
         self, interaction: discord.Interaction, diff_key: str
@@ -1149,6 +1184,9 @@ class ShinkeiDifficultySelectView(discord.ui.View):
             await interaction.response.send_message(
                 "コマンドを実行した本人のみ選択できるゾ。", ephemeral=True
             )
+            return
+        if self._chosen:
+            await interaction.response.defer()
             return
         if interaction.guild is None:
             return
@@ -1160,6 +1198,7 @@ class ShinkeiDifficultySelectView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        self._chosen = True
         self.stop()
         mode_view = ShinkeiModeSelectView(
             self.host_id,
@@ -1216,82 +1255,6 @@ class ShinkeiDifficultySelectView(discord.ui.View):
         await self._choose(interaction, "super_ikisugi")
 
 
-class ShinkeiInterruptConfirmView(discord.ui.View):
-    """進行中ゲームから退出し、新しい神経衰弱を始める確認 View。"""
-
-    def __init__(self, bot: YajuBot, user_id: int, guild_id: int) -> None:
-        super().__init__(timeout=60)
-        self.bot = bot
-        self.user_id = user_id
-        self.guild_id = guild_id
-
-    @discord.ui.button(label="退出して新しく開始", style=discord.ButtonStyle.danger)
-    async def interrupt_and_start(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ) -> None:
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
-                "コマンドを実行した本人のみ操作できるゾ", ephemeral=True
-            )
-            return
-
-        interrupted, target_message = await self.bot.interrupt_game(self.user_id)
-        if not interrupted:
-            await interaction.response.edit_message(
-                content="現在のゲームはすでに閉廷しているか、中断できないゾ",
-                view=None,
-            )
-            return
-
-        existing = self.bot.try_acquire_game(self.user_id, "神経衰弱")
-        if existing is not None:
-            await interaction.response.edit_message(
-                content=f"現在「{existing}」をプレイ中/募集中のため、開始できないゾ",
-                view=None,
-            )
-            return
-
-        unlocked = self.bot.storage.has_cleared_shinkei(
-            self.guild_id, "ikisugi", self.user_id
-        )
-        view = ShinkeiDifficultySelectView(
-            self.user_id, unlocked_super_ikisugi=unlocked, bot=self.bot
-        )
-        content = (
-            "現在のゲームから逃げ出したゾ。賭け金・チップは返金されないゾ\n"
-            "🃏 **神経衰弱**\n難易度を選択してホ"
-        )
-        await interaction.response.defer()
-        channel = interaction.channel
-        if target_message is not None and isinstance(channel, discord.abc.Messageable):
-            try:
-                await channel.send(
-                    content,
-                    view=view,
-                    reference=target_message,
-                    mention_author=False,
-                )
-            except (discord.HTTPException, aiohttp.ClientError):
-                await interaction.followup.send(content, view=view, ephemeral=False)
-        else:
-            await interaction.followup.send(content, view=view, ephemeral=False)
-        await interaction.edit_original_response(
-            content="新しい神経衰弱の選択画面をチャンネルに投稿しました。",
-            view=None,
-        )
-
-    @discord.ui.button(label="キャンセル", style=discord.ButtonStyle.secondary)
-    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        if interaction.user.id != self.user_id:
-            await interaction.response.send_message(
-                "コマンドを実行した本人のみ操作できます。", ephemeral=True
-            )
-            return
-        await interaction.response.edit_message(
-            content="キャンセルしました。現在のゲームは続行中です。", view=None
-        )
-
-
 class ShinkeiCog(commands.Cog):
     """神経衰弱コマンドを提供する Cog。"""
 
@@ -1309,24 +1272,6 @@ class ShinkeiCog(commands.Cog):
             await interaction.response.send_message(
                 "サーバー内のチャンネルでのみ利用できるからね。そして天は泣き、大地は震えるだろうね。", ephemeral=True
             )
-            return
-
-        existing = self.bot.try_acquire_game(interaction.user.id, "神経衰弱")
-        if existing is not None:
-            message = (
-                f"現在「{existing}」をプレイ中/募集中です。"
-                "退出すると賭け金・チップは返金されず、退出によって対局全体が中断する場合があります。"
-            )
-            if interaction.user.id in self.bot.active_game_interrupts:
-                await interaction.response.send_message(
-                    message,
-                    view=ShinkeiInterruptConfirmView(
-                        self.bot, interaction.user.id, guild.id
-                    ),
-                    ephemeral=True,
-                )
-            else:
-                await interaction.response.send_message(message, ephemeral=True)
             return
 
         unlocked = self.bot.storage.has_cleared_shinkei(

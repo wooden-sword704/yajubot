@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import weakref
 from dataclasses import dataclass, field
 
 import discord
@@ -10,6 +12,19 @@ from discord.ext import commands
 
 from yajubot.bot import YajuBot
 from yajubot.storage import ProxyStorage
+
+_ROLE_USER_LOCKS: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _get_role_user_lock(guild_id: int, user_id: int) -> asyncio.Lock:
+    key = (guild_id, user_id)
+    lock = _ROLE_USER_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ROLE_USER_LOCKS[key] = lock
+    return lock
 
 HIGH_RISK_PERMISSION_LABELS: dict[str, str] = {
     "administrator": "管理者",
@@ -101,10 +116,6 @@ def resolve_user_eligible_roles(
             valid_roles[rid] = role
 
     current_member_role_ids = {r.id for r in member.roles}
-    owned_now = set(valid_roles.keys()) & current_member_role_ids
-    if owned_now:
-        storage.record_user_toggleable_roles(guild.id, member.id, owned_now)
-
     recorded_ids = storage.get_user_toggleable_roles(guild.id, member.id)
     eligible_ids = set(valid_roles.keys()) & (current_member_role_ids | recorded_ids)
 
@@ -131,22 +142,33 @@ def build_user_role_panel_embed(
         ),
         color=discord.Color.blurple(),
     )
-    lines = [
-        f"{'✅' if role.id in current_role_ids else '⬜'} {role.mention}"
-        for role in eligible_roles
-    ]
+    lines: list[str] = []
+    used_len = 0
+    for role in eligible_roles:
+        line = f"{'✅' if role.id in current_role_ids else '⬜'} {role.mention}"
+        next_len = used_len + len(line) + (1 if lines else 0)
+        if next_len > 950:
+            break
+        lines.append(line)
+        used_len = next_len
+    if lines and len(lines) < len(eligible_roles):
+        lines.append(f"ほか {len(eligible_roles) - len(lines)} 件")
     embed.add_field(
         name="付け外し可能なロール",
         value="\n".join(lines) if lines else "なし",
         inline=False,
     )
     if status_note:
-        embed.add_field(name="更新結果", value=status_note, inline=False)
+        note_val = status_note if len(status_note) <= 1024 else status_note[:1021] + "..."
+        embed.add_field(name="更新結果", value=note_val, inline=False)
     return embed
 
 
 class SelfRoleToggleView(discord.ui.View):
     """ユーザーが自身の許可済みロールを付け外しする View。"""
+
+    MAX_SELECTS = 4
+    CHUNK_SIZE = 25
 
     def __init__(
         self,
@@ -161,25 +183,47 @@ class SelfRoleToggleView(discord.ui.View):
         self.guild_id = guild_id
         self.user_id = user_id
 
-        options = [
-            discord.SelectOption(
-                label=role.name[:100],
-                value=str(role.id),
-                default=role.id in current_role_ids,
-            )
-            for role in eligible_roles[:25]
-        ]
-        select = discord.ui.Select(
-            placeholder="付け外しするロールを選択してください",
-            min_values=0,
-            max_values=len(options),
-            options=options,
-            row=0,
+        displayable = eligible_roles[: self.MAX_SELECTS * self.CHUNK_SIZE]
+        total_chunks = max(
+            1, (len(displayable) + self.CHUNK_SIZE - 1) // self.CHUNK_SIZE
         )
-        select.callback = self._on_select
-        self.add_item(select)
+        for idx in range(total_chunks):
+            chunk = displayable[idx * self.CHUNK_SIZE : (idx + 1) * self.CHUNK_SIZE]
+            if not chunk:
+                continue
+            chunk_role_ids = {role.id for role in chunk}
+            options = [
+                discord.SelectOption(
+                    label=role.name[:100],
+                    value=str(role.id),
+                    default=role.id in current_role_ids,
+                )
+                for role in chunk
+            ]
+            placeholder = (
+                "付け外しするロールを選択してください"
+                if total_chunks == 1
+                else f"付け外しするロールを選択（{idx * self.CHUNK_SIZE + 1}〜{idx * self.CHUNK_SIZE + len(chunk)}件目）"
+            )
+            select = discord.ui.Select(
+                placeholder=placeholder,
+                min_values=0,
+                max_values=len(options),
+                options=options,
+                row=idx,
+            )
+            select.callback = self._make_select_callback(chunk_role_ids)
+            self.add_item(select)
 
-    async def _on_select(self, interaction: discord.Interaction) -> None:
+    def _make_select_callback(self, chunk_role_ids: set[int]):
+        async def _callback(interaction: discord.Interaction) -> None:
+            await self._on_select(interaction, chunk_role_ids)
+
+        return _callback
+
+    async def _on_select(
+        self, interaction: discord.Interaction, chunk_role_ids: set[int]
+    ) -> None:
         guild = interaction.guild
         if guild is None or not isinstance(interaction.user, discord.Member):
             await interaction.response.send_message(
@@ -192,68 +236,90 @@ class SelfRoleToggleView(discord.ui.View):
             )
             return
 
-        member = interaction.user
-        eligible_roles, current_role_ids = resolve_user_eligible_roles(
-            self.bot.storage, guild, member
-        )
-        if not eligible_roles:
-            await interaction.response.edit_message(
-                content="付け外し可能なロールが現在ないゾ。",
-                embed=None,
-                view=None,
+        await interaction.response.defer()
+        values = list(interaction.data.get("values", [])) if interaction.data else []
+
+        async with _get_role_user_lock(guild.id, interaction.user.id):
+            member = guild.get_member(interaction.user.id) or interaction.user
+            eligible_roles, current_role_ids = resolve_user_eligible_roles(
+                self.bot.storage, guild, member
             )
-            return
+            if not eligible_roles:
+                self.stop()
+                try:
+                    await interaction.edit_original_response(
+                        content="付け外し可能なロールが現在ないゾ。",
+                        embed=None,
+                        view=None,
+                    )
+                except discord.HTTPException:
+                    pass
+                return
 
-        eligible_map = {r.id: r for r in eligible_roles}
-        selected_ids = {
-            int(v) for v in interaction.data.get("values", [])  # type: ignore[union-attr]
-        } & set(eligible_map.keys())
+            displayed_map = {
+                r.id: r for r in eligible_roles if r.id in chunk_role_ids
+            }
+            selected_ids = {int(v) for v in values} & set(displayed_map.keys())
+            currently_has = current_role_ids & set(displayed_map.keys())
+            to_add = [displayed_map[rid] for rid in (selected_ids - currently_has)]
+            to_remove = [displayed_map[rid] for rid in (currently_has - selected_ids)]
 
-        currently_has = current_role_ids & set(eligible_map.keys())
-        to_add = [eligible_map[rid] for rid in (selected_ids - currently_has)]
-        to_remove = [eligible_map[rid] for rid in (currently_has - selected_ids)]
+            added_roles: list[discord.Role] = []
+            removed_roles: list[discord.Role] = []
+            notes: list[str] = []
+            error_msg: str | None = None
 
-        notes: list[str] = []
-        try:
-            if to_add:
-                await member.add_roles(*to_add, reason="/role によるロール付与")
-                notes.append("付与: " + " ".join(r.mention for r in to_add))
-            if to_remove:
-                await member.remove_roles(*to_remove, reason="/role によるロール解除")
-                notes.append("解除: " + " ".join(r.mention for r in to_remove))
-            if not to_add and not to_remove:
-                notes.append("変更はなかったゾ。")
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                "Bot の権限不足、またはロール順位が Bot より高いため変更できなかったゾ。",
-                ephemeral=True,
-            )
-            return
-        except discord.HTTPException:
-            await interaction.response.send_message(
-                "ロールの更新中にエラーが発生したゾ。時間をおいて再度試してくれよな～",
-                ephemeral=True,
-            )
-            return
+            try:
+                if to_add:
+                    await member.add_roles(*to_add, reason="/role によるロール付与")
+                    added_roles = to_add
+                    self.bot.storage.remove_user_toggleable_roles(
+                        guild.id, member.id, [r.id for r in added_roles]
+                    )
+                    notes.append("付与: " + " ".join(r.mention for r in added_roles))
+                if to_remove:
+                    await member.remove_roles(*to_remove, reason="/role によるロール解除")
+                    removed_roles = to_remove
+                    self.bot.storage.record_user_toggleable_roles(
+                        guild.id, member.id, [r.id for r in removed_roles]
+                    )
+                    notes.append("解除: " + " ".join(r.mention for r in removed_roles))
+                if not to_add and not to_remove:
+                    notes.append("変更はなかったゾ。")
+            except discord.Forbidden:
+                error_msg = "Bot の権限不足、またはロール順位が Bot より高いため変更できなかったゾ。"
+            except discord.HTTPException:
+                error_msg = "ロールの更新中にエラーが発生したゾ。時間をおいて再度試してくれよな～"
 
-        updated_role_ids = (current_role_ids - {r.id for r in to_remove}) | {
-            r.id for r in to_add
-        }
-        new_view = SelfRoleToggleView(
-            self.bot,
-            guild.id,
-            member.id,
-            eligible_roles,
-            updated_role_ids,
-        )
-        await interaction.response.edit_message(
-            embed=build_user_role_panel_embed(
+            updated_role_ids = (
+                current_role_ids - {r.id for r in removed_roles}
+            ) | {r.id for r in added_roles}
+
+            self.stop()
+            new_view = SelfRoleToggleView(
+                self.bot,
+                guild.id,
+                member.id,
                 eligible_roles,
                 updated_role_ids,
-                status_note="\n".join(notes),
-            ),
-            view=new_view,
-        )
+            )
+            try:
+                await interaction.edit_original_response(
+                    embed=build_user_role_panel_embed(
+                        eligible_roles,
+                        updated_role_ids,
+                        status_note="\n".join(notes) if notes else None,
+                    ),
+                    view=new_view,
+                )
+            except discord.HTTPException:
+                pass
+
+            if error_msg is not None:
+                try:
+                    await interaction.followup.send(error_msg, ephemeral=True)
+                except discord.HTTPException:
+                    pass
 
 
 @app_commands.guild_only()

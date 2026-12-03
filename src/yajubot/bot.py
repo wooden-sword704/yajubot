@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
 import pkgutil
-from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -45,7 +45,7 @@ async def _send_ephemeral_error(
             await interaction.followup.send(message, ephemeral=True)
         else:
             await interaction.response.send_message(message, ephemeral=True)
-    except discord.HTTPException:
+    except (discord.HTTPException, discord.RateLimited):
         logger.debug("エラー応答の送信に失敗しました（応答期限切れ等）。")
 
 
@@ -126,53 +126,7 @@ class YajuBot(commands.Bot):
         self.debug_next_slot_outcome: str | None = None
         self.debug_next_shinkei_result: str | None = None
         self.debug_restart_requested: bool = False
-        self.active_games: dict[int, str] = {}
-        self.active_game_interrupts: dict[
-            int, Callable[[], Awaitable[discord.Message | None]]
-        ] = {}
-
-    def try_acquire_game(self, user_id: int, game_name: str) -> str | None:
-        """ユーザーが別ゲームを進行中でなければ登録して None を返す。進行中ならそのゲーム名を返す。"""
-        if user_id <= 0:
-            return None
-        existing = self.active_games.get(user_id)
-        if existing is not None:
-            return existing
-        self.active_games[user_id] = game_name
-        return None
-
-    def release_game(self, user_id: int) -> None:
-        """ユーザーのアクティブゲーム登録を解除する。"""
-        if user_id > 0:
-            self.active_games.pop(user_id, None)
-            self.active_game_interrupts.pop(user_id, None)
-
-    def register_game_interrupt(
-        self,
-        user_id: int,
-        callback: Callable[[], Awaitable[discord.Message | None]],
-    ) -> None:
-        """ユーザーの現在のゲームから退出する処理を登録する。"""
-        if user_id > 0 and user_id in self.active_games:
-            self.active_game_interrupts[user_id] = callback
-
-    async def interrupt_game(
-        self, user_id: int
-    ) -> tuple[bool, discord.Message | None]:
-        """登録済みの退出処理を実行し、中断成否と元メッセージを返す。"""
-        callback = self.active_game_interrupts.pop(user_id, None)
-        if callback is None:
-            return False, None
-        try:
-            message = await callback()
-        finally:
-            self.release_game(user_id)
-        return True, message
-
-    def release_games(self, user_ids: list[int] | tuple[int, ...]) -> None:
-        """複数ユーザーのアクティブゲーム登録をまとめて解除する。"""
-        for uid in user_ids:
-            self.release_game(uid)
+        self._sync_lock = asyncio.Lock()
 
     async def close(self) -> None:
         try:
@@ -219,7 +173,7 @@ class YajuBot(commands.Bot):
 
         コマンド定義のハッシュが前回同期時と一致する場合は API 呼び出しをスキップする。
         """
-        try:
+        async with self._sync_lock:
             guild: discord.Object | None = None
             if self.config.guild_id is not None:
                 guild = discord.Object(id=self.config.guild_id)
@@ -232,28 +186,74 @@ class YajuBot(commands.Bot):
                 )
                 return []
 
-            if guild is not None:
-                synced = await self.tree.sync(guild=guild)
-                logger.info(
-                    "サーバー (ID: %s) へ %d 件のスラッシュコマンドを同期しました。",
-                    self.config.guild_id,
-                    len(synced),
-                )
-            else:
-                synced = await self.tree.sync()
-                logger.info(
-                    "グローバルへ %d 件のスラッシュコマンドを同期しました。",
-                    len(synced),
-                )
-            self.storage.set_meta("command_sync_hash", current_hash)
-            return synced
-        except (discord.Forbidden, discord.HTTPException) as exc:
-            logger.error(
-                "スラッシュコマンドの同期に失敗しました: %s"
-                "（DISCORD_GUILD_ID の値、および Bot が対象サーバーに"
-                " applications.commands スコープ付きで招待されているか確認してください）",
-                exc,
-            )
+            max_attempts = 3
+            for attempt in range(1, max_attempts + 1):
+                try:
+                    if guild is not None:
+                        synced = await self.tree.sync(guild=guild)
+                        logger.info(
+                            "サーバー (ID: %s) へ %d 件のスラッシュコマンドを同期しました。",
+                            self.config.guild_id,
+                            len(synced),
+                        )
+                    else:
+                        synced = await self.tree.sync()
+                        logger.info(
+                            "グローバルへ %d 件のスラッシュコマンドを同期しました。",
+                            len(synced),
+                        )
+                    self.storage.set_meta("command_sync_hash", current_hash)
+                    return synced
+                except discord.RateLimited as exc:
+                    if attempt < max_attempts:
+                        delay = min(max(float(exc.retry_after), 0.5), 10.0)
+                        logger.warning(
+                            "コマンド同期がレート制限されました (%.2f秒後に再試行 %d/%d): %s",
+                            delay,
+                            attempt,
+                            max_attempts - 1,
+                            exc,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    logger.error(
+                        "スラッシュコマンドの同期がレート制限により失敗しました: %s",
+                        exc,
+                    )
+                    return []
+                except discord.Forbidden as exc:
+                    logger.error(
+                        "スラッシュコマンドの同期に失敗しました: %s"
+                        "（DISCORD_GUILD_ID の値、および Bot が対象サーバーに"
+                        " applications.commands スコープ付きで招待されているか確認してください）",
+                        exc,
+                    )
+                    return []
+                except discord.HTTPException as exc:
+                    status = getattr(exc, "status", None)
+                    if (
+                        attempt < max_attempts
+                        and status is not None
+                        and (status == 429 or status >= 500)
+                    ):
+                        delay = float(attempt)
+                        logger.warning(
+                            "コマンド同期で一時的な HTTP エラー (status=%s, %.1f秒後に再試行 %d/%d): %s",
+                            status,
+                            delay,
+                            attempt,
+                            max_attempts - 1,
+                            exc,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    logger.error(
+                        "スラッシュコマンドの同期に失敗しました: %s"
+                        "（DISCORD_GUILD_ID の値、および Bot が対象サーバーに"
+                        " applications.commands スコープ付きで招待されているか確認してください）",
+                        exc,
+                    )
+                    return []
             return []
 
     async def setup_hook(self) -> None:

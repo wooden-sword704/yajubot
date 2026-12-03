@@ -402,10 +402,10 @@ class PokerTable:
                 increment = new_total - self.current_bet
                 if increment >= self.min_raise_increment:
                     self.min_raise_increment = increment
+                    for other in self.players:
+                        if other.user_id != cp.user_id and other.can_act:
+                            other.acted_this_street = False
                 self.current_bet = new_total
-                for other in self.players:
-                    if other.user_id != cp.user_id and other.can_act:
-                        other.acted_this_street = False
             desc = f"オールイン（+{paid:,}）"
         else:
             raise ValueError(f"不明なアクションです: {action}")

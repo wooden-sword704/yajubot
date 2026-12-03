@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
 import unicodedata
+import weakref
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -147,8 +149,19 @@ def judge_mur_topic(
 
 
 _MUR_WEBHOOK_CACHE: dict[int, discord.Webhook] = {}
+_MUR_WEBHOOK_LOCKS: weakref.WeakValueDictionary[int, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
 _MUR_AVATAR_BYTES: bytes | None = None
 _MUR_AVATAR_LOADED: bool = False
+
+
+def _get_mur_webhook_lock(channel_id: int) -> asyncio.Lock:
+    lock = _MUR_WEBHOOK_LOCKS.get(channel_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _MUR_WEBHOOK_LOCKS[channel_id] = lock
+    return lock
 
 
 def _get_mur_avatar_bytes() -> bytes | None:
@@ -170,7 +183,21 @@ async def _get_or_create_mur_webhook(
         cached = _MUR_WEBHOOK_CACHE.get(ch_id)
         if cached is not None and getattr(cached, "token", None) is not None:
             return cached
+        async with _get_mur_webhook_lock(ch_id):
+            cached = _MUR_WEBHOOK_CACHE.get(ch_id)
+            if cached is not None and getattr(cached, "token", None) is not None:
+                return cached
+            return await _fetch_or_create_mur_webhook_unlocked(channel, bot, ch_id)
 
+    return await _fetch_or_create_mur_webhook_unlocked(channel, bot, ch_id)
+
+
+async def _fetch_or_create_mur_webhook_unlocked(
+    channel: discord.TextChannel,
+    bot: YajuBot,
+    ch_id: object,
+) -> discord.Webhook:
+    assert bot.user is not None
     webhooks = await channel.webhooks()
     for wh in webhooks:
         if (
@@ -264,12 +291,22 @@ class MurCog(commands.Cog):
         if self.bot.user is not None and webhook_channel is not None:
             try:
                 webhook = await _get_or_create_mur_webhook(webhook_channel, self.bot)
-                await webhook.send(
-                    content=output,
-                    username=MUR_WEBHOOK_NAME,
-                    thread=thread,
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
+                try:
+                    await webhook.send(
+                        content=output,
+                        username=MUR_WEBHOOK_NAME,
+                        thread=thread,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                except discord.NotFound:
+                    _MUR_WEBHOOK_CACHE.pop(webhook_channel.id, None)
+                    webhook = await _get_or_create_mur_webhook(webhook_channel, self.bot)
+                    await webhook.send(
+                        content=output,
+                        username=MUR_WEBHOOK_NAME,
+                        thread=thread,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
                 try:
                     await interaction.delete_original_response()
                 except discord.HTTPException:
@@ -281,10 +318,13 @@ class MurCog(commands.Cog):
                     exc,
                 )
 
-        await interaction.followup.send(
-            output,
-            allowed_mentions=discord.AllowedMentions.none(),
-        )
+        try:
+            await interaction.followup.send(
+                output,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        except discord.HTTPException:
+            pass
 
 
 async def setup(bot: YajuBot) -> None:

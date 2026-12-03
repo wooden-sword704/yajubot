@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import random
+import weakref
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -160,7 +163,9 @@ def build_omikuji_embed(
     image_file: discord.File | None = None
     image_path = _get_tier_image_path(result.tier.name)
     if image_path is not None and image_path.is_file():
-        image_file = discord.File(image_path, filename=image_path.name)
+        with open(image_path, "rb") as fp:
+            image_data = fp.read()
+        image_file = discord.File(io.BytesIO(image_data), filename=image_path.name)
         embed.set_image(url=f"attachment://{image_path.name}")
 
     return embed, image_file
@@ -174,7 +179,9 @@ class OmikujiCog(commands.Cog):
 
     def __init__(self, bot: YajuBot) -> None:
         self.bot = bot
-        self._draw_locks: dict[tuple[int, int], asyncio.Lock] = {}
+        self._draw_locks: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
 
     @app_commands.command(
         name="omikuji",
@@ -189,14 +196,15 @@ class OmikujiCog(commands.Cog):
             )
             return
 
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+            return
+
         today_jst = get_today_jst_str()
         lock_key = (guild.id, interaction.user.id)
         lock = self._draw_locks.get(lock_key)
         if lock is None:
-            if len(self._draw_locks) >= 2000:
-                idle_keys = [k for k, lk in self._draw_locks.items() if not lk.locked()]
-                for k in idle_keys[: len(idle_keys) // 2 + 1]:
-                    del self._draw_locks[k]
             lock = asyncio.Lock()
             self._draw_locks[lock_key] = lock
 
@@ -207,11 +215,18 @@ class OmikujiCog(commands.Cog):
                 )
                 if existing is not None:
                     result_name, drawn_at = existing
-                    await interaction.response.send_message(
-                        f"今日はもうおみくじを引いたゾ！（本日の結果: **{result_name}** / {drawn_at}）\n"
-                        "また明日（0:00 JST 以降）に引いてくれよな～頼むよ～",
-                        ephemeral=True,
-                    )
+                    try:
+                        await interaction.delete_original_response()
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                        pass
+                    try:
+                        await interaction.followup.send(
+                            f"今日はもうおみくじを引いたゾ！（本日の結果: **{result_name}** / {drawn_at}）\n"
+                            "また明日（0:00 JST 以降）に引いてくれよな～頼むよ～",
+                            ephemeral=True,
+                        )
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                        pass
                     return
 
             forced_tier = getattr(self.bot, "debug_next_omikuji_tier", None)
@@ -225,17 +240,23 @@ class OmikujiCog(commands.Cog):
             new_balance = self.bot.storage.add_tadocoin(
                 guild.id, interaction.user.id, delta
             )
-            embed, image_file = build_omikuji_embed(
+            embed, image_file = await asyncio.to_thread(
+                build_omikuji_embed,
                 interaction.user,
                 result,
                 drawn_at,
                 tadocoin_delta=delta,
                 tadocoin_balance=new_balance,
             )
-            if image_file is not None:
-                await interaction.response.send_message(embed=embed, file=image_file)
-            else:
-                await interaction.response.send_message(embed=embed)
+            try:
+                if image_file is not None:
+                    await interaction.edit_original_response(
+                        embed=embed, attachments=[image_file]
+                    )
+                else:
+                    await interaction.edit_original_response(embed=embed)
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                pass
 
 
 async def setup(bot: YajuBot) -> None:
