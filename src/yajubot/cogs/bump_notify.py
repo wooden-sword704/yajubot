@@ -553,6 +553,57 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             ephemeral=True,
         )
 
+    # === DEBUG_BUMP_START (デバッグ用仮コマンド・削除時はこのブロックごと削除) ===
+    @app_commands.command(
+        name="debug",
+        description="[仮] Bump/Up 通知の動作を疑似トリガーしてデバッグする",
+    )
+    @app_commands.describe(
+        command="対象のコマンド（bump または up）",
+        delay_seconds="通知までの待機秒数（デフォルト: 5秒）",
+    )
+    @app_commands.choices(
+        command=[
+            app_commands.Choice(name="bump (DISBOARD)", value="bump"),
+            app_commands.Choice(name="up (ディス速)", value="up"),
+        ]
+    )
+    async def debug_trigger(
+        self,
+        interaction: discord.Interaction,
+        command: app_commands.Choice[str],
+        delay_seconds: app_commands.Range[int, 0, 3600] = 5,
+    ) -> None:
+        if not await self._require_admin(interaction):
+            return
+        assert interaction.guild_id is not None
+        if interaction.channel_id is None:
+            await interaction.response.send_message(
+                "チャンネル内で実行してください。", ephemeral=True
+            )
+            return
+
+        settings = self.bot.storage.get_bump_notify_settings(interaction.guild_id)
+        target_channel_id = settings.channel_id or interaction.channel_id
+        now_ts = time.time()
+        notify_at = now_ts + delay_seconds
+        cmd_type: CommandType = "bump" if command.value == "bump" else "up"
+
+        reminder = self.bot.storage.upsert_bump_reminder(
+            guild_id=interaction.guild_id,
+            command_type=cmd_type,
+            channel_id=target_channel_id,
+            user_id=interaction.user.id,
+            notify_at=notify_at,
+            created_at=now_ts,
+        )
+        self._schedule_task(reminder)
+        await interaction.response.send_message(
+            f"[DEBUG] **{command.name}** の疑似通知を登録しました（<#{target_channel_id}> に **{delay_seconds}秒後** 通知）。",
+            ephemeral=True,
+        )
+    # === DEBUG_BUMP_END ===
+
 
 async def setup(bot: YajuBot) -> None:
     """BumpNotifyCog を Bot に登録する。"""
