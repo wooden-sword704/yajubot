@@ -167,6 +167,7 @@ class BumpNotifySettings:
 
     guild_id: int
     channel_id: int | None = None
+    role_id: int | None = None
     bump_enabled: bool = True
     up_enabled: bool = True
     bump_delay_minutes: int = DEFAULT_BUMP_DELAY_MINUTES
@@ -530,6 +531,7 @@ class ProxyStorage:
                 CREATE TABLE IF NOT EXISTS bump_notify_settings (
                     guild_id INTEGER PRIMARY KEY,
                     channel_id INTEGER,
+                    role_id INTEGER,
                     bump_enabled INTEGER NOT NULL DEFAULT 1,
                     up_enabled INTEGER NOT NULL DEFAULT 1,
                     bump_delay_minutes INTEGER NOT NULL DEFAULT {DEFAULT_BUMP_DELAY_MINUTES},
@@ -539,6 +541,14 @@ class ProxyStorage:
                 );
                 """
             )
+            bump_cols = {
+                row[1]
+                for row in cur.execute("PRAGMA table_info(bump_notify_settings);").fetchall()
+            }
+            if "role_id" not in bump_cols:
+                cur.execute(
+                    "ALTER TABLE bump_notify_settings ADD COLUMN role_id INTEGER;"
+                )
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS bump_reminders (
@@ -2011,7 +2021,7 @@ class ProxyStorage:
             return cached
         row = self._conn.execute(
             """
-            SELECT guild_id, channel_id, bump_enabled, up_enabled,
+            SELECT guild_id, channel_id, role_id, bump_enabled, up_enabled,
                    bump_delay_minutes, up_delay_minutes, bump_bot_id, up_bot_id
             FROM bump_notify_settings
             WHERE guild_id = ?
@@ -2024,6 +2034,7 @@ class ProxyStorage:
             result = BumpNotifySettings(
                 guild_id=int(row["guild_id"]),
                 channel_id=int(row["channel_id"]) if row["channel_id"] is not None else None,
+                role_id=int(row["role_id"]) if row["role_id"] is not None else None,
                 bump_enabled=bool(row["bump_enabled"]),
                 up_enabled=bool(row["up_enabled"]),
                 bump_delay_minutes=max(1, int(row["bump_delay_minutes"])),
@@ -2041,6 +2052,7 @@ class ProxyStorage:
         guild_id: int,
         *,
         channel_id: int | None | object = _UNSET,
+        role_id: int | None | object = _UNSET,
         bump_enabled: bool | None = None,
         up_enabled: bool | None = None,
         bump_delay_minutes: int | None = None,
@@ -2055,6 +2067,11 @@ class ProxyStorage:
                     current.channel_id
                     if channel_id is _UNSET
                     else (int(channel_id) if channel_id is not None else None)
+                )
+                next_role = (
+                    current.role_id
+                    if role_id is _UNSET
+                    else (int(role_id) if role_id is not None else None)
                 )
                 next_bump_enabled = (
                     current.bump_enabled if bump_enabled is None else bool(bump_enabled)
@@ -2080,12 +2097,13 @@ class ProxyStorage:
                 self._conn.execute(
                     """
                     INSERT INTO bump_notify_settings (
-                        guild_id, channel_id, bump_enabled, up_enabled,
+                        guild_id, channel_id, role_id, bump_enabled, up_enabled,
                         bump_delay_minutes, up_delay_minutes, bump_bot_id, up_bot_id
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(guild_id) DO UPDATE SET
                         channel_id = excluded.channel_id,
+                        role_id = excluded.role_id,
                         bump_enabled = excluded.bump_enabled,
                         up_enabled = excluded.up_enabled,
                         bump_delay_minutes = excluded.bump_delay_minutes,
@@ -2096,6 +2114,7 @@ class ProxyStorage:
                     (
                         guild_id,
                         next_channel,
+                        next_role,
                         int(next_bump_enabled),
                         int(next_up_enabled),
                         next_bump_delay,

@@ -48,12 +48,12 @@ _COMMAND_LABELS: dict[str, dict[str, str]] = {
     "bump": {
         "title": "DISBOARD (/bump)",
         "command": "/bump",
-        "message": "🔔 **DISBOARDのBUMPができます！**\n`/bump` を実行してサーバーをBUMPしましょう！",
+        "message": "🔔 **DISBOARDのBUMP気持ちよくinしてくださぁい？**\n`/bump` の実行であることを意味していますよねぇ",
     },
     "up": {
         "title": "ディス速 (/up)",
         "command": "/up",
-        "message": "🔔 **ディス速（Dissoku）のUPができます！**\n`/up` を実行してサーバーをUPしましょう！",
+        "message": "🔔 **ディス速のUP気持ちよくinしてくださぁい？**\n`/up` の実行であることを意味していますよねぇ",
     },
 }
 
@@ -106,12 +106,15 @@ def _matches_command_name(command_type: CommandType, raw_name: str | None) -> bo
 def detect_bump_or_up_command(
     message: discord.Message,
     settings: BumpNotifySettings,
+    *,
+    bot_user_id: int | None = None,
 ) -> tuple[CommandType, int] | None:
     """メッセージが対象の Bump/Up 成功返信であれば `(command_type, user_id)` を返す。"""
     if message.guild is None:
         return None
 
     author_id = getattr(message.author, "id", None)
+    is_self_debug = bot_user_id is not None and author_id == bot_user_id
     if author_id == settings.bump_bot_id:
         command_type: CommandType = "bump"
         if not settings.bump_enabled:
@@ -119,6 +122,10 @@ def detect_bump_or_up_command(
     elif author_id == settings.up_bot_id:
         command_type = "up"
         if not settings.up_enabled:
+            return None
+    elif is_self_debug:
+        command_type = "bump"
+        if not settings.bump_enabled:
             return None
     else:
         return None
@@ -134,7 +141,10 @@ def detect_bump_or_up_command(
             return None
 
     raw_name = getattr(interaction, "name", None) or getattr(metadata, "name", None)
-    if not _matches_command_name(command_type, raw_name):
+    if is_self_debug:
+        if not raw_name or "fake_bump" not in raw_name.strip().lower():
+            return None
+    elif not _matches_command_name(command_type, raw_name):
         return None
 
     response_text = extract_message_response_text(message)
@@ -267,16 +277,44 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
         if not hasattr(channel, "send"):
             return
 
+        settings = self.bot.storage.get_bump_notify_settings(reminder.guild_id)
         label = _COMMAND_LABELS.get(
             reminder.command_type,
             {
-                "message": f"🔔 **{reminder.command_type.upper()} ができます！**",
+                "title": reminder.command_type.upper(),
+                "command": f"/{reminder.command_type}",
+                "message": f"🔔 **{reminder.command_type.upper()} 気持ちよくinしてくださぁい？**",
             },
         )
-        mention = f"<@{reminder.user_id}> " if reminder.user_id else ""
-        content = f"{mention}{label['message']}"
+        if settings.role_id is not None:
+            mention = f"<@&{settings.role_id}>"
+            allowed_mentions = discord.AllowedMentions(
+                everyone=False,
+                roles=[discord.Object(id=settings.role_id)],
+                users=False,
+            )
+        elif reminder.user_id:
+            mention = f"<@{reminder.user_id}>"
+            allowed_mentions = discord.AllowedMentions(
+                everyone=False,
+                roles=False,
+                users=[discord.Object(id=reminder.user_id)],
+            )
+        else:
+            mention = None
+            allowed_mentions = discord.AllowedMentions.none()
+
+        embed = discord.Embed(
+            title=f"🔔 {label['title']} 通知",
+            description=label["message"],
+            color=discord.Color.green(),
+        )
         await safe_discord_call(
-            lambda: channel.send(content),  # type: ignore[union-attr]
+            lambda: channel.send(  # type: ignore[union-attr]
+                content=mention,
+                embed=embed,
+                allowed_mentions=allowed_mentions,
+            ),
             context="bump_notify.send_notification",
         )
 
@@ -290,7 +328,12 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             return
 
         settings = self.bot.storage.get_bump_notify_settings(message.guild.id)
-        detected = detect_bump_or_up_command(message, settings)
+        bot_user_id = self.bot.user.id if self.bot.user is not None else None
+        detected = detect_bump_or_up_command(
+            message,
+            settings,
+            bot_user_id=bot_user_id,
+        )
         if detected is None:
             return
 
@@ -555,53 +598,18 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
 
     # === DEBUG_BUMP_START (デバッグ用仮コマンド・削除時はこのブロックごと削除) ===
     @app_commands.command(
-        name="debug",
-        description="[仮] Bump/Up 通知の動作を疑似トリガーしてデバッグする",
+        name="fake_bump",
+        description="[仮] 疑似 /bump 成功メッセージを送信し、本来の検知フローをテストする",
     )
-    @app_commands.describe(
-        command="対象のコマンド（bump または up）",
-        delay_seconds="通知までの待機秒数（デフォルト: 5秒）",
-    )
-    @app_commands.choices(
-        command=[
-            app_commands.Choice(name="bump (DISBOARD)", value="bump"),
-            app_commands.Choice(name="up (ディス速)", value="up"),
-        ]
-    )
-    async def debug_trigger(
-        self,
-        interaction: discord.Interaction,
-        command: app_commands.Choice[str],
-        delay_seconds: app_commands.Range[int, 0, 3600] = 5,
-    ) -> None:
+    async def fake_bump(self, interaction: discord.Interaction) -> None:
         if not await self._require_admin(interaction):
             return
-        assert interaction.guild_id is not None
-        if interaction.channel_id is None:
-            await interaction.response.send_message(
-                "チャンネル内で実行してください。", ephemeral=True
-            )
-            return
-
-        settings = self.bot.storage.get_bump_notify_settings(interaction.guild_id)
-        target_channel_id = settings.channel_id or interaction.channel_id
-        now_ts = time.time()
-        notify_at = now_ts + delay_seconds
-        cmd_type: CommandType = "bump" if command.value == "bump" else "up"
-
-        reminder = self.bot.storage.upsert_bump_reminder(
-            guild_id=interaction.guild_id,
-            command_type=cmd_type,
-            channel_id=target_channel_id,
-            user_id=interaction.user.id,
-            notify_at=notify_at,
-            created_at=now_ts,
+        embed = discord.Embed(
+            title="DISBOARD: 掲示板",
+            description="表示順をアップしたよ 👍\n[DISBOARD](https://disboard.org/) \nこれはアキラが擬態した偽メッセージです。私には理解に苦しむね（ペチペチ）",
+            color=discord.Color.teal(),
         )
-        self._schedule_task(reminder)
-        await interaction.response.send_message(
-            f"[DEBUG] **{command.name}** の疑似通知を登録しました（<#{target_channel_id}> に **{delay_seconds}秒後** 通知）。",
-            ephemeral=True,
-        )
+        await interaction.response.send_message(embed=embed)
     # === DEBUG_BUMP_END ===
 
 

@@ -13,7 +13,13 @@ from discord.ext import commands
 from yajubot.bot import YajuBot
 from yajubot.cogs.proxy import can_manage_bot
 from yajubot.cogs.roles import inspect_self_role
-from yajubot.storage import GuildSettings, OWNER_USER_ID, ProxyEditRecord, ProxyMessageRecord
+from yajubot.storage import (
+    BumpNotifySettings,
+    GuildSettings,
+    OWNER_USER_ID,
+    ProxyEditRecord,
+    ProxyMessageRecord,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1258,6 +1264,11 @@ class AdminPanelView(discord.ui.View):
                 value="log_channel",
             ),
             discord.SelectOption(
+                label="Bump/Up 通知設定",
+                emoji="🔔",
+                value="bump_notify",
+            ),
+            discord.SelectOption(
                 label="便乗機能設定",
                 emoji="🗣️",
                 value="binjou",
@@ -1330,6 +1341,12 @@ class AdminPanelView(discord.ui.View):
                 embed=build_log_channel_setting_embed(settings),
                 view=LogChannelSettingView(self.bot, self.guild_id),
             )
+        elif choice == "bump_notify":
+            bump_settings = self.bot.storage.get_bump_notify_settings(self.guild_id)
+            await interaction.response.edit_message(
+                embed=build_bump_notify_setting_embed(bump_settings),
+                view=BumpNotifySettingView(self.bot, self.guild_id),
+            )
         elif choice == "binjou":
             await interaction.response.edit_message(
                 embed=build_binjou_settings_embed(settings),
@@ -1360,6 +1377,90 @@ class AdminPanelView(discord.ui.View):
             await interaction.response.edit_message(
                 embed=view.build_current_embed(), view=view
             )
+
+
+def build_bump_notify_setting_embed(settings: BumpNotifySettings) -> discord.Embed:
+    """Bump/Up 通知のチャンネル・メンションロール設定用 Embed を生成する。"""
+    ch_text = f"<#{settings.channel_id}>" if settings.channel_id is not None else "未設定（コマンド実行チャンネル）"
+    role_text = f"<@&{settings.role_id}>" if settings.role_id is not None else "未設定（実行者メンション）"
+    embed = discord.Embed(
+        title="🔔 Bump/Up 通知設定",
+        description="Bump/Up 通知を送信するチャンネルと、通知時にメンションするロールを設定できます。",
+        color=discord.Color.green(),
+    )
+    embed.add_field(name="通知チャンネル", value=ch_text, inline=False)
+    embed.add_field(name="メンションロール", value=role_text, inline=False)
+    return embed
+
+
+class BumpNotifySettingView(discord.ui.View):
+    """Bump/Up 通知のチャンネル・ロール設定用サブ画面 View。"""
+
+    def __init__(self, bot: YajuBot, guild_id: int) -> None:
+        super().__init__(timeout=300)
+        self.bot = bot
+        self.guild_id = guild_id
+
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        channel_types=[
+            discord.ChannelType.text,
+            discord.ChannelType.public_thread,
+            discord.ChannelType.private_thread,
+        ],
+        placeholder="通知を送信するチャンネルを選択（未選択で解除）",
+        min_values=0,
+        max_values=1,
+        row=0,
+    )
+    async def bump_channel_select(
+        self, interaction: discord.Interaction, select: discord.ui.ChannelSelect
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        channel_id = select.values[0].id if select.values else None
+        settings = self.bot.storage.update_bump_notify_settings(
+            self.guild_id, channel_id=channel_id
+        )
+        await interaction.response.edit_message(
+            embed=build_bump_notify_setting_embed(settings), view=self
+        )
+
+    @discord.ui.select(
+        cls=discord.ui.RoleSelect,
+        placeholder="通知時にメンションするロールを選択（未選択で解除）",
+        min_values=0,
+        max_values=1,
+        row=1,
+    )
+    async def bump_role_select(
+        self, interaction: discord.Interaction, select: discord.ui.RoleSelect
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        role_id = select.values[0].id if select.values else None
+        settings = self.bot.storage.update_bump_notify_settings(
+            self.guild_id, role_id=role_id
+        )
+        await interaction.response.edit_message(
+            embed=build_bump_notify_setting_embed(settings), view=self
+        )
+
+    @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=2)
+    async def back_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        self.stop()
+        settings = self.bot.storage.get_guild_settings(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_settings_embed(settings),
+            view=AdminPanelView(self.bot, self.guild_id),
+        )
 
 
 def build_binjou_settings_embed(settings: GuildSettings) -> discord.Embed:
