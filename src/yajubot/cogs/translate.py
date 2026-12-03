@@ -53,7 +53,7 @@ class TranslateCog(commands.Cog):
             self._get_session
         )
         self._context_menu = app_commands.ContextMenu(
-            name="ガバガバ翻訳[仮復刻]",
+            name="[令和最新版]ガバガバ翻訳",
             callback=self.gabagaba_context_menu,
         )
         # ContextMenu デコレータ相当のクールダウンを付与（ユーザーごとに10秒）
