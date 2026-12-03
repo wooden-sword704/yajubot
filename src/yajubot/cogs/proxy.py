@@ -2040,6 +2040,18 @@ class ProxyCog(commands.Cog):
                 spoiler=file.is_spoiler(),
             )
 
+            # 事前にセットされた返信先があれば適用（競合消費防止のため先に pop）
+            reply_message: discord.Message | None = None
+            reply_content_override: str | None = None
+            pending_key = (interaction.user.id, channel.id)
+            pending_data = self._pending_replies.pop(pending_key, None)
+            if pending_data:
+                target_msg_id, reply_content_override = pending_data
+                try:
+                    reply_message = await channel.fetch_message(target_msg_id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    reply_message = None
+
             try:
                 should_repost = channel.id in self._latest_launcher_ids
                 await self.send_proxy_message(
@@ -2047,14 +2059,20 @@ class ProxyCog(commands.Cog):
                     content=message or "",
                     clicked_launcher=None,
                     repost_launcher=should_repost,
+                    reply_message=reply_message,
+                    reply_content_override=reply_content_override,
                     file=discord_file,
                     cooldown_reserved=True,
                 )
                 sent_ok = True
             except ProxyError as exc:
+                if pending_data is not None and pending_key not in self._pending_replies:
+                    self.set_pending_reply(pending_key, pending_data)
                 await interaction.followup.send(str(exc), ephemeral=True)
             except Exception as exc:
                 if is_ratelimited_error(exc):
+                    if pending_data is not None and pending_key not in self._pending_replies:
+                        self.set_pending_reply(pending_key, pending_data)
                     await interaction.followup.send(format_ratelimit_message(exc), ephemeral=True)
                 elif isinstance(exc, discord.HTTPException):
                     logger.warning("メディア代替送信に失敗しました: %s", exc)
