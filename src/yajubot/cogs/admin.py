@@ -1344,7 +1344,7 @@ class AdminPanelView(discord.ui.View):
         elif choice == "bump_notify":
             bump_settings = self.bot.storage.get_bump_notify_settings(self.guild_id)
             await interaction.response.edit_message(
-                embed=build_bump_notify_setting_embed(bump_settings),
+                embed=build_bump_notify_setting_embed(self.bot, self.guild_id, bump_settings),
                 view=BumpNotifySettingView(self.bot, self.guild_id),
             )
         elif choice == "binjou":
@@ -1379,27 +1379,151 @@ class AdminPanelView(discord.ui.View):
             )
 
 
-def build_bump_notify_setting_embed(settings: BumpNotifySettings) -> discord.Embed:
-    """Bump/Up 通知のチャンネル・メンションロール設定用 Embed を生成する。"""
-    ch_text = f"<#{settings.channel_id}>" if settings.channel_id is not None else "未設定（コマンド実行チャンネル）"
-    role_text = f"<@&{settings.role_id}>" if settings.role_id is not None else "未設定（実行者メンション）"
+def build_bump_notify_setting_embed(
+    bot: YajuBot, guild_id: int, settings: BumpNotifySettings
+) -> discord.Embed:
+    """Bump/Up 通知の全設定（チャンネル・ロール・有効/無効・タイマー・Bot ID・予定）用 Embed を生成する。"""
+    ch_text = (
+        f"<#{settings.channel_id}>"
+        if settings.channel_id is not None
+        else "未設定（コマンド実行チャンネル）"
+    )
+    role_text = (
+        f"<@&{settings.role_id}>"
+        if settings.role_id is not None
+        else "未設定（実行者メンション）"
+    )
+    bump_state = "✅ 有効" if settings.bump_enabled else "⛔ 無効"
+    up_state = "✅ 有効" if settings.up_enabled else "⛔ 無効"
+
+    reminders = {r.command_type: r for r in bot.storage.list_bump_reminders(guild_id)}
+    next_lines: list[str] = []
+    for cmd_type, label in (("bump", "/bump"), ("up", "/up")):
+        rec = reminders.get(cmd_type)
+        if rec is not None:
+            next_lines.append(f"• {label}: <t:{int(rec.notify_at)}:R> (<#{rec.channel_id}>)")
+        else:
+            next_lines.append(f"• {label}: 予定なし")
+
     embed = discord.Embed(
         title="🔔 Bump/Up 通知設定",
-        description="Bump/Up 通知を送信するチャンネルと、通知時にメンションするロールを設定できます。",
+        description="Bump/Up 通知のチャンネル・ロール・タイマー・監視対象 Bot ID を設定できます。",
         color=discord.Color.green(),
     )
-    embed.add_field(name="通知チャンネル", value=ch_text, inline=False)
-    embed.add_field(name="メンションロール", value=role_text, inline=False)
+    embed.add_field(name="通知チャンネル", value=ch_text, inline=True)
+    embed.add_field(name="メンションロール", value=role_text, inline=True)
+    embed.add_field(
+        name="DISBOARD (/bump)",
+        value=f"{bump_state} / {settings.bump_delay_minutes}分 / Bot: `{settings.bump_bot_id}`",
+        inline=False,
+    )
+    embed.add_field(
+        name="ディス速 (/up)",
+        value=f"{up_state} / {settings.up_delay_minutes}分 / Bot: `{settings.up_bot_id}`",
+        inline=False,
+    )
+    embed.add_field(name="次回通知予定", value="\n".join(next_lines), inline=False)
     return embed
 
 
+class BumpTimerBotModal(discord.ui.Modal, title="タイマー・Bot ID 設定"):
+    """Bump/Up の待機時間（分）および監視対象 Bot ID を設定するモーダル。"""
+
+    def __init__(
+        self, bot: YajuBot, guild_id: int, settings: BumpNotifySettings
+    ) -> None:
+        super().__init__(timeout=300)
+        self.bot = bot
+        self.guild_id = guild_id
+
+        self.bump_delay_input = discord.ui.TextInput(
+            label="DISBOARD (/bump) 待機時間（分: 1〜1440）",
+            default=str(settings.bump_delay_minutes),
+            required=True,
+            max_length=4,
+        )
+        self.up_delay_input = discord.ui.TextInput(
+            label="ディス速 (/up) 待機時間（分: 1〜1440）",
+            default=str(settings.up_delay_minutes),
+            required=True,
+            max_length=4,
+        )
+        self.bump_bot_input = discord.ui.TextInput(
+            label="DISBOARD Bot ID",
+            default=str(settings.bump_bot_id),
+            required=True,
+            max_length=20,
+        )
+        self.up_bot_input = discord.ui.TextInput(
+            label="ディス速 Bot ID",
+            default=str(settings.up_bot_id),
+            required=True,
+            max_length=20,
+        )
+        self.add_item(self.bump_delay_input)
+        self.add_item(self.up_delay_input)
+        self.add_item(self.bump_bot_input)
+        self.add_item(self.up_bot_input)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+
+        try:
+            bump_delay = int(self.bump_delay_input.value.strip())
+            up_delay = int(self.up_delay_input.value.strip())
+            if not (1 <= bump_delay <= 1440 and 1 <= up_delay <= 1440):
+                raise ValueError
+        except ValueError:
+            await interaction.response.send_message(
+                "待機時間は 1〜1440 の整数（分）で指定してください。", ephemeral=True
+            )
+            return
+
+        max_i64 = (1 << 63) - 1
+        raw_bump_bot = self.bump_bot_input.value.strip()
+        raw_up_bot = self.up_bot_input.value.strip()
+        if not (raw_bump_bot.isdigit() and raw_up_bot.isdigit()):
+            await interaction.response.send_message(
+                "Bot ID は正の整数で指定してください。", ephemeral=True
+            )
+            return
+        bump_bot_id = int(raw_bump_bot)
+        up_bot_id = int(raw_up_bot)
+        if not (0 < bump_bot_id <= max_i64 and 0 < up_bot_id <= max_i64):
+            await interaction.response.send_message(
+                "Bot ID は 64bit 整数範囲内で指定してください。", ephemeral=True
+            )
+            return
+
+        settings = self.bot.storage.update_bump_notify_settings(
+            self.guild_id,
+            bump_delay_minutes=bump_delay,
+            up_delay_minutes=up_delay,
+            bump_bot_id=bump_bot_id,
+            up_bot_id=up_bot_id,
+        )
+        await interaction.response.edit_message(
+            embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
+            view=BumpNotifySettingView(self.bot, self.guild_id),
+        )
+
+
 class BumpNotifySettingView(discord.ui.View):
-    """Bump/Up 通知のチャンネル・ロール設定用サブ画面 View。"""
+    """Bump/Up 通知の全設定用サブ画面 View。"""
 
     def __init__(self, bot: YajuBot, guild_id: int) -> None:
         super().__init__(timeout=300)
         self.bot = bot
         self.guild_id = guild_id
+
+    def _cancel_reminder_if_loaded(self, command_type: str) -> None:
+        cog = self.bot.get_cog("BumpNotifyCog")
+        if cog is not None and hasattr(cog, "_cancel_reminder"):
+            cog._cancel_reminder(self.guild_id, command_type)  # type: ignore[attr-defined]
+        else:
+            self.bot.storage.delete_bump_reminder(self.guild_id, command_type)
 
     @discord.ui.select(
         cls=discord.ui.ChannelSelect,
@@ -1424,7 +1548,8 @@ class BumpNotifySettingView(discord.ui.View):
             self.guild_id, channel_id=channel_id
         )
         await interaction.response.edit_message(
-            embed=build_bump_notify_setting_embed(settings), view=self
+            embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
+            view=self,
         )
 
     @discord.ui.select(
@@ -1445,10 +1570,61 @@ class BumpNotifySettingView(discord.ui.View):
             self.guild_id, role_id=role_id
         )
         await interaction.response.edit_message(
-            embed=build_bump_notify_setting_embed(settings), view=self
+            embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
+            view=self,
         )
 
-    @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=2)
+    @discord.ui.button(label="Bump 通知 ON/OFF", style=discord.ButtonStyle.secondary, row=2)
+    async def toggle_bump_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        current = self.bot.storage.get_bump_notify_settings(self.guild_id)
+        next_enabled = not current.bump_enabled
+        settings = self.bot.storage.update_bump_notify_settings(
+            self.guild_id, bump_enabled=next_enabled
+        )
+        if not next_enabled:
+            self._cancel_reminder_if_loaded("bump")
+        await interaction.response.edit_message(
+            embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
+            view=self,
+        )
+
+    @discord.ui.button(label="Up 通知 ON/OFF", style=discord.ButtonStyle.secondary, row=2)
+    async def toggle_up_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        current = self.bot.storage.get_bump_notify_settings(self.guild_id)
+        next_enabled = not current.up_enabled
+        settings = self.bot.storage.update_bump_notify_settings(
+            self.guild_id, up_enabled=next_enabled
+        )
+        if not next_enabled:
+            self._cancel_reminder_if_loaded("up")
+        await interaction.response.edit_message(
+            embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
+            view=self,
+        )
+
+    @discord.ui.button(label="タイマー・Bot ID 設定", style=discord.ButtonStyle.secondary, row=2)
+    async def timer_bot_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        settings = self.bot.storage.get_bump_notify_settings(self.guild_id)
+        await interaction.response.send_modal(
+            BumpTimerBotModal(self.bot, self.guild_id, settings)
+        )
+
+    @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=3)
     async def back_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
