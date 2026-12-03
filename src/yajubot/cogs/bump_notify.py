@@ -44,16 +44,49 @@ _UP_SUCCESS_PATTERN = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+_DICOALL_SUCCESS_PATTERN = re.compile(
+    r"(?:サーバーを)?(?:アップ|up)\s*(?:しました|完了|成功)"
+    r"|表示順位.*(?:上げ|アップ)"
+    r"|dicoall.*(?:success|successful|done|完了|成功)"
+    r"|up.*(?:success|successful|done|完了|成功)"
+    r"|(?:success|successful|done|完了|成功).*up",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_DCAFE_SUCCESS_PATTERN = re.compile(
+    r"(?:サーバーを)?(?:アップ|up|bump)\s*(?:しました|完了|成功)"
+    r"|表示順.*(?:アップ|上げ)"
+    r"|dcafe.*(?:success|successful|done|完了|成功)"
+    r"|(?:up|bump).*(?:success|successful|done|完了|成功)"
+    r"|(?:success|successful|done|完了|成功).*(?:up|bump)",
+    re.IGNORECASE | re.DOTALL,
+)
+
+_DEFAULT_COMMAND_IDS: dict[str, int] = {
+    "bump": 947088344167366698,
+    "up": 828002256690610256,
+}
+
 _COMMAND_LABELS: dict[str, dict[str, str]] = {
     "bump": {
         "title": "DISBOARD (/bump)",
         "command": "/bump",
-        "message": "🔔 **DISBOARDのBUMP気持ちよくinしてくださぁい？**\n`/bump` の実行であることを意味していますよねぇ",
+        "message": "**DISBOARDのBUMP気持ちよくinしてくださぁい？**\n`/bump` の実行であることを意味していますよねぇ",
     },
     "up": {
         "title": "ディス速 (/up)",
         "command": "/up",
-        "message": "🔔 **ディス速のUP気持ちよくinしてくださぁい？**\n`/up` の実行であることを意味していますよねぇ",
+        "message": "**ディス速のUP気持ちよくinしてくださぁい？**\n`/up` の実行であることを意味していますよねぇ",
+    },
+    "dicoall": {
+        "title": "Dicoall (/up)",
+        "command": "/up",
+        "message": "**DicoallのUP気持ちよくinしてくださぁい？**\n`/up` の実行であることを意味していますよねぇ",
+    },
+    "dcafe": {
+        "title": "Dcafe (/up)",
+        "command": "/up",
+        "message": "**DcafeのUP気持ちよくinしてくださぁい？**\n`/up` の実行であることを意味していますよねぇ",
     },
 }
 
@@ -177,6 +210,17 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
         self.bot = bot
         self._tasks: dict[tuple[int, str], asyncio.Task[None]] = {}
         self._processed_message_ids: deque[int] = deque(maxlen=500)
+        self._command_ids: dict[tuple[int, str], int] = {}
+
+    def _format_command_mention(self, guild_id: int, command_type: str) -> str:
+        """クリックでコマンド入力欄へ飛ぶスラッシュコマンドリンクを返す。"""
+        cmd_name = "bump" if command_type == "bump" else "up"
+        cmd_id = self._command_ids.get((guild_id, command_type)) or _DEFAULT_COMMAND_IDS.get(
+            command_type
+        )
+        if cmd_id:
+            return f"</{cmd_name}:{cmd_id}>"
+        return f"`/{cmd_name}`"
         self._restored: bool = False
 
     async def cog_load(self) -> None:
@@ -312,9 +356,11 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             mention = None
             allowed_mentions = discord.AllowedMentions.none()
 
+        cmd_mention = self._format_command_mention(reminder.guild_id, reminder.command_type)
+        raw_message = label["message"].replace(f"`{label.get('command', '')}`", cmd_mention)
         embed = discord.Embed(
-            title=f"🔔 {label['title']} bumpしてみろよみろよ！",
-            description=label["message"],
+            title="bumpしてみろよみろよ！",
+            description=raw_message,
             color=discord.Color.green(),
         )
         sent_msg = await safe_discord_call(
@@ -353,6 +399,12 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
 
         command_type, user_id = detected
         self._processed_message_ids.append(message.id)
+
+        meta = getattr(message, "interaction_metadata", None)
+        inter = getattr(message, "interaction", None)
+        detected_cmd_id = getattr(meta, "command_id", None) or getattr(inter, "command_id", None)
+        if isinstance(detected_cmd_id, int) and detected_cmd_id > 0:
+            self._command_ids[(message.guild.id, command_type)] = detected_cmd_id
 
         delay_map = {
             "bump": settings.bump_delay_minutes,
@@ -421,7 +473,7 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
 
         thanks_embed = discord.Embed(
             title=f"{user_name}くん、\n{cmd_upper}ありがとナス！",
-            description="サーバーがさらに成長するゾ～",
+            description="野獣邸がさらに成長するゾ～",
             color=discord.Color.blurple(),
         )
         if actor is not None:
