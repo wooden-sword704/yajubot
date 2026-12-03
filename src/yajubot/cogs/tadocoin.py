@@ -44,10 +44,12 @@ SLOT_SYMBOL_COUNT = 5
 
 LEADERBOARD_CATEGORIES: tuple[tuple[str, str], ...] = (
     ("tadocoin", "💰 タドコイン所持量"),
+    ("bump_rta", "⚡ Bump RTA 最速タイム"),
     ("shinkei_easy", "🃏 神経衰弱 最速クリア（かんたん）"),
     ("shinkei_normal", "🃏 神経衰弱 最速クリア（ふつう）"),
     ("shinkei_hard", "🃏 神経衰弱 最速クリア（むずかしい）"),
     ("shinkei_ikisugi", "🃏 神経衰弱 最速クリア（ｲｷｽｷﾞ）"),
+    ("shinkei_super_ikisugi", "🃏 神経衰弱 最速クリア（超ｲｷｽｷﾞ）"),
 )
 
 
@@ -281,6 +283,8 @@ def build_leaderboard_embed(
     bot: YajuBot,
     guild: discord.Guild,
     category: str,
+    *,
+    user_id: int | None = None,
 ) -> discord.Embed:
     """指定カテゴリのリーダーボード Embed を生成する。"""
     label_map = dict(LEADERBOARD_CATEGORIES)
@@ -301,6 +305,49 @@ def build_leaderboard_embed(
             prefix = medals[idx - 1] if idx <= 3 else f"**{idx}.**"
             lines.append(f"{prefix} <@{uid}> — **{balance:,}** <:tadocoin:1575197619569958942>")
         embed.description = "\n".join(lines)
+        if user_id is not None:
+            my_rank = bot.storage.get_tadocoin_user_rank(guild.id, user_id)
+            if my_rank is not None:
+                r, bal = my_rank
+                embed.add_field(
+                    name="あなたの順位",
+                    value=f"**{r}位** — **{bal:,}** <:tadocoin:1575197619569958942>",
+                    inline=False,
+                )
+            else:
+                embed.add_field(name="あなたの順位", value="記録なし（0枚）", inline=False)
+        return embed
+
+    if category == "bump_rta":
+        rows = bot.storage.get_bump_rta_leaderboard(guild.id, limit=10)
+        embed = discord.Embed(
+            title=f"🏆 リーダーボード：{title_label}",
+            color=discord.Color.gold(),
+        )
+        if not rows:
+            embed.description = "Bump RTA の記録はまだないゾ（通知から30秒以内の発火で記録）。"
+            return embed
+        medals = ("🥇", "🥈", "🥉")
+        lines = []
+        for idx, (uid, best_sec, cmd_type, rta_count) in enumerate(rows, start=1):
+            prefix = medals[idx - 1] if idx <= 3 else f"**{idx}.**"
+            cmd_label = "/bump" if cmd_type == "bump" else "/up"
+            lines.append(
+                f"{prefix} <@{uid}> — **{best_sec:.2f}秒**（`{cmd_label}` / {rta_count}回）"
+            )
+        embed.description = "\n".join(lines)
+        if user_id is not None:
+            my_rank = bot.storage.get_bump_rta_user_rank(guild.id, user_id)
+            if my_rank is not None:
+                r, best_sec, cmd_type, rta_count = my_rank
+                cmd_label = "/bump" if cmd_type == "bump" else "/up"
+                embed.add_field(
+                    name="あなたの順位",
+                    value=f"**{r}位** — **{best_sec:.2f}秒**（`{cmd_label}` / {rta_count}回）",
+                    inline=False,
+                )
+            else:
+                embed.add_field(name="あなたの順位", value="記録なし", inline=False)
         return embed
 
     if category.startswith("shinkei_"):
@@ -321,6 +368,17 @@ def build_leaderboard_embed(
                 f"{prefix} <@{uid}> — **{best_time:.2f}秒**（{moves}手）"
             )
         embed.description = "\n".join(lines)
+        if user_id is not None:
+            my_rank = bot.storage.get_shinkei_user_rank(guild.id, diff_key, user_id)
+            if my_rank is not None:
+                r, best_time, moves = my_rank
+                embed.add_field(
+                    name="あなたの順位",
+                    value=f"**{r}位** — **{best_time:.2f}秒**（{moves}手）",
+                    inline=False,
+                )
+            else:
+                embed.add_field(name="あなたの順位", value="記録なし", inline=False)
         return embed
 
     return discord.Embed(title="🏆 リーダーボード", description="不明なカテゴリだゾ。")
@@ -356,7 +414,9 @@ class LeaderboardView(discord.ui.View):
         category = values[0] if values else "tadocoin"
         new_view = LeaderboardView(self.bot, self.guild, current_category=category)
         await interaction.response.edit_message(
-            embed=build_leaderboard_embed(self.bot, self.guild, category),
+            embed=build_leaderboard_embed(
+                self.bot, self.guild, category, user_id=interaction.user.id
+            ),
             view=new_view,
         )
 
@@ -638,7 +698,9 @@ class TadocoinCog(commands.Cog):
                 "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
             )
             return
-        embed = build_leaderboard_embed(self.bot, guild, category)
+        embed = build_leaderboard_embed(
+            self.bot, guild, category, user_id=interaction.user.id
+        )
         view = LeaderboardView(self.bot, guild, current_category=category)
         await interaction.response.send_message(embed=embed, view=view)
 

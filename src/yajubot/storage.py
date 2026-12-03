@@ -10,6 +10,7 @@ import math
 import os
 import sqlite3
 import threading
+import time
 import zlib
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -559,6 +560,29 @@ class ProxyStorage:
                     notify_at REAL NOT NULL,
                     created_at REAL NOT NULL,
                     PRIMARY KEY (guild_id, command_type)
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bump_notify_last_notified (
+                    guild_id INTEGER NOT NULL,
+                    command_type TEXT NOT NULL,
+                    notified_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, command_type)
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS bump_rta_records (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    best_seconds REAL NOT NULL,
+                    best_command_type TEXT NOT NULL,
+                    rta_count INTEGER NOT NULL DEFAULT 1,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (guild_id, user_id)
                 );
                 """
             )
@@ -1202,6 +1226,34 @@ class ProxyStorage:
             ).fetchall()
         return [(int(r["user_id"]), int(r["balance"])) for r in rows]
 
+    def get_tadocoin_user_rank(
+        self, guild_id: int, user_id: int
+    ) -> tuple[int, int] | None:
+        """指定ユーザーのタドコイン所持量順位 (1始まり) と所持量を返す。"""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT balance
+                FROM tadocoin_balances
+                WHERE guild_id = ? AND user_id = ? AND balance > 0
+                """,
+                (guild_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            balance = int(row["balance"])
+            rank_row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM tadocoin_balances
+                WHERE guild_id = ? AND balance > 0
+                  AND (balance > ? OR (balance = ? AND user_id < ?))
+                """,
+                (guild_id, balance, balance, user_id),
+            ).fetchone()
+            rank = (int(rank_row["cnt"]) if rank_row is not None else 0) + 1
+            return rank, balance
+
     def set_binjou_channels_inverted(
         self, guild_id: int, inverted: bool
     ) -> GuildSettings:
@@ -1303,6 +1355,35 @@ class ProxyStorage:
             (int(r["user_id"]), float(r["best_time_sec"]), int(r["moves"]))
             for r in rows
         ]
+
+    def get_shinkei_user_rank(
+        self, guild_id: int, difficulty: str, user_id: int
+    ) -> tuple[int, float, int] | None:
+        """指定ユーザーの神経衰弱クリア順位 (1始まり) と記録を返す。"""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT best_time_sec, moves
+                FROM shinkei_records
+                WHERE guild_id = ? AND difficulty = ? AND user_id = ?
+                """,
+                (guild_id, difficulty, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            best_time = float(row["best_time_sec"])
+            moves = int(row["moves"])
+            rank_row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM shinkei_records
+                WHERE guild_id = ? AND difficulty = ?
+                  AND (best_time_sec < ? OR (best_time_sec = ? AND moves < ?))
+                """,
+                (guild_id, difficulty, best_time, best_time, moves),
+            ).fetchone()
+            rank = (int(rank_row["cnt"]) if rank_row is not None else 0) + 1
+            return rank, best_time, moves
 
     # --- サブスクロール（週次課金） ---
 
@@ -2125,6 +2206,152 @@ class ProxyStorage:
                 )
             self._bump_settings_cache.pop(guild_id, None)
             return self._get_bump_notify_settings_locked(guild_id)
+
+    def record_bump_notified_at(
+        self, guild_id: int, command_type: str, notified_at: float
+    ) -> None:
+        """最後に Bump/Up 通知を送信した時刻を記録する。"""
+        with self._lock:
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO bump_notify_last_notified (guild_id, command_type, notified_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(guild_id, command_type) DO UPDATE SET
+                        notified_at = excluded.notified_at
+                    """,
+                    (guild_id, command_type, float(notified_at)),
+                )
+
+    def consume_bump_notified_at(
+        self, guild_id: int, command_type: str
+    ) -> float | None:
+        """最後に Bump/Up 通知を送信した時刻を取得し、1回分消費して削除する。"""
+        with self._lock:
+            with self._immediate_tx_locked():
+                row = self._conn.execute(
+                    """
+                    SELECT notified_at
+                    FROM bump_notify_last_notified
+                    WHERE guild_id = ? AND command_type = ?
+                    """,
+                    (guild_id, command_type),
+                ).fetchone()
+                if row is None:
+                    return None
+                self._conn.execute(
+                    """
+                    DELETE FROM bump_notify_last_notified
+                    WHERE guild_id = ? AND command_type = ?
+                    """,
+                    (guild_id, command_type),
+                )
+                return float(row["notified_at"])
+
+    def record_bump_rta(
+        self,
+        guild_id: int,
+        user_id: int,
+        command_type: str,
+        elapsed_seconds: float,
+    ) -> tuple[bool, float]:
+        """Bump RTA 記録を保存し、(自己ベスト更新か, 現在の自己ベスト秒) を返す。"""
+        elapsed = max(0.0, float(elapsed_seconds))
+        now_ts = time.time()
+        with self._lock:
+            with self._immediate_tx_locked():
+                row = self._conn.execute(
+                    """
+                    SELECT best_seconds, best_command_type, rta_count
+                    FROM bump_rta_records
+                    WHERE guild_id = ? AND user_id = ?
+                    """,
+                    (guild_id, user_id),
+                ).fetchone()
+                if row is None:
+                    self._conn.execute(
+                        """
+                        INSERT INTO bump_rta_records (
+                            guild_id, user_id, best_seconds, best_command_type, rta_count, updated_at
+                        )
+                        VALUES (?, ?, ?, ?, 1, ?)
+                        """,
+                        (guild_id, user_id, elapsed, command_type, now_ts),
+                    )
+                    return True, elapsed
+
+                prev_best = float(row["best_seconds"])
+                is_new_best = elapsed < prev_best
+                next_best = elapsed if is_new_best else prev_best
+                next_cmd = command_type if is_new_best else str(row["best_command_type"])
+                next_count = int(row["rta_count"]) + 1
+                self._conn.execute(
+                    """
+                    UPDATE bump_rta_records
+                    SET best_seconds = ?,
+                        best_command_type = ?,
+                        rta_count = ?,
+                        updated_at = ?
+                    WHERE guild_id = ? AND user_id = ?
+                    """,
+                    (next_best, next_cmd, next_count, now_ts, guild_id, user_id),
+                )
+                return is_new_best, next_best
+
+    def get_bump_rta_leaderboard(
+        self, guild_id: int, limit: int = 10
+    ) -> list[tuple[int, float, str, int]]:
+        """指定ギルドの Bump RTA 最速ランキングを返す。"""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT user_id, best_seconds, best_command_type, rta_count
+                FROM bump_rta_records
+                WHERE guild_id = ?
+                ORDER BY best_seconds ASC, rta_count DESC
+                LIMIT ?
+                """,
+                (guild_id, max(1, int(limit))),
+            ).fetchall()
+            return [
+                (
+                    int(row["user_id"]),
+                    float(row["best_seconds"]),
+                    str(row["best_command_type"]),
+                    int(row["rta_count"]),
+                )
+                for row in rows
+            ]
+
+    def get_bump_rta_user_rank(
+        self, guild_id: int, user_id: int
+    ) -> tuple[int, float, str, int] | None:
+        """指定ユーザーの Bump RTA 順位 (1始まり) と記録を返す。"""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT best_seconds, best_command_type, rta_count
+                FROM bump_rta_records
+                WHERE guild_id = ? AND user_id = ?
+                """,
+                (guild_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            best_sec = float(row["best_seconds"])
+            cmd_type = str(row["best_command_type"])
+            rta_count = int(row["rta_count"])
+            rank_row = self._conn.execute(
+                """
+                SELECT COUNT(*) AS cnt
+                FROM bump_rta_records
+                WHERE guild_id = ?
+                  AND (best_seconds < ? OR (best_seconds = ? AND rta_count > ?))
+                """,
+                (guild_id, best_sec, best_sec, rta_count),
+            ).fetchone()
+            rank = (int(rank_row["cnt"]) if rank_row is not None else 0) + 1
+            return rank, best_sec, cmd_type, rta_count
 
     def upsert_bump_reminder(
         self,

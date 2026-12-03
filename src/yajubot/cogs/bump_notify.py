@@ -309,7 +309,7 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             description=label["message"],
             color=discord.Color.green(),
         )
-        await safe_discord_call(
+        sent_msg = await safe_discord_call(
             lambda: channel.send(  # type: ignore[union-attr]
                 content=mention,
                 embed=embed,
@@ -317,6 +317,12 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             ),
             context="bump_notify.send_notification",
         )
+        if sent_msg is not None:
+            self.bot.storage.record_bump_notified_at(
+                reminder.guild_id,
+                reminder.command_type,
+                time.time(),
+            )
 
     async def _handle_bot_message(self, message: discord.Message) -> None:
         if message.guild is None:
@@ -358,6 +364,73 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             created_at=now_ts,
         )
         self._schedule_task(reminder)
+
+        # 通知から30秒以内の発火なら Bump RTA として記録
+        rta_seconds: float | None = None
+        is_new_best = False
+        notified_at = self.bot.storage.consume_bump_notified_at(
+            message.guild.id, command_type
+        )
+        if notified_at is not None and user_id > 0:
+            elapsed = now_ts - notified_at
+            if 0.0 <= elapsed <= 30.0:
+                rta_seconds = elapsed
+                is_new_best, _ = self.bot.storage.record_bump_rta(
+                    message.guild.id, user_id, command_type, rta_seconds
+                )
+
+        # 感謝メッセージ送信
+        cmd_upper = "BUMP" if command_type == "bump" else "UP"
+        member = message.guild.get_member(user_id) if user_id > 0 else None
+        user_name = member.display_name if member is not None else "みんな"
+        mention_text = f"<@{user_id}>" if user_id > 0 else None
+        allowed_mentions = (
+            discord.AllowedMentions(
+                everyone=False,
+                roles=False,
+                users=[discord.Object(id=user_id)],
+            )
+            if user_id > 0
+            else discord.AllowedMentions.none()
+        )
+
+        thanks_embed = discord.Embed(
+            title=f"{user_name}くん、\n{cmd_upper}ありがとナス！",
+            description="サーバーがさらに成長するゾ～",
+            color=discord.Color.blurple(),
+        )
+        if member is not None:
+            thanks_embed.set_thumbnail(url=member.display_avatar.url)
+
+        if rta_seconds is not None:
+            rta_text = (
+                "＿人人人人人人人＿\n"
+                f"＞　**{rta_seconds:.6f}秒**　＜\n"
+                "￣^Y^Y^Y^Y^Y^Y￣"
+            )
+            if is_new_best:
+                rta_text += "\n🎉 **自己ベスト更新！**"
+            thanks_embed.add_field(
+                name=f"{cmd_upper} RTA が行われたゾ！",
+                value=rta_text,
+                inline=False,
+            )
+
+        thanks_embed.add_field(
+            name="次の通知時間",
+            value=f"<t:{int(notify_at)}:R>",
+            inline=False,
+        )
+
+        if hasattr(message.channel, "send"):
+            await safe_discord_call(
+                lambda: message.channel.send(  # type: ignore[union-attr]
+                    content=mention_text,
+                    embed=thanks_embed,
+                    allowed_mentions=allowed_mentions,
+                ),
+                context="bump_notify.send_thanks",
+            )
         logger.info(
             "%s 検知: guild=%s user=%s channel=%s delay=%d分",
             command_type.upper(),

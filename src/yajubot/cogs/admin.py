@@ -1624,6 +1624,21 @@ class BumpNotifySettingView(discord.ui.View):
             BumpTimerBotModal(self.bot, self.guild_id, settings)
         )
 
+    @discord.ui.button(label="通知予定をクリア", style=discord.ButtonStyle.danger, row=2)
+    async def clear_reminders_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        self._cancel_reminder_if_loaded("bump")
+        self._cancel_reminder_if_loaded("up")
+        settings = self.bot.storage.get_bump_notify_settings(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
+            view=self,
+        )
+
     @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=3)
     async def back_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
