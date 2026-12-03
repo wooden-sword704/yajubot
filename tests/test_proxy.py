@@ -53,6 +53,46 @@ class ProxyWebhookTest(unittest.IsolatedAsyncioTestCase):
 
 
 class ProxyFlowAndDeleteTest(unittest.IsolatedAsyncioTestCase):
+    async def test_proxy_command_toggles_launcher_panel(self) -> None:
+        bot = YajuBot(BotConfig(token="dummy-token"))
+        try:
+            cog = ProxyCog(bot)
+            channel = MagicMock(spec=discord.TextChannel)
+            channel.id = 555
+            launcher = SimpleNamespace(id=777)
+            partial_launcher = MagicMock()
+            partial_launcher.delete = AsyncMock()
+            channel.send = AsyncMock(return_value=launcher)
+            channel.get_partial_message.return_value = partial_launcher
+
+            interaction = MagicMock(spec=discord.Interaction)
+            interaction.channel = channel
+            interaction.guild = SimpleNamespace(id=1)
+            interaction.user = SimpleNamespace(id=42)
+            interaction.response.defer = AsyncMock()
+            interaction.followup.send = AsyncMock()
+
+            with patch.dict(
+                ProxyCog.setup_proxy.callback.__globals__,
+                {"can_manage_bot": MagicMock(return_value=True)},
+            ):
+                await ProxyCog.setup_proxy.callback(cog, interaction)
+                self.assertEqual(cog._latest_launcher_ids[555], 777)
+                self.assertIn("工事完了", interaction.followup.send.call_args.args[0])
+
+                interaction.followup.send.reset_mock()
+                await ProxyCog.setup_proxy.callback(cog, interaction)
+
+            channel.send.assert_awaited_once()
+            partial_launcher.delete.assert_awaited_once()
+            self.assertNotIn(555, cog._latest_launcher_ids)
+            self.assertIn("削除", interaction.followup.send.call_args.args[0])
+
+            await cog._repost_launcher_now(channel)
+            channel.send.assert_awaited_once()
+        finally:
+            await bot.close()
+
     async def test_send_proxy_message_posts_webhook_and_reposts_launcher(self) -> None:
         from yajubot.storage import ProxyStorage
 

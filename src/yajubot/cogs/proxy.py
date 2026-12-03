@@ -1207,6 +1207,8 @@ class ProxyCog(commands.Cog):
     ) -> None:
         """待機ボタンを安全に削除して最下部へ再送信する。"""
         async with self._get_lock(channel.id):
+            if channel.id not in self._latest_launcher_ids:
+                return
             await self._delete_previous_launcher(channel, clicked_launcher)
             await self.post_launcher(channel)
             self._last_launcher_repost_time[channel.id] = time.monotonic()
@@ -1634,7 +1636,7 @@ class ProxyCog(commands.Cog):
 
     @app_commands.command(
         name="proxy",
-        description="メッセージ代替送信用の待機ボタンぶち込んでやるぜ",
+        description="メッセージ代替送信パネルを設置・削除するゾ",
     )
     @app_commands.guild_only()
     async def setup_proxy(self, interaction: discord.Interaction) -> None:
@@ -1656,56 +1658,25 @@ class ProxyCog(commands.Cog):
         await interaction.response.defer(ephemeral=True)
         try:
             async with self._get_lock(channel.id):
-                await self._delete_previous_launcher(channel, None)
-                await self.post_launcher(channel)
+                if channel.id in self._latest_launcher_ids:
+                    await self._delete_previous_launcher(channel, None)
+                    self._latest_launcher_ids.pop(channel.id, None)
+                    self._active_proxy_channels.discard(channel.id)
+                    pending_task = self._pending_throttle_tasks.get(channel.id)
+                    if pending_task is not None and not pending_task.done():
+                        pending_task.cancel()
+                    result_message = "プロキシパネルを削除したゾ。"
+                else:
+                    await self.post_launcher(channel)
+                    result_message = "工事完了です..."
         except (discord.Forbidden, discord.HTTPException):
             await interaction.followup.send(
-                "送信開始メッセージの設置に失敗したゾ。（権限不足の可能性）濃いすか？",
+                "プロキシパネルの設置または削除に失敗したゾ。（権限不足の可能性）濃いすか？",
                 ephemeral=True,
             )
             return
 
-        await interaction.followup.send(
-            "工事完了です...", ephemeral=True
-        )
-
-    @app_commands.command(
-        name="proxy_remove",
-        description="設置されたプロキシ送信パネルを削除するゾ",
-    )
-    @app_commands.guild_only()
-    async def remove_proxy(self, interaction: discord.Interaction) -> None:
-        channel = interaction.channel
-        guild = interaction.guild
-        if channel is None or guild is None:
-            await interaction.response.send_message(
-                "チャンネル情報を取得できなかったゾ。お兄さん許して～", ephemeral=True
-            )
-            return
-
-        if not can_manage_bot(interaction.user, self.bot.storage, guild.id):
-            await interaction.response.send_message(
-                "パネルの削除は管理者または許可された管理ロールのみ実行できるゾ。",
-                ephemeral=True,
-            )
-            return
-
-        await interaction.response.defer(ephemeral=True)
-        async with self._get_lock(channel.id):
-            latest_id = self._latest_launcher_ids.get(channel.id)
-            if latest_id is None:
-                await interaction.followup.send(
-                    "このチャンネルに設置されているプロキシパネルが見つからなかったゾ。",
-                    ephemeral=True,
-                )
-                return
-            await self._delete_previous_launcher(channel, None)
-            self._latest_launcher_ids.pop(channel.id, None)
-            self._active_proxy_channels.discard(channel.id)
-
-        await interaction.followup.send(
-            "プロキシパネルを削除したゾ。", ephemeral=True
-        )
+        await interaction.followup.send(result_message, ephemeral=True)
 
     @app_commands.command(
         name="say",

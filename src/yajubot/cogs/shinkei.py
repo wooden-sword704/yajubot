@@ -320,7 +320,8 @@ class ShinkeiBoardView(discord.ui.View):
         board_message: discord.Message | None = None,
         bot: YajuBot | None = None,
     ) -> None:
-        super().__init__(timeout=game.difficulty.timeout_seconds)
+        timeout = None if game.is_multiplayer else game.difficulty.timeout_seconds
+        super().__init__(timeout=timeout)
         self.game = game
         self._bot = bot
         self._board_message: discord.Message | None = board_message
@@ -335,11 +336,12 @@ class ShinkeiBoardView(discord.ui.View):
                 self._bot.register_game_interrupt(
                     user_id, lambda uid=user_id: self._interrupt_user(uid)
                 )
-        try:
-            loop = asyncio.get_running_loop()
-            self._deadline_task = loop.create_task(self._wait_for_deadline())
-        except RuntimeError:
-            pass
+        if not game.is_multiplayer:
+            try:
+                loop = asyncio.get_running_loop()
+                self._deadline_task = loop.create_task(self._wait_for_deadline())
+            except RuntimeError:
+                pass
 
     def stop(self) -> None:
         if self._deadline_task is not None and not self._deadline_task.done():
@@ -571,7 +573,11 @@ class ShinkeiBoardView(discord.ui.View):
             if self.game.is_finished or self.game.is_aborted or self.game.is_busy:
                 await self._safe_defer(interaction)
                 return
-            if time.monotonic() - self.game.started_at >= self.game.difficulty.timeout_seconds:
+            if (
+                not self.game.is_multiplayer
+                and time.monotonic() - self.game.started_at
+                >= self.game.difficulty.timeout_seconds
+            ):
                 self.game.is_aborted = True
                 self.game.is_busy = False
                 self._rebuild_buttons()
