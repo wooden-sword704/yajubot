@@ -89,17 +89,23 @@ def _read_key(stop_event: threading.Event) -> str | None:
         raw_settings[1] = old_settings[1]
         termios.tcsetattr(fd, termios.TCSANOW, raw_settings)
         while not stop_event.is_set():
-            r, _, _ = select.select([sys.stdin], [], [], 0.1)
+            r, _, _ = select.select([fd], [], [], 0.1)
             if not r:
                 continue
-            ch = sys.stdin.read(1)
+            raw_b = os.read(fd, 1)
+            if not raw_b:
+                return None
+            ch = raw_b.decode("utf-8", errors="ignore")
             if ch == "\x1b":
-                r2, _, _ = select.select([sys.stdin], [], [], 0.02)
+                r2, _, _ = select.select([fd], [], [], 0.1)
                 if not r2:
                     return "ESC"
-                ch2 = sys.stdin.read(1)
-                if ch2 == "[":
-                    ch3 = sys.stdin.read(1)
+                ch2 = os.read(fd, 1).decode("utf-8", errors="ignore")
+                if ch2 in ("[", "O"):
+                    r3, _, _ = select.select([fd], [], [], 0.05)
+                    if not r3:
+                        return "ESC"
+                    ch3 = os.read(fd, 1).decode("utf-8", errors="ignore")
                     return {
                         "A": "UP",
                         "B": "DOWN",
