@@ -225,6 +225,7 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
         self._tasks: dict[tuple[int, str], asyncio.Task[None]] = {}
         self._processed_message_ids: deque[int] = deque(maxlen=500)
         self._command_ids: dict[tuple[int, str], int] = {}
+        self._restored: bool = False
 
     def _format_command_mention(self, guild_id: int, command_type: str) -> str:
         """クリックでコマンド入力欄へ飛ぶスラッシュコマンドリンクを返す。"""
