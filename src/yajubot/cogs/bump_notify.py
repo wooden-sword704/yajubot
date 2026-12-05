@@ -10,12 +10,10 @@ from collections import deque
 from typing import Literal
 
 import discord
-from discord import app_commands
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
 from yajubot.ratelimit import retry_on_ratelimit, safe_discord_call
-from yajubot.cogs.proxy import can_manage_bot
 from yajubot.storage import BumpNotifySettings, BumpReminderRecord
 
 logger = logging.getLogger(__name__)
@@ -184,15 +182,12 @@ def _matches_command_name(
 def detect_bump_or_up_command(
     message: discord.Message,
     settings: BumpNotifySettings,
-    *,
-    bot_user_id: int | None = None,
 ) -> tuple[CommandType, int] | None:
     """メッセージが対象の Bump/Up 成功返信であれば `(command_type, user_id)` を返す。"""
     if message.guild is None:
         return None
 
     author_id = getattr(message.author, "id", None)
-    is_self_debug = bot_user_id is not None and author_id == bot_user_id
     if author_id == settings.bump_bot_id:
         command_type: CommandType = "bump"
     elif author_id == settings.up_bot_id:
@@ -201,16 +196,6 @@ def detect_bump_or_up_command(
         command_type = "dicoall"
     elif author_id == settings.dcafe_bot_id:
         command_type = "dcafe"
-    elif is_self_debug:
-        debug_text = extract_message_response_text(message)
-        if "dicoall" in debug_text:
-            command_type = "dicoall"
-        elif "dcafe" in debug_text:
-            command_type = "dcafe"
-        elif "ディス速" in debug_text or "dissoku" in debug_text:
-            command_type = "up"
-        else:
-            command_type = "bump"
     else:
         return None
 
@@ -238,10 +223,7 @@ def detect_bump_or_up_command(
         return None
 
     raw_name = getattr(interaction, "name", None) or getattr(metadata, "name", None)
-    if is_self_debug:
-        if not raw_name or "fake_bump" not in raw_name.strip().lower():
-            return None
-    elif not _matches_command_name(command_type, raw_name, response_text=response_text):
+    if not _matches_command_name(command_type, raw_name, response_text=response_text):
         return None
 
     user = getattr(metadata, "user", None) or getattr(interaction, "user", None)
@@ -447,12 +429,7 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             return
 
         settings = self.bot.storage.get_bump_notify_settings(message.guild.id)
-        bot_user_id = self.bot.user.id if self.bot.user is not None else None
-        detected = detect_bump_or_up_command(
-            message,
-            settings,
-            bot_user_id=bot_user_id,
-        )
+        detected = detect_bump_or_up_command(message, settings)
         if detected is None:
             return
 
@@ -590,69 +567,6 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
         self, _before: discord.Message, after: discord.Message
     ) -> None:
         await self._handle_bot_message(after)
-
-    async def _require_admin(self, interaction: discord.Interaction) -> bool:
-        if interaction.guild_id is None:
-            await interaction.response.send_message(
-                "サーバー内で実行してください。", ephemeral=True
-            )
-            return False
-        if not can_manage_bot(interaction.user, self.bot.storage, interaction.guild_id):
-            await interaction.response.send_message(
-                "このコマンドを実行する権限がありません。", ephemeral=True
-            )
-            return False
-        return True
-
-    # === DEBUG_BUMP_START (デバッグ用仮コマンド・削除時はこのブロックごと削除) ===
-    @app_commands.command(
-        name="fake_bump",
-        description="[仮] 疑似 Bump/Up 成功メッセージを送信し、本来の検知フローをテストする",
-    )
-    @app_commands.describe(command="テストするサービスの種類（省略時は DISBOARD）")
-    @app_commands.choices(
-        command=[
-            app_commands.Choice(name="DISBOARD (/bump)", value="bump"),
-            app_commands.Choice(name="ディス速 (/up)", value="up"),
-            app_commands.Choice(name="Dicoall (/up)", value="dicoall"),
-            app_commands.Choice(name="Dcafe (/up)", value="dcafe"),
-        ]
-    )
-    async def fake_bump(
-        self,
-        interaction: discord.Interaction,
-        command: app_commands.Choice[str] | None = None,
-    ) -> None:
-        if not await self._require_admin(interaction):
-            return
-        target = command.value if command is not None else "bump"
-        note = "\nこれはアキラが擬態した偽メッセージです。私には理解に苦しむね（ペチペチ）"
-        if target == "up":
-            embed = discord.Embed(
-                title="ディス速 (Dissoku)",
-                description=f"表示順位を上げました 👍{note}",
-                color=discord.Color.blue(),
-            )
-        elif target == "dicoall":
-            embed = discord.Embed(
-                title="Dicoall",
-                description=f"サーバーをUPしました！ 👍{note}",
-                color=discord.Color.purple(),
-            )
-        elif target == "dcafe":
-            embed = discord.Embed(
-                title="Dcafe",
-                description=f"表示順をアップしました！ 👍{note}",
-                color=discord.Color.orange(),
-            )
-        else:
-            embed = discord.Embed(
-                title="DISBOARD: 掲示板",
-                description=f"表示順をアップしたよ 👍\n[DISBOARD](https://disboard.org/) {note}",
-                color=discord.Color.teal(),
-            )
-        await interaction.response.send_message(embed=embed)
-    # === DEBUG_BUMP_END ===
 
 
 async def setup(bot: YajuBot) -> None:
