@@ -15,6 +15,7 @@ from discord.ext import commands
 
 from yajubot.bot import YajuBot
 from yajubot.cogs.proxy import extract_retry_after, is_ratelimited_error
+from yajubot.storage import is_user_allowed_in_guild
 
 logger = logging.getLogger(__name__)
 
@@ -229,6 +230,10 @@ class BinjouCog(commands.Cog):
         if message.guild is None:
             return
         if self._is_silenced(message.guild.id):
+            return
+        if not is_user_allowed_in_guild(
+            message.author, self.bot.storage, message.guild.id
+        ):
             return
 
         settings = self.bot.storage.get_guild_settings(message.guild.id)

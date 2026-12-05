@@ -15,7 +15,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from yajubot.config import BotConfig
-from yajubot.storage import ProxyStorage
+from yajubot.storage import ProxyStorage, is_user_allowed_in_guild
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,20 @@ async def _send_ephemeral_error(
 
 
 class YajuCommandTree(app_commands.CommandTree):
-    """全スラッシュコマンド共通のエラーハンドリングを備えた CommandTree。"""
+    """全スラッシュコマンド共通のエラーハンドリングと権限チェックを備えた CommandTree。"""
+
+    async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
+        if interaction.guild_id is not None:
+            storage = getattr(self.client, "storage", None)
+            if not is_user_allowed_in_guild(
+                interaction.user, storage, interaction.guild_id
+            ):
+                await _send_ephemeral_error(
+                    interaction,
+                    "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                )
+                return False
+        return True
 
     async def on_error(
         self,
@@ -86,6 +99,8 @@ class YajuCommandTree(app_commands.CommandTree):
         elif isinstance(original, app_commands.BotMissingPermissions):
             message = "これマジ？上半身に比べてボット権限が貧弱すぎるだろ…"
         elif isinstance(original, app_commands.CheckFailure):
+            if interaction.response.is_done():
+                return
             message = "このコマンドを実行する条件確認できず"
         else:
             logger.error(

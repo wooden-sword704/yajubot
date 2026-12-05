@@ -24,7 +24,13 @@ from yajubot.ratelimit import (
     retry_on_ratelimit,
     safe_discord_call,
 )
-from yajubot.storage import JST, OWNER_USER_ID, ProxyMessageRecord, ProxyStorage
+from yajubot.storage import (
+    JST,
+    OWNER_USER_ID,
+    ProxyMessageRecord,
+    ProxyStorage,
+    is_user_allowed_in_guild,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -314,6 +320,8 @@ def can_use_proxy(
     """
     if can_manage_bot(user, storage, guild_id):
         return True
+    if not is_user_allowed_in_guild(user, storage, guild_id):
+        return False
     if storage is not None and guild_id is not None:
         settings = storage.get_guild_settings(guild_id)
         if not settings.proxy_role_ids:
@@ -966,7 +974,7 @@ class ProxyEditModal(discord.ui.Modal, title="メッセージを編集"):
 
         if not can_use_proxy(interaction.user, self.cog.bot.storage, guild.id):
             await interaction.followup.send(
-                "この機能を使う権限がないゾ。`/admin` で許可されたロールを確認してくれよな～",
+                "この機能を使う権限がないゾ。この機能はロール制限がかかっているゾ。",
                 ephemeral=True,
             )
             return
@@ -1168,7 +1176,7 @@ class ProxyLauncherView(discord.ui.View):
         guild_id = interaction.guild.id if interaction.guild else None
         if not can_use_proxy(interaction.user, self.cog.bot.storage, guild_id):
             await interaction.response.send_message(
-                "この機能を使う権限がないゾ。`/admin` で許可されたロールを確認してくれよな～",
+                "この機能を使う権限がないゾ。この機能はロール制限がかかっているゾ。",
                 ephemeral=True,
             )
             return
@@ -1839,7 +1847,7 @@ class ProxyCog(commands.Cog):
 
         if not can_use_proxy(interaction.user, self.bot.storage, interaction.guild.id):
             raise ProxyError(
-                "この機能を使う権限がないゾ。`/admin` で許可されたロールを確認してくれよな～"
+                "この機能を使う権限がないゾ。この機能はロール制限がかかっているゾ。"
             )
 
         ensure_channel_send_permission(
@@ -2025,7 +2033,7 @@ class ProxyCog(commands.Cog):
 
         if not can_use_proxy(interaction.user, self.bot.storage, guild.id):
             await interaction.followup.send(
-                "この機能を使う権限がないゾ。`/admin` で許可されたロールを確認してくれよな～",
+                "この機能を使う権限がないゾ。この機能はロール制限がかかっているゾ。",
                 ephemeral=True,
             )
             return
@@ -2121,7 +2129,7 @@ class ProxyCog(commands.Cog):
 
         if not can_use_proxy(interaction.user, self.bot.storage, guild.id):
             await interaction.followup.send(
-                "この機能を使う権限がないゾ。`/admin` で許可されたロールを確認してくれよな～",
+                "この機能を使う権限がないゾ。この機能はロール制限がかかっているゾ。",
                 ephemeral=True,
             )
             return

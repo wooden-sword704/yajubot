@@ -18,6 +18,7 @@ from discord.ext import commands, tasks
 from yajubot.bot import YajuBot
 from yajubot.cogs.roles import inspect_self_role
 from yajubot.ratelimit import safe_discord_call
+from yajubot.storage import is_user_allowed_in_guild
 from yajubot.storage import JST
 
 _SUB_ROLE_USER_LOCKS: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = (
@@ -468,6 +469,10 @@ class TadocoinCog(commands.Cog):
             return
 
         settings = self.bot.storage.get_guild_settings(message.guild.id)
+        if not is_user_allowed_in_guild(
+            message.author, self.bot.storage, message.guild.id
+        ):
+            return
         excluded = set(settings.tadocoin_excluded_channel_ids)
         parent_id = getattr(message.channel, "parent_id", None)
         is_listed = message.channel.id in excluded or (
@@ -766,6 +771,12 @@ class TadocoinCog(commands.Cog):
         if interaction.user.id != user_id:
             await interaction.response.send_message(
                 "本人のみ操作できるゾ。", ephemeral=True
+            )
+            return
+        if not is_user_allowed_in_guild(interaction.user, self.bot.storage, guild_id):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
             )
             return
         self.bot.storage.set_sub_notify_muted(

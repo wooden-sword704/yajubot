@@ -18,7 +18,7 @@ from discord.ext import commands, tasks
 from yajubot.bot import YajuBot
 from yajubot.cogs.proxy import can_manage_bot
 from yajubot.ratelimit import safe_discord_call
-from yajubot.storage import RouletteCandidateRecord, RouletteRecord
+from yajubot.storage import RouletteCandidateRecord, RouletteRecord, is_user_allowed_in_guild
 
 logger = logging.getLogger(__name__)
 
@@ -1197,6 +1197,14 @@ class RouletteCog(commands.Cog):
         data = interaction.data or {}
         custom_id = str(data.get("custom_id", ""))
         if not custom_id.startswith("roulette:"):
+            return
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
             return
 
         parts = custom_id.split(":")

@@ -148,6 +148,16 @@ def build_settings_embed(settings: GuildSettings) -> discord.Embed:
         value=excluded_text,
         inline=False,
     )
+    general_state = (
+        "🟢 許可（通常運用）"
+        if settings.allow_general_users
+        else "🔴 拒否（管理者のみ使用可能）"
+    )
+    embed.add_field(
+        name="一般ユーザーの使用",
+        value=general_state,
+        inline=False,
+    )
     return embed
 
 
@@ -1239,6 +1249,37 @@ class AdminPanelView(discord.ui.View):
         super().__init__(timeout=300)
         self.bot = bot
         self.guild_id = guild_id
+        settings = self.bot.storage.get_guild_settings(guild_id)
+        self._sync_toggle_button(settings.allow_general_users)
+
+    def _sync_toggle_button(self, allow_general_users: bool) -> None:
+        if allow_general_users:
+            self.toggle_general_users.label = "一般ユーザー使用: 許可（クリックで制限）"
+            self.toggle_general_users.style = discord.ButtonStyle.success
+        else:
+            self.toggle_general_users.label = "一般ユーザー使用: 拒否（クリックで許可）"
+            self.toggle_general_users.style = discord.ButtonStyle.danger
+
+    @discord.ui.button(
+        label="一般ユーザー使用: 許可（クリックで制限）",
+        style=discord.ButtonStyle.success,
+        row=1,
+    )
+    async def toggle_general_users(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        current = self.bot.storage.get_guild_settings(self.guild_id)
+        updated = self.bot.storage.set_allow_general_users(
+            self.guild_id, not current.allow_general_users
+        )
+        self._sync_toggle_button(updated.allow_general_users)
+        await interaction.response.edit_message(
+            embed=build_settings_embed(updated),
+            view=self,
+        )
 
     @discord.ui.select(
         placeholder="設定・管理項目を選択してください",

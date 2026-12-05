@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from cryptography.fernet import Fernet, InvalidToken
+from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +29,7 @@ DEFAULT_DB_PATH = Path("data/yajubot.db")
 DEFAULT_KEY_PATH = Path("data/.log_key")
 DEFAULT_MAX_RECORDS = 1_000_000
 _ZLIB_MAGIC_HEADER = b"\x00ZLIB\x00"
+_MAX_DECOMPRESSED_BYTES = 1024 * 1024  # 1 MiB 上限
 _SQLITE_INT64_MAX = (1 << 63) - 1
 
 DEFAULT_DISBOARD_BOT_ID: int = 302050872383242240
@@ -51,14 +52,31 @@ def _now_jst_str() -> str:
 
 def _normalize_fernet_key(raw_key: str) -> bytes:
     """任意の文字列または Fernet キー文字列を 32-byte urlsafe base64 キーに正規化する。"""
-    key_bytes = raw_key.strip().encode("utf-8")
+    stripped = raw_key.strip()
+    if not stripped:
+        raise ValueError("暗号化キーが空です。有効な Fernet キーまたは非空の文字列を指定してください。")
+    key_bytes = stripped.encode("utf-8")
     try:
         # すでに有効な Fernet キーであればそのまま利用
         Fernet(key_bytes)
         return key_bytes
     except Exception:
+        if len(stripped) < 32:
+            logger.warning(
+                "暗号化キーが短いためセキュリティ強度が低下する可能性があります。Fernet.generate_key() の使用を推奨します。"
+            )
         digest = hashlib.sha256(key_bytes).digest()
         return base64.urlsafe_b64encode(digest)
+
+
+def _build_fernet(raw_key: str) -> Fernet | MultiFernet:
+    """単一キーまたはカンマ区切りの複数キー（ローテーション用）から Fernet インスタンスを生成する。"""
+    parts = [p for p in (s.strip() for s in raw_key.split(",")) if p]
+    if not parts:
+        raise ValueError("暗号化キーが空です。")
+    if len(parts) == 1:
+        return Fernet(_normalize_fernet_key(parts[0]))
+    return MultiFernet([Fernet(_normalize_fernet_key(p)) for p in parts])
 
 
 class LogCipher:
@@ -72,15 +90,20 @@ class LogCipher:
     ) -> None:
         if key is not None:
             raw = key.decode("utf-8") if isinstance(key, bytes) else key
-            fernet_key = _normalize_fernet_key(raw)
+            self._fernet: Fernet | MultiFernet = _build_fernet(raw)
         else:
             env_key = os.environ.get("LOG_ENCRYPTION_KEY", "").strip()
             if env_key:
-                fernet_key = _normalize_fernet_key(env_key)
+                self._fernet = _build_fernet(env_key)
             elif key_path is not None:
                 path = Path(key_path)
                 if path.exists():
-                    fernet_key = _normalize_fernet_key(path.read_text(encoding="utf-8"))
+                    file_text = path.read_text(encoding="utf-8")
+                    if not file_text.strip():
+                        raise ValueError(
+                            f"暗号化キーファイル '{path}' が空です。削除して再生成するか有効なキーを設定してください。"
+                        )
+                    self._fernet = _build_fernet(file_text)
                 else:
                     path.parent.mkdir(parents=True, exist_ok=True)
                     fernet_key = Fernet.generate_key()
@@ -91,9 +114,12 @@ class LogCipher:
                             0o600,
                         )
                     except FileExistsError:
-                        fernet_key = _normalize_fernet_key(
-                            path.read_text(encoding="utf-8")
-                        )
+                        file_text = path.read_text(encoding="utf-8")
+                        if not file_text.strip():
+                            raise ValueError(
+                                f"暗号化キーファイル '{path}' が空です。"
+                            )
+                        self._fernet = _build_fernet(file_text)
                     else:
                         with os.fdopen(fd, "wb") as f:
                             f.write(fernet_key)
@@ -101,10 +127,9 @@ class LogCipher:
                             os.chmod(path, 0o600)
                         except OSError:
                             pass
+                        self._fernet = Fernet(fernet_key)
             else:
-                fernet_key = Fernet.generate_key()
-
-        self._fernet = Fernet(fernet_key)
+                self._fernet = Fernet(Fernet.generate_key())
 
     def encrypt(self, plaintext: str) -> bytes:
         compressed = _ZLIB_MAGIC_HEADER + zlib.compress(
@@ -116,9 +141,15 @@ class LogCipher:
         try:
             raw = self._fernet.decrypt(token)
             if raw.startswith(_ZLIB_MAGIC_HEADER):
-                raw = zlib.decompress(raw[len(_ZLIB_MAGIC_HEADER) :])
+                decomp = zlib.decompressobj()
+                raw = decomp.decompress(
+                    raw[len(_ZLIB_MAGIC_HEADER) :], _MAX_DECOMPRESSED_BYTES
+                )
+                if decomp.unconsumed_tail:
+                    raise zlib.error("解凍後のサイズが上限を超えました。")
             return raw.decode("utf-8")
-        except (InvalidToken, UnicodeDecodeError, zlib.error):
+        except (InvalidToken, UnicodeDecodeError, zlib.error) as exc:
+            logger.warning("ログの復号に失敗しました (%s)", type(exc).__name__)
             return "<復号失敗>"
 
 
@@ -137,6 +168,43 @@ class GuildSettings:
     tadocoin_excluded_channel_ids: tuple[int, ...] = ()
     binjou_channels_inverted: bool = False
     tadocoin_excluded_channels_inverted: bool = False
+    allow_general_users: bool = True
+
+
+def is_guild_bot_admin(
+    user: object,
+    storage: ProxyStorage | None,
+    guild_id: int | None,
+) -> bool:
+    """Bot の管理者（OWNER / Administrator / 設定済み管理ロール）か判定する。"""
+    if getattr(user, "id", None) == OWNER_USER_ID:
+        return True
+    perms = getattr(user, "guild_permissions", None)
+    if getattr(perms, "administrator", False) is True:
+        return True
+    if storage is not None and guild_id is not None:
+        settings = storage.get_guild_settings(guild_id)
+        if settings.admin_role_ids:
+            user_roles = getattr(user, "roles", None)
+            if user_roles:
+                user_role_ids = {r.id for r in user_roles}
+                if user_role_ids & set(settings.admin_role_ids):
+                    return True
+    return False
+
+
+def is_user_allowed_in_guild(
+    user: object,
+    storage: ProxyStorage | None,
+    guild_id: int | None,
+) -> bool:
+    """一般ユーザー制限が有効な場合に、管理者以外を拒否する判定。"""
+    if storage is None or guild_id is None:
+        return True
+    settings = storage.get_guild_settings(guild_id)
+    if settings.allow_general_users:
+        return True
+    return is_guild_bot_admin(user, storage, guild_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -379,6 +447,10 @@ class ProxyStorage:
             if "tadocoin_excluded_channels_inverted" not in cols:
                 cur.execute(
                     "ALTER TABLE guild_settings ADD COLUMN tadocoin_excluded_channels_inverted INTEGER NOT NULL DEFAULT 0;"
+                )
+            if "allow_general_users" not in cols:
+                cur.execute(
+                    "ALTER TABLE guild_settings ADD COLUMN allow_general_users INTEGER NOT NULL DEFAULT 1;"
                 )
 
             cur.execute(
@@ -748,7 +820,7 @@ class ProxyStorage:
         if cached is not None:
             return cached
         row = self._conn.execute(
-            "SELECT proxy_role_ids, admin_role_ids, log_channel_id, binjou_channel_ids, binjou_probability, stage_mod_role_ids, self_assignable_role_ids, tadocoin_excluded_channel_ids, binjou_channels_inverted, tadocoin_excluded_channels_inverted FROM guild_settings WHERE guild_id = ?",
+            "SELECT proxy_role_ids, admin_role_ids, log_channel_id, binjou_channel_ids, binjou_probability, stage_mod_role_ids, self_assignable_role_ids, tadocoin_excluded_channel_ids, binjou_channels_inverted, tadocoin_excluded_channels_inverted, allow_general_users FROM guild_settings WHERE guild_id = ?",
             (guild_id,),
         ).fetchone()
         if row is None:
@@ -804,6 +876,7 @@ class ProxyStorage:
             tadocoin_excluded_channels_inverted=bool(
                 row["tadocoin_excluded_channels_inverted"]
             ),
+            allow_general_users=bool(row["allow_general_users"]),
         )
         if len(self._guild_settings_cache) >= 2000:
             self._guild_settings_cache.clear()
@@ -825,6 +898,23 @@ class ProxyStorage:
                     ON CONFLICT(guild_id) DO UPDATE SET log_channel_id = excluded.log_channel_id
                     """,
                     (guild_id, channel_id),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
+
+    def set_allow_general_users(
+        self, guild_id: int, allow: bool
+    ) -> GuildSettings:
+        val = 1 if allow else 0
+        with self._lock:
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, allow_general_users)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET allow_general_users = excluded.allow_general_users
+                    """,
+                    (guild_id, val),
                 )
             self._invalidate_guild_settings_locked(guild_id)
             return self._get_guild_settings_locked(guild_id)

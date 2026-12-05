@@ -2,3 +2,7 @@
 node_modules/
 firebase-debug.log
 firebase-debug.*.log
+deploy.bat
+deplay.bat
+deploy.ps1
+.firebaserc
