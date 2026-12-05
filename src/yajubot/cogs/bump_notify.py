@@ -94,22 +94,22 @@ _COMMAND_LABELS: dict[str, dict[str, str]] = {
     "bump": {
         "title": "DISBOARD (/bump)",
         "command": "/bump",
-        "message": "**DISBOARDのBUMP気持ちよくinしてくださぁい？**\n`/bump` の実行であることを意味していますよねぇ",
+        "message": "**DISBOARDのBUMP気持ちよくinしてくださぁい？**\n`/bump` で愛のパワーをください！",
     },
     "up": {
         "title": "ディス速 (/up)",
         "command": "/up",
-        "message": "**ディス速のUP気持ちよくinしてくださぁい？**\n`/up` の実行であることを意味していますよねぇ",
+        "message": "**ディス速のUP気持ちよくinしてくださぁい？**\n`/up` で愛のパワーをください！",
     },
     "dicoall": {
         "title": "Dicoall (/up)",
         "command": "/up",
-        "message": "**DicoallのUP気持ちよくinしてくださぁい？**\n`/up` の実行であることを意味していますよねぇ",
+        "message": "**DicoallのUP気持ちよくinしてくださぁい？**\n`/up` で愛のパワーをください！",
     },
     "dcafe": {
         "title": "Dcafe (/up)",
         "command": "/up",
-        "message": "**DcafeのUP気持ちよくinしてくださぁい？**\n`/up` の実行であることを意味していますよねぇ",
+        "message": "**DcafeのUP気持ちよくinしてくださぁい？**\n`/up` で愛のパワーをください！",
     },
 }
 
