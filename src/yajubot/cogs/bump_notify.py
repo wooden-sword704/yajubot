@@ -20,47 +20,72 @@ from yajubot.storage import BumpNotifySettings, BumpReminderRecord
 
 logger = logging.getLogger(__name__)
 
-CommandType = Literal["bump", "up"]
+CommandType = Literal["bump", "up", "dicoall", "dcafe"]
 
 _FAILURE_PATTERN = re.compile(
-    r"まだアップできません|アップに失敗|失敗しました|please\s+wait|wait\s+another|before\s+you\s+can\s+bump|cooldown",
+    r"まだアップできません|まだ実行できません|アップに失敗|失敗しました|間隔をあけてください"
+    r"|please\s+wait|wait\s+another|before\s+you\s+can\s+bump|cooldown",
     re.IGNORECASE,
 )
 
 _BUMP_SUCCESS_PATTERN = re.compile(
     r"表示順をアップしたよ"
-    r"|bump.*(?:success|successful|done|完了|成功)"
-    r"|(?:success|successful|done|完了|成功).*bump"
-    r"|bump.*ありがとう"
-    r"|サーバーを.*bump",
-    re.IGNORECASE | re.DOTALL,
+    r"|bump\s+(?:done|success(?:ful)?|完了|成功)"
+    r"|(?:success(?:ful)?|done|完了|成功)\s+bump"
+    r"|bump.{0,40}ありがとう"
+    r"|サーバーを\s*bump",
+    re.IGNORECASE,
 )
 
 _UP_SUCCESS_PATTERN = re.compile(
-    r"(?:サーバーを)?(?:アップ|up)\s*(?:しました|完了|成功)"
+    r"をアップしたよ"
+    r"|(?:サーバーを)?(?:アップ|up)\s*(?:しました|完了|成功)"
     r"|表示順位を上げました"
-    r"|up.*(?:success|successful|done|完了|成功)"
-    r"|(?:success|successful|done|完了|成功).*up",
-    re.IGNORECASE | re.DOTALL,
+    r"|up\s+(?:done|success(?:ful)?|完了|成功)"
+    r"|(?:success(?:ful)?|done|完了|成功)\s+up",
+    re.IGNORECASE,
 )
 
 _DICOALL_SUCCESS_PATTERN = re.compile(
-    r"(?:サーバーを)?(?:アップ|up)\s*(?:しました|完了|成功)"
-    r"|表示順位.*(?:上げ|アップ)"
-    r"|dicoall.*(?:success|successful|done|完了|成功)"
-    r"|up.*(?:success|successful|done|完了|成功)"
-    r"|(?:success|successful|done|完了|成功).*up",
-    re.IGNORECASE | re.DOTALL,
+    r"サーバーがリストの最上段に更新されました"
+    r"|(?:サーバーを)?(?:アップ|up)\s*(?:しました|完了|成功)"
+    r"|表示順位を?(?:上げ|アップ)"
+    r"|dicoall\s+(?:done|success(?:ful)?|完了|成功)"
+    r"|up\s+(?:done|success(?:ful)?|完了|成功)",
+    re.IGNORECASE,
 )
 
 _DCAFE_SUCCESS_PATTERN = re.compile(
-    r"(?:サーバーを)?(?:アップ|up|bump)\s*(?:しました|完了|成功)"
-    r"|表示順.*(?:アップ|上げ)"
-    r"|dcafe.*(?:success|successful|done|完了|成功)"
-    r"|(?:up|bump).*(?:success|successful|done|完了|成功)"
-    r"|(?:success|successful|done|完了|成功).*(?:up|bump)",
-    re.IGNORECASE | re.DOTALL,
+    r"サーバーの表示順位を上げました"
+    r"|(?:サーバーを)?(?:アップ|up|bump)\s*(?:しました|完了|成功)"
+    r"|表示順(?:位)?を?(?:アップ|上げ)"
+    r"|dcafe\s+(?:done|success(?:ful)?|完了|成功)"
+    r"|(?:up|bump)\s+(?:done|success(?:ful)?|完了|成功)",
+    re.IGNORECASE,
 )
+
+_SUCCESS_PATTERNS: dict[str, re.Pattern[str]] = {
+    "bump": _BUMP_SUCCESS_PATTERN,
+    "up": _UP_SUCCESS_PATTERN,
+    "dicoall": _DICOALL_SUCCESS_PATTERN,
+    "dcafe": _DCAFE_SUCCESS_PATTERN,
+}
+
+_STRICT_METADATA_FALLBACK_PATTERNS: dict[str, re.Pattern[str]] = {
+    "bump": re.compile(
+        r"(?:disboard.*(?:表示順をアップしたよ|bump\s+done)|bump\s+done.*disboard)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    "up": re.compile(
+        r"(?:command:\s*/up|ディス速|dissoku).*(?:をアップしたよ|表示順位を上げました|アップしました)",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    "dicoall": re.compile(r"サーバーがリストの最上段に更新されました", re.IGNORECASE),
+    "dcafe": re.compile(
+        r"(?:discord\s*cafe|discordcafe).*サーバーの表示順位を上げました",
+        re.IGNORECASE | re.DOTALL,
+    ),
+}
 
 _DEFAULT_COMMAND_IDS: dict[str, int] = {
     "bump": 947088344167366698,
@@ -113,23 +138,43 @@ def extract_message_response_text(message: discord.Message) -> str:
     return " ".join(parts).lower()
 
 
+def _is_command_enabled(settings: BumpNotifySettings, command_type: str) -> bool:
+    """設定上そのコマンド種別の通知が有効かどうかを返す。"""
+    enabled_map = {
+        "bump": settings.bump_enabled,
+        "up": settings.up_enabled,
+        "dicoall": settings.dicoall_enabled,
+        "dcafe": settings.dcafe_enabled,
+    }
+    return enabled_map.get(command_type, False)
+
+
 def is_command_success_text(command_type: CommandType, response_text: str) -> bool:
     """Bot の返信テキストが Bump/Up 成功メッセージかどうかを判定する。"""
     if not response_text:
         return False
     if _FAILURE_PATTERN.search(response_text):
         return False
-    if command_type == "bump":
-        return bool(_BUMP_SUCCESS_PATTERN.search(response_text))
-    return bool(_UP_SUCCESS_PATTERN.search(response_text))
+    pattern = _SUCCESS_PATTERNS.get(command_type)
+    if pattern is None:
+        return False
+    return bool(pattern.search(response_text))
 
 
-def _matches_command_name(command_type: CommandType, raw_name: str | None) -> bool:
+def _matches_command_name(
+    command_type: CommandType,
+    raw_name: str | None,
+    *,
+    response_text: str = "",
+) -> bool:
     """アプリコマンド名が対象コマンド（bump / up）に一致するか判定する。"""
-    if not raw_name:
-        # discord.py の interaction_metadata ではコマンド名が省略される場合があるため、
-        # interaction_metadata が存在し Bot ID と成功メッセージが一致すれば許容する。
-        return True
+    if not raw_name or not raw_name.strip():
+        # interaction_metadata のみでコマンド名が省略される場合は、
+        # サービス固有の厳格なシグネチャに一致するときのみ許容し誤検知を防ぐ。
+        strict_pattern = _STRICT_METADATA_FALLBACK_PATTERNS.get(command_type)
+        if strict_pattern is None or not response_text:
+            return False
+        return bool(strict_pattern.search(response_text))
     name = raw_name.strip().lower()
     if command_type == "bump":
         return name == "bump" or name.endswith(" bump")
@@ -150,39 +195,26 @@ def detect_bump_or_up_command(
     is_self_debug = bot_user_id is not None and author_id == bot_user_id
     if author_id == settings.bump_bot_id:
         command_type: CommandType = "bump"
-        if not settings.bump_enabled:
-            return None
     elif author_id == settings.up_bot_id:
         command_type = "up"
-        if not settings.up_enabled:
-            return None
     elif author_id == settings.dicoall_bot_id:
         command_type = "dicoall"
-        if not settings.dicoall_enabled:
-            return None
     elif author_id == settings.dcafe_bot_id:
         command_type = "dcafe"
-        if not settings.dcafe_enabled:
-            return None
     elif is_self_debug:
         debug_text = extract_message_response_text(message)
         if "dicoall" in debug_text:
             command_type = "dicoall"
-            if not settings.dicoall_enabled:
-                return None
         elif "dcafe" in debug_text:
             command_type = "dcafe"
-            if not settings.dcafe_enabled:
-                return None
         elif "ディス速" in debug_text or "dissoku" in debug_text:
             command_type = "up"
-            if not settings.up_enabled:
-                return None
         else:
             command_type = "bump"
-            if not settings.bump_enabled:
-                return None
     else:
+        return None
+
+    if not _is_command_enabled(settings, command_type):
         return None
 
     interaction = getattr(message, "interaction", None)
@@ -195,13 +227,6 @@ def detect_bump_or_up_command(
         if meta_type is not None and meta_type != discord.InteractionType.application_command:
             return None
 
-    raw_name = getattr(interaction, "name", None) or getattr(metadata, "name", None)
-    if is_self_debug:
-        if not raw_name or "fake_bump" not in raw_name.strip().lower():
-            return None
-    elif not _matches_command_name(command_type, raw_name):
-        return None
-
     response_text = extract_message_response_text(message)
     if not is_command_success_text(command_type, response_text):
         logger.debug(
@@ -210,6 +235,13 @@ def detect_bump_or_up_command(
             message.guild.id,
             response_text,
         )
+        return None
+
+    raw_name = getattr(interaction, "name", None) or getattr(metadata, "name", None)
+    if is_self_debug:
+        if not raw_name or "fake_bump" not in raw_name.strip().lower():
+            return None
+    elif not _matches_command_name(command_type, raw_name, response_text=response_text):
         return None
 
     user = getattr(metadata, "user", None) or getattr(interaction, "user", None)
@@ -236,7 +268,6 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
         if cmd_id:
             return f"</{cmd_name}:{cmd_id}>"
         return f"`/{cmd_name}`"
-        self._restored: bool = False
 
     async def cog_load(self) -> None:
         if self.bot.is_ready():
@@ -250,8 +281,16 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
     def restore_reminders(self) -> int:
         """永続化されているリマインダーを復元してタスクを再スケジュールする。"""
         reminders = self.bot.storage.list_bump_reminders()
+        now_ts = time.time()
+        overdue_index = 0
         for reminder in reminders:
-            self._schedule_task(reminder)
+            if reminder.notify_at <= now_ts:
+                # 長時間オフライン後の再起動バーストを防ぐため期限切れ通知を少しずつずらす
+                stagger = overdue_index * 1.5
+                overdue_index += 1
+            else:
+                stagger = 0.0
+            self._schedule_task(reminder, min_delay=stagger)
         self._restored = True
         if reminders:
             logger.info("Bump/Up リマインダーを %d 件復元しました。", len(reminders))
@@ -264,24 +303,34 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
             existing.cancel()
         self.bot.storage.delete_bump_reminder(guild_id, command_type)
 
-    def _schedule_task(self, reminder: BumpReminderRecord) -> None:
+    def _schedule_task(
+        self, reminder: BumpReminderRecord, *, min_delay: float = 0.0
+    ) -> None:
         key = (reminder.guild_id, reminder.command_type)
         existing = self._tasks.pop(key, None)
         if existing is not None and not existing.done():
             existing.cancel()
 
         task = asyncio.create_task(
-            self._run_reminder(reminder),
+            self._run_reminder(reminder, min_delay=min_delay),
             name=f"bump-notify-{reminder.guild_id}-{reminder.command_type}",
         )
         self._tasks[key] = task
 
-    async def _run_reminder(self, reminder: BumpReminderRecord) -> None:
+    async def _run_reminder(
+        self, reminder: BumpReminderRecord, *, min_delay: float = 0.0
+    ) -> None:
         key = (reminder.guild_id, reminder.command_type)
         try:
-            delay = max(0.0, reminder.notify_at - time.time())
-            if delay > 0:
-                await asyncio.sleep(delay)
+            if min_delay > 0:
+                await asyncio.sleep(min_delay)
+
+            # 壁時計のズレやスリープによる早発火を防ぐため、一定間隔ごとに残り時間を再計算する
+            while True:
+                remaining = reminder.notify_at - time.time()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(remaining, 60.0))
 
             latest = self.bot.storage.get_bump_reminder(
                 reminder.guild_id, reminder.command_type
@@ -290,12 +339,7 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
                 return
 
             settings = self.bot.storage.get_bump_notify_settings(reminder.guild_id)
-            is_enabled = (
-                settings.bump_enabled
-                if reminder.command_type == "bump"
-                else settings.up_enabled
-            )
-            if not is_enabled:
+            if not _is_command_enabled(settings, reminder.command_type):
                 self.bot.storage.delete_bump_reminder(
                     reminder.guild_id, reminder.command_type
                 )
