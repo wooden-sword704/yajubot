@@ -345,7 +345,7 @@ class RolesCog(commands.Cog):
         settings = self.bot.storage.get_guild_settings(guild.id)
         if not settings.self_assignable_role_ids:
             await interaction.response.send_message(
-                "変更できるロールが設定されていないゾ。",
+                "変更できるロールが設定されていない、または設定されたロールはすべて持っていないゾ。",
                 ephemeral=True,
             )
             return
@@ -355,7 +355,7 @@ class RolesCog(commands.Cog):
         )
         if not eligible_roles:
             await interaction.response.send_message(
-                "変更できるロールが設定されていないゾ。",
+                "変更できるロールが設定されていない、または設定されたロールはすべて持っていないゾ。",
                 ephemeral=True,
             )
             return

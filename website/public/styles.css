@@ -596,3 +596,131 @@ a {
 .qa-answer p:last-child {
   margin-bottom: 0;
 }
+
+/* Guide Feature Dropdown & Screenshots */
+.guide-feature {
+  margin-bottom: 24px;
+}
+
+.guide-feature:last-child {
+  margin-bottom: 0;
+}
+
+.guide-dropdown {
+  margin-top: 10px;
+}
+
+.guide-steps {
+  margin: 0 0 14px;
+  padding-left: 1.4em;
+}
+
+.guide-screenshots + .guide-steps {
+  margin-top: 18px;
+}
+
+.guide-steps li {
+  margin-bottom: 6px;
+}
+
+.guide-steps li:last-child {
+  margin-bottom: 0;
+}
+
+.guide-screenshots {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 16px;
+  margin-top: 12px;
+}
+
+.guide-screenshot {
+  display: flex;
+  flex-direction: column;
+  margin: 0;
+  background: rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.guide-screenshot img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  cursor: zoom-in;
+  transition: transform 0.15s ease;
+}
+
+.guide-screenshot img:hover {
+  transform: scale(1.01);
+}
+
+.guide-screenshot figcaption {
+  margin-top: 8px;
+  font-size: 0.85rem;
+  color: var(--text-muted, #b5bac1);
+  text-align: center;
+}
+
+.guide-screenshot-placeholder {
+  display: none;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  min-height: 150px;
+  padding: 16px;
+  border: 1px dashed rgba(255, 255, 255, 0.22);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text-muted, #b5bac1);
+  font-size: 0.85rem;
+  line-height: 1.5;
+}
+
+.guide-screenshot.is-missing img {
+  display: none;
+}
+
+.guide-screenshot.is-missing .guide-screenshot-placeholder {
+  display: flex;
+}
+
+/* Image Lightbox */
+.image-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 9999;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 12px;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.85);
+  backdrop-filter: blur(4px);
+  cursor: zoom-out;
+}
+
+.image-lightbox.is-open {
+  display: flex;
+}
+
+.image-lightbox img {
+  max-width: min(92vw, 1200px);
+  max-height: 85vh;
+  width: auto;
+  height: auto;
+  border-radius: 8px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.6);
+  cursor: default;
+}
+
+.image-lightbox-caption {
+  color: #e0e2e6;
+  font-size: 0.9rem;
+  text-align: center;
+  max-width: 90vw;
+}

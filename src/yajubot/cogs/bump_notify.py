@@ -231,7 +231,7 @@ def detect_bump_or_up_command(
     return command_type, user_id
 
 
-class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
+class BumpNotifyCog(commands.Cog):
     """DISBOARD (/bump) と Dissoku (/up) の通知リマインダーを提供する Cog。"""
 
     def __init__(self, bot: YajuBot) -> None:

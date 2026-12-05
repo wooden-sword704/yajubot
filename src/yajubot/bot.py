@@ -102,6 +102,12 @@ class YajuCommandTree(app_commands.CommandTree):
             if interaction.response.is_done():
                 return
             message = "このコマンドを実行する条件確認できず"
+        elif isinstance(original, discord.NotFound) and getattr(original, "code", None) == 10062:
+            logger.warning(
+                "スラッシュコマンド '/%s' の応答期限（3秒）を超過したため応答できませんでした (Unknown interaction: 10062)。",
+                command_name,
+            )
+            return
         else:
             logger.error(
                 "スラッシュコマンド '/%s' の実行中にエラーが発生しました。",
