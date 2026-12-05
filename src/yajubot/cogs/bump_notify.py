@@ -165,9 +165,23 @@ def detect_bump_or_up_command(
         if not settings.dcafe_enabled:
             return None
     elif is_self_debug:
-        command_type = "bump"
-        if not settings.bump_enabled:
-            return None
+        debug_text = extract_message_response_text(message)
+        if "dicoall" in debug_text:
+            command_type = "dicoall"
+            if not settings.dicoall_enabled:
+                return None
+        elif "dcafe" in debug_text:
+            command_type = "dcafe"
+            if not settings.dcafe_enabled:
+                return None
+        elif "ディス速" in debug_text or "dissoku" in debug_text:
+            command_type = "up"
+            if not settings.up_enabled:
+                return None
+        else:
+            command_type = "bump"
+            if not settings.bump_enabled:
+                return None
     else:
         return None
 
@@ -548,16 +562,50 @@ class BumpNotifyCog(commands.GroupCog, group_name="bump_notify"):
     # === DEBUG_BUMP_START (デバッグ用仮コマンド・削除時はこのブロックごと削除) ===
     @app_commands.command(
         name="fake_bump",
-        description="[仮] 疑似 /bump 成功メッセージを送信し、本来の検知フローをテストする",
+        description="[仮] 疑似 Bump/Up 成功メッセージを送信し、本来の検知フローをテストする",
     )
-    async def fake_bump(self, interaction: discord.Interaction) -> None:
+    @app_commands.describe(command="テストするサービスの種類（省略時は DISBOARD）")
+    @app_commands.choices(
+        command=[
+            app_commands.Choice(name="DISBOARD (/bump)", value="bump"),
+            app_commands.Choice(name="ディス速 (/up)", value="up"),
+            app_commands.Choice(name="Dicoall (/up)", value="dicoall"),
+            app_commands.Choice(name="Dcafe (/up)", value="dcafe"),
+        ]
+    )
+    async def fake_bump(
+        self,
+        interaction: discord.Interaction,
+        command: app_commands.Choice[str] | None = None,
+    ) -> None:
         if not await self._require_admin(interaction):
             return
-        embed = discord.Embed(
-            title="DISBOARD: 掲示板",
-            description="表示順をアップしたよ 👍\n[DISBOARD](https://disboard.org/) \nこれはアキラが擬態した偽メッセージです。私には理解に苦しむね（ペチペチ）",
-            color=discord.Color.teal(),
-        )
+        target = command.value if command is not None else "bump"
+        note = "\nこれはアキラが擬態した偽メッセージです。私には理解に苦しむね（ペチペチ）"
+        if target == "up":
+            embed = discord.Embed(
+                title="ディス速 (Dissoku)",
+                description=f"表示順位を上げました 👍{note}",
+                color=discord.Color.blue(),
+            )
+        elif target == "dicoall":
+            embed = discord.Embed(
+                title="Dicoall",
+                description=f"サーバーをUPしました！ 👍{note}",
+                color=discord.Color.purple(),
+            )
+        elif target == "dcafe":
+            embed = discord.Embed(
+                title="Dcafe",
+                description=f"表示順をアップしました！ 👍{note}",
+                color=discord.Color.orange(),
+            )
+        else:
+            embed = discord.Embed(
+                title="DISBOARD: 掲示板",
+                description=f"表示順をアップしたよ 👍\n[DISBOARD](https://disboard.org/) {note}",
+                color=discord.Color.teal(),
+            )
         await interaction.response.send_message(embed=embed)
     # === DEBUG_BUMP_END ===
 
