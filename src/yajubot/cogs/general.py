@@ -117,35 +117,11 @@ class GeneralCog(commands.Cog):
 
     @app_commands.command(name="help", description="今日も俺、恥ずかしいコマンド集いっぱい晒すよ？")
     async def help_command(self, interaction: discord.Interaction) -> None:
-        global_cmds = self.bot.tree.get_commands(type=discord.AppCommandType.chat_input)
-        guild_cmds = (
-            self.bot.tree.get_commands(
-                guild=interaction.guild, type=discord.AppCommandType.chat_input
-            )
-            if interaction.guild is not None
-            else []
+        await interaction.response.send_message(
+            "イクゾ～！\nhttps://ws-server.f5.si/guide.html",
+            ephemeral=True,
         )
-
-        # copy_global_to による重複を除外しつつ順序を維持する
-        merged: dict[str, tuple[str, str]] = {}
-        for name, desc in _iter_slash_entries([*global_cmds, *guild_cmds]):
-            merged.setdefault(name, (name, desc))
-
-        embed = discord.Embed(
-            title="コマンド一覧",
-            color=discord.Color.blurple(),
-        )
-        if merged:
-            lines = [
-                f"`{name}` — {desc}"
-                for name, desc in sorted(merged.values(), key=lambda item: item[0])
-            ]
-            embed.description = "\n".join(lines)[:4096]
-        else:
-            embed.description = "登録されているスラッシュコマンドがないやん！どうしてくれんのこれ！"
-
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
+        
     async def _try_enter_kenja(
         self,
         cooldown_map: dict[tuple[int, int], tuple[float, int]],
