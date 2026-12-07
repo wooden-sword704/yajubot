@@ -344,7 +344,9 @@ class BumpNotifyCog(commands.Cog):
 
             await self._send_notification(effective_reminder)
             self.bot.storage.delete_bump_reminder(
-                reminder.guild_id, reminder.command_type
+                reminder.guild_id,
+                reminder.command_type,
+                expected_notify_at=reminder.notify_at,
             )
         except asyncio.CancelledError:
             raise

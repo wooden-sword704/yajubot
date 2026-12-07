@@ -280,6 +280,14 @@ class RoulettePublishConfirmView(discord.ui.View):
     async def publish_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        if interaction.guild is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild.id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message(
                 "この操作はルーレット作成者のみ実行できるゾ。", ephemeral=True
@@ -355,6 +363,14 @@ class RouletteAddCandidateModal(discord.ui.Modal, title="ルーレット候補�
         self.roulette_id = roulette_id
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         try:
             await interaction.response.defer(ephemeral=True, thinking=True)
         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
@@ -763,12 +779,35 @@ class RouletteModeSelectView(discord.ui.View):
                 color=discord.Color.gold(),
             )
             export_view = RouletteExportView(roulette, candidates, winner, "一発選抜")
-            channel = self.cog.bot.get_channel(roulette.channel_id)
-            if isinstance(channel, (discord.TextChannel, discord.Thread)):
+            channel = await self.cog._resolve_channel(roulette.channel_id)
+            if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+                export_view.stop()
+                self.cog.bot.storage.set_roulette_status(
+                    self.roulette_id, roulette.status
+                )
                 try:
-                    await channel.send(embed=embed, view=export_view)
-                except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError):
+                    await interaction.edit_original_response(
+                        content="結果の送信先チャンネルが見つからないため選抜を中断したゾ。",
+                        view=None,
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
                     pass
+                return
+            try:
+                await channel.send(embed=embed, view=export_view)
+            except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                export_view.stop()
+                self.cog.bot.storage.set_roulette_status(
+                    self.roulette_id, roulette.status
+                )
+                try:
+                    await interaction.edit_original_response(
+                        content="結果メッセージの送信に失敗したため選抜を取り消したゾ。もう一度試してくれよな～",
+                        view=None,
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
+                return
 
         await self.cog.close_and_delete_roulette(roulette.id)
         try:
@@ -901,26 +940,38 @@ class RouletteEliminationCountView(discord.ui.View):
             view = RouletteEliminationStepView(
                 self.cog, roulette, candidates, step_count=step_count
             )
-            channel = self.cog.bot.get_channel(roulette.channel_id)
-            if isinstance(channel, (discord.TextChannel, discord.Thread)):
+            channel = await self.cog._resolve_channel(roulette.channel_id)
+            if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+                view.stop()
+                self.cog.bot.storage.set_roulette_status(
+                    self.roulette_id, roulette.status
+                )
                 try:
-                    sent = await channel.send(
-                        embed=view.build_status_embed(), view=view
+                    await interaction.edit_original_response(
+                        content="送信先チャンネルが見つからないため脱落選抜を開始できなかったゾ。",
+                        view=None,
                     )
-                    view._message = sent
-                except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError):
-                    view.stop()
-                    self.cog.bot.storage.set_roulette_status(
-                        self.roulette_id, roulette.status
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
+                return
+            try:
+                sent = await channel.send(
+                    embed=view.build_status_embed(), view=view
+                )
+                view._message = sent
+            except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                view.stop()
+                self.cog.bot.storage.set_roulette_status(
+                    self.roulette_id, roulette.status
+                )
+                try:
+                    await interaction.edit_original_response(
+                        content="チャンネルへのメッセージ送信に失敗したゾ。",
+                        view=None,
                     )
-                    try:
-                        await interaction.edit_original_response(
-                            content="チャンネルへのメッセージ送信に失敗したゾ。",
-                            view=None,
-                        )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
-                        pass
-                    return
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                    pass
+                return
 
         await self.cog.refresh_roulette_message(self.roulette_id)
         try:
@@ -1200,6 +1251,16 @@ class RouletteCog(commands.Cog):
             lock = asyncio.Lock()
             self._roulette_locks[roulette_id] = lock
         return lock
+
+    async def _resolve_channel(self, channel_id: int) -> discord.abc.GuildChannel | discord.Thread | None:
+        channel = self.bot.get_channel(channel_id)
+        if channel is not None:
+            return channel  # type: ignore[return-value]
+        fetched = await safe_discord_call(
+            lambda: self.bot.fetch_channel(channel_id),
+            context="roulette.fetch_channel",
+        )
+        return fetched  # type: ignore[return-value]
 
     async def cog_load(self) -> None:
         recovered = self.bot.storage.reset_running_elimination_roulettes()

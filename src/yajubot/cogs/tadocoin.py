@@ -775,7 +775,13 @@ class TadocoinCog(commands.Cog):
                 if resolved is None:
                     try:
                         resolved = await target_guild.fetch_member(user_id)
-                    except (discord.NotFound, discord.HTTPException, discord.RateLimited):
+                    except (
+                        discord.NotFound,
+                        discord.HTTPException,
+                        discord.RateLimited,
+                        aiohttp.ClientError,
+                        TimeoutError,
+                    ):
                         resolved = None
                 if resolved is not None:
                     check_user = resolved
@@ -917,24 +923,58 @@ async def process_sub_role_billing(
                 revoked += 1
                 continue
 
-            if cost is None or cost <= 0:
-                member = guild.get_member(uid)
-                if member is None:
-                    try:
-                        member = await guild.fetch_member(uid)
-                    except discord.NotFound:
-                        member = None
-                    except (discord.HTTPException, discord.RateLimited):
-                        skipped += 1
-                        continue
-                if member is not None:
+            guild_settings = bot.storage.get_guild_settings(gid)
+            privileged_ids = (
+                set(guild_settings.admin_role_ids)
+                | set(guild_settings.stage_mod_role_ids)
+                | set(guild_settings.proxy_role_ids)
+            )
+            is_disallowed_role = inspect_self_role(role).is_blocked or (
+                rid in privileged_ids
+            )
+
+            # 脱退済みメンバーへの継続課金や手動剥奪後の空課金を防ぐため API で最新在籍・所持を確認する
+            try:
+                member = await guild.fetch_member(uid)
+            except discord.NotFound:
+                member = None
+            except (
+                discord.HTTPException,
+                discord.RateLimited,
+                aiohttp.ClientError,
+                TimeoutError,
+            ):
+                skipped += 1
+                continue
+
+            if member is None:
+                bot.storage.unsubscribe_user_role(gid, uid, rid)
+                revoked += 1
+                continue
+
+            if cost is None or cost <= 0 or is_disallowed_role:
+                if any(r.id == rid for r in member.roles):
                     try:
                         await member.remove_roles(
-                            role, reason="ロール購入終了のため解除"
+                            role,
+                            reason="危険権限または特権ロール化のため解除"
+                            if is_disallowed_role
+                            else "ロール購入終了のため解除",
                         )
-                    except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                    except (
+                        discord.Forbidden,
+                        discord.HTTPException,
+                        discord.RateLimited,
+                        aiohttp.ClientError,
+                        TimeoutError,
+                    ):
                         skipped += 1
                         continue
+                bot.storage.unsubscribe_user_role(gid, uid, rid)
+                revoked += 1
+                continue
+
+            if not any(r.id == rid for r in member.roles):
                 bot.storage.unsubscribe_user_role(gid, uid, rid)
                 revoked += 1
                 continue
@@ -973,15 +1013,6 @@ async def process_sub_role_billing(
                 continue
 
             # 残高不足 -> ロール剥奪後に引き落とし中止（一時エラー・剥奪失敗時は孤立ロール防止のため契約を残して次回再試行）
-            member = guild.get_member(uid)
-            if member is None:
-                try:
-                    member = await guild.fetch_member(uid)
-                except discord.NotFound:
-                    member = None
-                except (discord.HTTPException, discord.RateLimited):
-                    skipped += 1
-                    continue
             if member is not None:
                 try:
                     await member.remove_roles(
@@ -1057,6 +1088,8 @@ def build_sub_role_embed(
 class SubRoleView(discord.ui.View):
     """ユーザーがサブスクロールへ加入・解約する View。"""
 
+    PAGE_SIZE = 25
+
     def __init__(
         self,
         bot: YajuBot,
@@ -1065,6 +1098,7 @@ class SubRoleView(discord.ui.View):
         plans: dict[int, int],
         subs: dict[int, int],
         *,
+        page: int = 0,
         on_back: Callable[[discord.Interaction], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(timeout=180)
@@ -1073,11 +1107,19 @@ class SubRoleView(discord.ui.View):
         self.user_id = user_id
         self.on_back = on_back
 
-        options: list[discord.SelectOption] = []
-        for rid, cost in list(plans.items())[:25]:
+        valid_entries: list[tuple[int, discord.Role, int]] = []
+        for rid, cost in plans.items():
             role = guild.get_role(rid)
-            if role is None:
-                continue
+            if role is not None:
+                valid_entries.append((rid, role, cost))
+        total_pages = max(1, (len(valid_entries) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+        self.page = max(0, min(page, total_pages - 1))
+        chunk = valid_entries[
+            self.page * self.PAGE_SIZE : (self.page + 1) * self.PAGE_SIZE
+        ]
+
+        options: list[discord.SelectOption] = []
+        for rid, role, cost in chunk:
             is_sub = rid in subs
             options.append(
                 discord.SelectOption(
@@ -1097,6 +1139,25 @@ class SubRoleView(discord.ui.View):
             select.callback = self._on_select
             self.add_item(select)
 
+        if total_pages > 1:
+            prev_btn = discord.ui.Button(
+                label="◀ 前へ",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.page <= 0,
+                row=1,
+            )
+            prev_btn.callback = self._on_prev_page
+            self.add_item(prev_btn)
+
+            next_btn = discord.ui.Button(
+                label="次へ ▶",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.page >= total_pages - 1,
+                row=1,
+            )
+            next_btn.callback = self._on_next_page
+            self.add_item(next_btn)
+
         if on_back is not None:
             back_btn = discord.ui.Button(
                 label="◀ メニューに戻る",
@@ -1106,6 +1167,78 @@ class SubRoleView(discord.ui.View):
             back_btn.callback = self._on_back_click
             self.add_item(back_btn)
 
+    async def _on_prev_page(self, interaction: discord.Interaction) -> None:
+        if (
+            interaction.guild is None
+            or not isinstance(interaction.user, discord.Member)
+            or interaction.user.id != self.user_id
+        ):
+            await interaction.response.send_message(
+                "このパネルは操作できないゾ。", ephemeral=True
+            )
+            return
+        if not is_user_allowed_in_guild(
+            interaction.user, self.bot.storage, interaction.guild.id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
+        plans = self.bot.storage.get_sub_role_plans(interaction.guild.id)
+        subs = self.bot.storage.get_user_subscriptions(interaction.guild.id, self.user_id)
+        balance = self.bot.storage.get_tadocoin_balance(interaction.guild.id, self.user_id)
+        next_view = SubRoleView(
+            self.bot,
+            interaction.guild,
+            self.user_id,
+            plans,
+            subs,
+            page=self.page - 1,
+            on_back=self.on_back,
+        )
+        await interaction.response.edit_message(
+            embed=build_sub_role_embed(interaction.guild, plans, subs, balance),
+            view=next_view,
+        )
+        self.stop()
+
+    async def _on_next_page(self, interaction: discord.Interaction) -> None:
+        if (
+            interaction.guild is None
+            or not isinstance(interaction.user, discord.Member)
+            or interaction.user.id != self.user_id
+        ):
+            await interaction.response.send_message(
+                "このパネルは操作できないゾ。", ephemeral=True
+            )
+            return
+        if not is_user_allowed_in_guild(
+            interaction.user, self.bot.storage, interaction.guild.id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
+        plans = self.bot.storage.get_sub_role_plans(interaction.guild.id)
+        subs = self.bot.storage.get_user_subscriptions(interaction.guild.id, self.user_id)
+        balance = self.bot.storage.get_tadocoin_balance(interaction.guild.id, self.user_id)
+        next_view = SubRoleView(
+            self.bot,
+            interaction.guild,
+            self.user_id,
+            plans,
+            subs,
+            page=self.page + 1,
+            on_back=self.on_back,
+        )
+        await interaction.response.edit_message(
+            embed=build_sub_role_embed(interaction.guild, plans, subs, balance),
+            view=next_view,
+        )
+        self.stop()
+
     async def _on_back_click(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.user_id:
             await interaction.response.send_message(
@@ -1113,8 +1246,8 @@ class SubRoleView(discord.ui.View):
             )
             return
         if self.on_back is not None:
-            self.stop()
             await self.on_back(interaction)
+            self.stop()
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
         if (
@@ -1179,9 +1312,19 @@ class SubRoleView(discord.ui.View):
                 note = f"{role.mention} はすでに解約済みだゾ。"
             elif is_currently_sub:
                 # 解約（intents.members=False のスナップショットずれを防ぐため remove_roles を無条件実行）
+                removed = False
                 try:
                     await member.remove_roles(role, reason="ロール解約")
-                except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                    removed = True
+                except discord.Forbidden:
+                    removed = False
+                except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                    try:
+                        checked = await interaction.guild.fetch_member(member.id)
+                        removed = not any(r.id == rid for r in checked.roles)
+                    except Exception:
+                        removed = False
+                if not removed:
                     try:
                         await interaction.followup.send(
                             "ロールの消去に失敗したゾ（Bot権限・順位を確認してくれよな～）。",
@@ -1195,6 +1338,18 @@ class SubRoleView(discord.ui.View):
                 )
                 note = f"{role.mention} の購入を解約したゾ。"
             else:
+                # すでに買い切り購入済みのロールへの二重課金を防止
+                if rid in self.bot.storage.get_user_purchased_roles(
+                    interaction.guild.id, member.id
+                ):
+                    try:
+                        await interaction.followup.send(
+                            f"{role.mention} はすでに買い切り購入済みのため、サブスク加入は不要だゾ。「🏷️ ロール付け外し」から無料で使えるゾ。",
+                            ephemeral=True,
+                        )
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                        pass
+                    return
                 # 権限昇格防止のため購入直前にも危険権限・Bot特権ロール重複を再検証
                 guild_settings = self.bot.storage.get_guild_settings(interaction.guild.id)
                 privileged_role_ids = (
@@ -1237,10 +1392,20 @@ class SubRoleView(discord.ui.View):
                     except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                         pass
                     return
+                granted = False
                 try:
                     await member.add_roles(role, reason="ロール加入")
-                except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
-                    # ロール付与失敗・通信エラー時は返金
+                    granted = True
+                except discord.Forbidden:
+                    granted = False
+                except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                    try:
+                        checked = await interaction.guild.fetch_member(member.id)
+                        granted = any(r.id == rid for r in checked.roles)
+                    except Exception:
+                        granted = False
+                if not granted:
+                    # ロール付与失敗時は返金
                     self.bot.storage.add_tadocoin(interaction.guild.id, member.id, cost)
                     try:
                         await interaction.followup.send(
@@ -1262,23 +1427,26 @@ class SubRoleView(discord.ui.View):
             new_bal = self.bot.storage.get_tadocoin_balance(
                 interaction.guild.id, member.id
             )
-            self.stop()
+            next_view = SubRoleView(
+                self.bot,
+                interaction.guild,
+                member.id,
+                plans,
+                new_subs,
+                page=self.page,
+                on_back=self.on_back,
+            )
             try:
                 await interaction.edit_original_response(
                     embed=build_sub_role_embed(
                         interaction.guild, plans, new_subs, new_bal, status_note=note
                     ),
-                    view=SubRoleView(
-                        self.bot,
-                        interaction.guild,
-                        member.id,
-                        plans,
-                        new_subs,
-                        on_back=self.on_back,
-                    ),
+                    view=next_view,
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
-                pass
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                next_view.stop()
+            else:
+                self.stop()
 
 
 async def setup(bot: YajuBot) -> None:

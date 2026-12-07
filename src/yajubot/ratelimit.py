@@ -59,7 +59,11 @@ def format_ratelimit_message(
     return "レート制限冷えてるか～？ちょっと待ってからやり直してくれよな～頼むよ～"
 
 
-def _is_retryable_discord_error(error: BaseException) -> tuple[bool, float]:
+def _is_retryable_discord_error(
+    error: BaseException,
+    *,
+    retry_network_errors: bool = True,
+) -> tuple[bool, float]:
     """リトライ可能なレート制限・5xx一時エラーか判定し、(可否, 待機秒数) を返す。"""
     if is_ratelimited_error(error):
         ra = extract_retry_after(error)
@@ -67,6 +71,8 @@ def _is_retryable_discord_error(error: BaseException) -> tuple[bool, float]:
             return False, ra
         delay = min(max(float(ra if ra is not None else 1.0), 0.25), DEFAULT_MAX_RETRY_WAIT)
         return True, delay
+    if not retry_network_errors:
+        return False, 0.0
     if isinstance(error, discord.HTTPException):
         status = getattr(error, "status", None)
         if isinstance(status, int) and 500 <= status < 600:
@@ -82,6 +88,7 @@ async def retry_on_ratelimit(
     max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     max_wait: float = DEFAULT_MAX_RETRY_WAIT,
     context: str = "",
+    retry_network_errors: bool = True,
 ) -> T:
     """Discord API 呼び出しを実行し、レート制限・一時エラー時に待機して再試行する。"""
     attempts = max(1, max_attempts)
@@ -93,7 +100,9 @@ async def retry_on_ratelimit(
             discord.HTTPException,
             aiohttp.ClientError,
         ) as exc:
-            retryable, delay = _is_retryable_discord_error(exc)
+            retryable, delay = _is_retryable_discord_error(
+                exc, retry_network_errors=retry_network_errors
+            )
             if not retryable or attempt >= attempts:
                 raise
             wait_sec = min(delay, max_wait)

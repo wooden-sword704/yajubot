@@ -1128,7 +1128,7 @@ class ProxyStorage:
         tmp_path = backup_dir / f"role_toggle_backup_{target_date}.json.tmp"
 
         with self._lock:
-            if not self._role_backup_path.exists():
+            if self._closed or not self._role_backup_path.exists():
                 return None
             try:
                 src_mtime = self._role_backup_path.stat().st_mtime
@@ -1393,7 +1393,7 @@ class ProxyStorage:
             has_any_purchased = self._conn.execute(
                 "SELECT 1 FROM user_purchased_roles LIMIT 1"
             ).fetchone()
-        if has_any_toggle is None or has_any_purchased is None:
+        if has_any_toggle is None and has_any_purchased is None:
             restored_guilds, restored_entries = self.restore_role_toggle_backup()
             if restored_guilds or restored_entries:
                 logger.info(
@@ -1403,9 +1403,16 @@ class ProxyStorage:
                 )
 
     def restore_role_toggle_backup(
-        self, guild_id: int | None = None
+        self,
+        guild_id: int | None = None,
+        *,
+        excluded_role_ids: set[int] | None = None,
     ) -> tuple[int, int]:
-        """非暗号化バックアップからロール付け外し設定・ユーザー履歴を復元する。"""
+        """非暗号化バックアップからロール付け外し設定・ユーザー履歴を復元する。
+
+        特権ロール（管理・モデレーター・発信許可）および `excluded_role_ids` に含まれるロールは
+        権限昇格防止のため復元対象から自動的に除外する。
+        """
         if self._role_backup_path is None or not self._role_backup_path.exists():
             return (0, 0)
 
@@ -1413,121 +1420,125 @@ class ProxyStorage:
         guilds_map = backup.get("guilds", {})
         restored_guilds = 0
         restored_entries = 0
+        extra_excluded = set(excluded_role_ids) if excluded_role_ids else set()
 
         with self._lock:
-            for gid_key, gdata in guilds_map.items():
-                try:
-                    gid = int(gid_key)
-                except (ValueError, TypeError):
-                    continue
-                if guild_id is not None and gid != guild_id:
-                    continue
-                if not isinstance(gdata, dict):
-                    continue
+            if self._closed:
+                return (0, 0)
+            with self._immediate_tx_locked():
+                for gid_key, gdata in guilds_map.items():
+                    try:
+                        gid = int(gid_key)
+                    except (ValueError, TypeError):
+                        continue
+                    if guild_id is not None and gid != guild_id:
+                        continue
+                    if not isinstance(gdata, dict):
+                        continue
 
-                raw_self_roles = gdata.get("self_assignable_role_ids", [])
-                if isinstance(raw_self_roles, list) and raw_self_roles:
-                    row = self._conn.execute(
-                        "SELECT self_assignable_role_ids FROM guild_settings WHERE guild_id = ?",
-                        (gid,),
-                    ).fetchone()
-                    current_roles: list[int] = []
-                    if row is not None:
-                        try:
-                            current_roles = json.loads(row["self_assignable_role_ids"])
-                        except (ValueError, TypeError):
-                            current_roles = []
-                    if not current_roles:
-                        parsed_roles: set[int] = set()
-                        for r in raw_self_roles:
+                    cur_gs = self._get_guild_settings_locked(gid)
+                    blocked_rids = (
+                        set(cur_gs.admin_role_ids)
+                        | set(cur_gs.stage_mod_role_ids)
+                        | set(cur_gs.proxy_role_ids)
+                        | extra_excluded
+                    )
+
+                    raw_self_roles = gdata.get("self_assignable_role_ids", [])
+                    if isinstance(raw_self_roles, list) and raw_self_roles:
+                        current_roles = list(cur_gs.self_assignable_role_ids)
+                        if not current_roles:
+                            parsed_roles: set[int] = set()
+                            for r in raw_self_roles:
+                                try:
+                                    rid_int = int(r)
+                                except (ValueError, TypeError):
+                                    continue
+                                if rid_int not in blocked_rids:
+                                    parsed_roles.add(rid_int)
+                            if parsed_roles:
+                                serialized = json.dumps(sorted(parsed_roles))
+                                self._conn.execute(
+                                    """
+                                    INSERT INTO guild_settings (guild_id, self_assignable_role_ids)
+                                    VALUES (?, ?)
+                                    ON CONFLICT(guild_id) DO UPDATE SET self_assignable_role_ids = excluded.self_assignable_role_ids
+                                    """,
+                                    (gid, serialized),
+                                )
+                                restored_guilds += 1
+
+                    users_map = gdata.get("users", {})
+                    if isinstance(users_map, dict):
+                        for uid_key, rids in users_map.items():
                             try:
-                                parsed_roles.add(int(r))
+                                uid = int(uid_key)
                             except (ValueError, TypeError):
                                 continue
-                        if parsed_roles:
-                            serialized = json.dumps(sorted(parsed_roles))
-                            self._conn.execute(
-                                """
-                                INSERT INTO guild_settings (guild_id, self_assignable_role_ids)
-                                VALUES (?, ?)
-                                ON CONFLICT(guild_id) DO UPDATE SET self_assignable_role_ids = excluded.self_assignable_role_ids
-                                """,
-                                (gid, serialized),
-                            )
-                            restored_guilds += 1
+                            if not isinstance(rids, list):
+                                continue
+                            for rid in rids:
+                                try:
+                                    rid_int = int(rid)
+                                except (ValueError, TypeError):
+                                    continue
+                                cur = self._conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO user_toggleable_roles (guild_id, user_id, role_id)
+                                    VALUES (?, ?, ?)
+                                    """,
+                                    (gid, uid, rid_int),
+                                )
+                                if cur.rowcount and cur.rowcount > 0:
+                                    restored_entries += 1
 
-                users_map = gdata.get("users", {})
-                if isinstance(users_map, dict):
-                    for uid_key, rids in users_map.items():
-                        try:
-                            uid = int(uid_key)
-                        except (ValueError, TypeError):
-                            continue
-                        if not isinstance(rids, list):
-                            continue
-                        for rid in rids:
+                    raw_prices = gdata.get("purchase_prices", {})
+                    if isinstance(raw_prices, dict) and raw_prices:
+                        has_prices = self._conn.execute(
+                            "SELECT 1 FROM self_role_purchase_prices WHERE guild_id = ? LIMIT 1",
+                            (gid,),
+                        ).fetchone()
+                        if has_prices is None:
+                            for rid_key, raw_price in raw_prices.items():
+                                try:
+                                    rid_int = int(rid_key)
+                                    price_int = int(raw_price)
+                                except (ValueError, TypeError):
+                                    continue
+                                if price_int <= 0 or rid_int in blocked_rids:
+                                    continue
+                                self._conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO self_role_purchase_prices (guild_id, role_id, price)
+                                    VALUES (?, ?, ?)
+                                    """,
+                                    (gid, rid_int, price_int),
+                                )
+
+                    purchased_map = gdata.get("purchased_users", {})
+                    if isinstance(purchased_map, dict):
+                        now_str = _now_jst_str()
+                        for uid_key, rids in purchased_map.items():
                             try:
-                                rid_int = int(rid)
+                                uid = int(uid_key)
                             except (ValueError, TypeError):
                                 continue
-                            cur = self._conn.execute(
-                                """
-                                INSERT OR IGNORE INTO user_toggleable_roles (guild_id, user_id, role_id)
-                                VALUES (?, ?, ?)
-                                """,
-                                (gid, uid, rid_int),
-                            )
-                            if cur.rowcount and cur.rowcount > 0:
-                                restored_entries += 1
-
-                raw_prices = gdata.get("purchase_prices", {})
-                if isinstance(raw_prices, dict) and raw_prices:
-                    has_prices = self._conn.execute(
-                        "SELECT 1 FROM self_role_purchase_prices WHERE guild_id = ? LIMIT 1",
-                        (gid,),
-                    ).fetchone()
-                    if has_prices is None:
-                        for rid_key, raw_price in raw_prices.items():
-                            try:
-                                rid_int = int(rid_key)
-                                price_int = int(raw_price)
-                            except (ValueError, TypeError):
+                            if not isinstance(rids, list):
                                 continue
-                            if price_int <= 0:
-                                continue
-                            self._conn.execute(
-                                """
-                                INSERT OR IGNORE INTO self_role_purchase_prices (guild_id, role_id, price)
-                                VALUES (?, ?, ?)
-                                """,
-                                (gid, rid_int, price_int),
-                            )
-
-                purchased_map = gdata.get("purchased_users", {})
-                if isinstance(purchased_map, dict):
-                    now_str = _now_jst_str()
-                    for uid_key, rids in purchased_map.items():
-                        try:
-                            uid = int(uid_key)
-                        except (ValueError, TypeError):
-                            continue
-                        if not isinstance(rids, list):
-                            continue
-                        for rid in rids:
-                            try:
-                                rid_int = int(rid)
-                            except (ValueError, TypeError):
-                                continue
-                            cur = self._conn.execute(
-                                """
-                                INSERT OR IGNORE INTO user_purchased_roles (guild_id, user_id, role_id, price_paid, purchased_at)
-                                VALUES (?, ?, ?, 0, ?)
-                                """,
-                                (gid, uid, rid_int, now_str),
-                            )
-                            if cur.rowcount and cur.rowcount > 0:
-                                restored_entries += 1
-            self._conn.commit()
+                            for rid in rids:
+                                try:
+                                    rid_int = int(rid)
+                                except (ValueError, TypeError):
+                                    continue
+                                cur = self._conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO user_purchased_roles (guild_id, user_id, role_id, price_paid, purchased_at)
+                                    VALUES (?, ?, ?, 0, ?)
+                                    """,
+                                    (gid, uid, rid_int, now_str),
+                                )
+                                if cur.rowcount and cur.rowcount > 0:
+                                    restored_entries += 1
             self._guild_settings_cache.clear()
         return (restored_guilds, restored_entries)
 
@@ -2924,13 +2935,25 @@ class ProxyStorage:
             for r in rows
         ]
 
-    def delete_bump_reminder(self, guild_id: int, command_type: str) -> bool:
+    def delete_bump_reminder(
+        self,
+        guild_id: int,
+        command_type: str,
+        *,
+        expected_notify_at: float | None = None,
+    ) -> bool:
         with self._lock:
             with self._immediate_tx_locked():
-                cur = self._conn.execute(
-                    "DELETE FROM bump_reminders WHERE guild_id = ? AND command_type = ?",
-                    (guild_id, command_type),
-                )
+                if expected_notify_at is not None:
+                    cur = self._conn.execute(
+                        "DELETE FROM bump_reminders WHERE guild_id = ? AND command_type = ? AND ABS(notify_at - ?) <= 1e-6",
+                        (guild_id, command_type, float(expected_notify_at)),
+                    )
+                else:
+                    cur = self._conn.execute(
+                        "DELETE FROM bump_reminders WHERE guild_id = ? AND command_type = ?",
+                        (guild_id, command_type),
+                    )
                 return cur.rowcount > 0
 
     # --- プロキシランチャー永続化 ---

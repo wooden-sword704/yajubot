@@ -190,6 +190,7 @@ class TranslateCog(commands.Cog):
                                 allowed_mentions=discord.AllowedMentions.none(),
                             ),
                             context="translate.webhook_send",
+                            retry_network_errors=False,
                         )
                     except discord.NotFound:
                         _BINJOU_WEBHOOK_CACHE.pop(webhook_channel.id, None)
@@ -203,13 +204,20 @@ class TranslateCog(commands.Cog):
                                 allowed_mentions=discord.AllowedMentions.none(),
                             ),
                             context="translate.webhook_send_retry",
+                            retry_network_errors=False,
                         )
                 try:
                     await interaction.delete_original_response()
-                except (discord.HTTPException, discord.RateLimited):
+                except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError):
                     pass
                 return
-            except (discord.Forbidden, discord.HTTPException, discord.RateLimited) as exc:
+            except (
+                discord.Forbidden,
+                discord.HTTPException,
+                discord.RateLimited,
+                aiohttp.ClientError,
+                TimeoutError,
+            ) as exc:
                 logger.warning(
                     "ガバガバ翻訳の Webhook 送信に失敗したため通常応答へフォールバックします: %s",
                     exc,

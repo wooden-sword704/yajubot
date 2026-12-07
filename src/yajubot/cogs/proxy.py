@@ -735,11 +735,20 @@ class ConfirmDeleteView(discord.ui.View):
             await interaction.edit_original_response(
                 content="メッセージはすでに削除されてるゾ。", view=None
             )
-        except (discord.Forbidden, discord.HTTPException):
-            await interaction.edit_original_response(
-                content="メッセージの削除ができなかっ...たぁ!（Bot の権限を確認してくれよな～頼むよ～）。",
-                view=None,
-            )
+        except (
+            discord.Forbidden,
+            discord.HTTPException,
+            discord.RateLimited,
+            aiohttp.ClientError,
+            TimeoutError,
+        ):
+            try:
+                await interaction.edit_original_response(
+                    content="メッセージの削除ができなかっ...たぁ!（Bot の権限を確認してくれよな～頼むよ～）。",
+                    view=None,
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                pass
         else:
             storage = getattr(interaction.client, "storage", None)
             if storage is not None:
@@ -1941,6 +1950,7 @@ class ProxyCog(commands.Cog):
                     sent_msg = await retry_on_ratelimit(
                         lambda: _send_via_webhook(webhook),
                         context="proxy.webhook_send",
+                        retry_network_errors=False,
                     )
                 except discord.NotFound:
                     _invalidate_proxy_webhook_cache(target_channel)
@@ -1948,6 +1958,7 @@ class ProxyCog(commands.Cog):
                     sent_msg = await retry_on_ratelimit(
                         lambda: _send_via_webhook(webhook),
                         context="proxy.webhook_send_retry",
+                        retry_network_errors=False,
                     )
 
                 self._user_cooldowns[interaction.user.id] = time.monotonic()

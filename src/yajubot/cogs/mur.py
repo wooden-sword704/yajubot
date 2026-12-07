@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -301,6 +302,7 @@ class MurCog(commands.Cog):
                             allowed_mentions=discord.AllowedMentions.none(),
                         ),
                         context="mur.webhook_send",
+                        retry_network_errors=False,
                     )
                 except discord.NotFound:
                     _MUR_WEBHOOK_CACHE.pop(webhook_channel.id, None)
@@ -313,13 +315,20 @@ class MurCog(commands.Cog):
                             allowed_mentions=discord.AllowedMentions.none(),
                         ),
                         context="mur.webhook_send_retry",
+                        retry_network_errors=False,
                     )
                 try:
                     await interaction.delete_original_response()
-                except (discord.HTTPException, discord.RateLimited):
+                except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError):
                     pass
                 return
-            except (discord.Forbidden, discord.HTTPException, discord.RateLimited) as exc:
+            except (
+                discord.Forbidden,
+                discord.HTTPException,
+                discord.RateLimited,
+                aiohttp.ClientError,
+                TimeoutError,
+            ) as exc:
                 logger.warning(
                     "MURはん Webhook 送信に失敗したため通常応答へフォールバックします: %s",
                     exc,

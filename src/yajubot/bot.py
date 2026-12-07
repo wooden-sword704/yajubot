@@ -10,6 +10,7 @@ import pkgutil
 from datetime import datetime, timezone
 from pathlib import Path
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -272,6 +273,23 @@ class YajuBot(commands.Bot):
                         "スラッシュコマンドの同期に失敗しました: %s"
                         "（DISCORD_GUILD_ID の値、および Bot が対象サーバーに"
                         " applications.commands スコープ付きで招待されているか確認してください）",
+                        exc,
+                    )
+                    return []
+                except (aiohttp.ClientError, TimeoutError) as exc:
+                    if attempt < max_attempts:
+                        delay = float(attempt)
+                        logger.warning(
+                            "コマンド同期で一時的な通信エラー (%.1f秒後に再試行 %d/%d): %s",
+                            delay,
+                            attempt,
+                            max_attempts - 1,
+                            exc,
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    logger.error(
+                        "スラッシュコマンドの同期が通信エラーにより失敗しました: %s",
                         exc,
                     )
                     return []

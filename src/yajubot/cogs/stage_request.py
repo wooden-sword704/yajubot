@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -90,6 +91,14 @@ class StageRejectTimeoutView(discord.ui.View):
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
         rv = self.request_view
+        if not is_user_allowed_in_guild(
+            interaction.user, rv.bot.storage, rv.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         if not can_moderate_stage(interaction.user, rv.bot, rv.guild_id):
             await interaction.response.send_message(
                 "承認・拒否はステージモデレーターまたは管理者のみ実行できるゾ。",
@@ -188,6 +197,17 @@ class StageRequestView(discord.ui.View):
             )
         return embed
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_user_allowed_in_guild(
+            interaction.user, self.bot.storage, self.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
     @discord.ui.button(label="承認", emoji="✅", style=discord.ButtonStyle.success)
     async def approve_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -253,14 +273,19 @@ class StageRequestView(discord.ui.View):
             except (discord.HTTPException, discord.RateLimited):
                 pass
             return
-        except (discord.HTTPException, discord.RateLimited) as exc:
+        except (
+            discord.HTTPException,
+            discord.RateLimited,
+            aiohttp.ClientError,
+            TimeoutError,
+        ) as exc:
             self._handled = False
             try:
                 await interaction.followup.send(
                     f"スピーカー招待の送信に失敗したゾ: {exc}",
                     ephemeral=True,
                 )
-            except (discord.HTTPException, discord.RateLimited):
+            except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError):
                 pass
             return
 
@@ -629,6 +654,21 @@ class StageRequestCog(commands.Cog):
             )
             return
 
+        member = guild.get_member(interaction.user.id)
+        if member is None and isinstance(interaction.user, discord.Member):
+            member = interaction.user
+        if (
+            member is None
+            or member.voice is None
+            or member.voice.channel is None
+            or member.voice.channel.id != channel.id
+        ):
+            await interaction.response.send_message(
+                "現在このステージチャンネルに接続していないため申請できないゾ。",
+                ephemeral=True,
+            )
+            return
+
         if self.is_pending(guild.id, interaction.user.id):
             await interaction.response.send_message(
                 "すでに承認待ちのスピーカーリクエストがあるゾ。対応されるまで待ってくれよな～",
@@ -645,7 +685,14 @@ class StageRequestCog(commands.Cog):
             )
             return
 
-        await interaction.response.defer(ephemeral=True)
+        # defer() 前に先行予約し、異クライアント同時送信による二重発行を防止する
+        self.add_pending(guild.id, interaction.user.id, None)
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except Exception:
+            if self._pending_requests.get((guild.id, interaction.user.id)) is None:
+                self.clear_pending(guild.id, interaction.user.id)
+            raise
         try:
             await self.send_speaker_request(
                 channel=channel,
@@ -654,7 +701,9 @@ class StageRequestCog(commands.Cog):
                 mention=mention,
                 reason=reason,
             )
-        except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
+        except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+            if self._pending_requests.get((guild.id, interaction.user.id)) is None:
+                self.clear_pending(guild.id, interaction.user.id)
             await interaction.followup.send(
                 "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
                 ephemeral=True,

@@ -811,6 +811,20 @@ class ShinkeiBoardView(discord.ui.View):
                 self.game.first_pick = None
                 self.game.second_pick = None
                 self.game.is_busy = False
+                self._rebuild_buttons()
+                self._render_seq += 1
+                if not self.game.is_aborted and not self.game.is_finished and self._board_message is not None:
+                    try:
+                        loop = asyncio.get_running_loop()
+                        loop.create_task(
+                            self._sync_board_message(
+                                interaction,
+                                self.build_embed("盤面を復旧したゾ。次のカードを選んでくれよな～"),
+                                target_seq=self._render_seq,
+                            )
+                        )
+                    except RuntimeError:
+                        pass
 
 
 class ShinkeiQuitConfirmView(discord.ui.View):
@@ -822,6 +836,18 @@ class ShinkeiQuitConfirmView(discord.ui.View):
         super().__init__(timeout=60)
         self.board_view = board_view
         self.board_message = board_message
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        storage = getattr(interaction.client, "storage", None)
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
 
     @discord.ui.button(label="閉廷/離脱", style=discord.ButtonStyle.danger)
     async def confirm_btn(

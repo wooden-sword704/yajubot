@@ -113,7 +113,12 @@ class OthelloBoardView(discord.ui.View):
         async with self.lock:
             if not self.game.is_finished and not self.game.is_aborted:
                 self.game.is_aborted = True
-                self.last_note = "時間切れのため対局を終了したゾ。"
+                if not self.is_practice:
+                    self.game.aborted_by = self.game.current_player_id
+                    self.last_note = f"{_format_player(self.game.current_player_id)} が時間切れのため対局を終了したゾ。"
+                else:
+                    self.last_note = "時間切れのため対局を終了したゾ。"
+                self._settle_bets_if_needed()
                 self._rebuild_controls()
                 png_bytes = await asyncio.to_thread(render_board_png, self.game)
                 embed, file = self.build_embed_and_file(png_bytes)
@@ -145,7 +150,9 @@ class OthelloBoardView(discord.ui.View):
                 self.last_note += "\nあなたに置ける場所がないため、AI の連続手番です。"
 
     def _settle_bets_if_needed(self) -> str:
-        if self._payout_done or self.bet <= 0 or self.is_practice:
+        if self._payout_done:
+            return getattr(self, "_payout_summary", "")
+        if self.bet <= 0 or self.is_practice:
             return ""
         self._payout_done = True
         total_pot = self.bet * 2
@@ -157,26 +164,31 @@ class OthelloBoardView(discord.ui.View):
                 else self.game.black_user_id
             )
             new_bal = self.bot.storage.add_tadocoin(self.guild_id, winner_id, total_pot)
-            return f"相手が投了したため <@{winner_id}> に **+{total_pot:,}** タドコイン（所持: {new_bal:,}）"
+            self._payout_summary = f"相手が投了・時間切れのため <@{winner_id}> に **+{total_pot:,}** タドコイン（所持: {new_bal:,}）"
+            return self._payout_summary
 
         if self.game.is_aborted:
             self.bot.storage.add_tadocoin(self.guild_id, self.game.black_user_id, self.bet)
             self.bot.storage.add_tadocoin(self.guild_id, self.game.white_user_id, self.bet)
-            return "タイムアウトのため双方に賭け金を返金したゾ。"
+            self._payout_summary = "中断のため双方に賭け金を返金したゾ。"
+            return self._payout_summary
 
         black_cnt, white_cnt = self.game.count_discs()
         if black_cnt > white_cnt:
             winner_id = self.game.black_user_id
             new_bal = self.bot.storage.add_tadocoin(self.guild_id, winner_id, total_pot)
-            return f"勝者 <@{winner_id}> に **+{total_pot:,}** タドコイン（所持: {new_bal:,}）"
+            self._payout_summary = f"勝者 <@{winner_id}> に **+{total_pot:,}** タドコイン（所持: {new_bal:,}）"
+            return self._payout_summary
         if white_cnt > black_cnt:
             winner_id = self.game.white_user_id
             new_bal = self.bot.storage.add_tadocoin(self.guild_id, winner_id, total_pot)
-            return f"勝者 <@{winner_id}> に **+{total_pot:,}** タドコイン（所持: {new_bal:,}）"
+            self._payout_summary = f"勝者 <@{winner_id}> に **+{total_pot:,}** タドコイン（所持: {new_bal:,}）"
+            return self._payout_summary
 
         self.bot.storage.add_tadocoin(self.guild_id, self.game.black_user_id, self.bet)
         self.bot.storage.add_tadocoin(self.guild_id, self.game.white_user_id, self.bet)
-        return f"引き分けのため双方に **{self.bet:,}** タドコインを返金したゾ。"
+        self._payout_summary = f"引き分けのため双方に **{self.bet:,}** タドコインを返金したゾ。"
+        return self._payout_summary
 
     def _rebuild_controls(self) -> None:
         self.clear_items()
@@ -343,6 +355,7 @@ class OthelloBoardView(discord.ui.View):
             self._rebuild_controls()
             ended = self.game.is_finished or self.game.is_aborted
             if ended:
+                self._settle_bets_if_needed()
                 self.stop()
 
             png_bytes = await asyncio.to_thread(render_board_png, self.game)
@@ -392,6 +405,7 @@ class OthelloBoardView(discord.ui.View):
             self.game.is_aborted = True
             self.game.aborted_by = interaction.user.id
             self.last_note = f"<@{interaction.user.id}> が投了したゾ。"
+            self._settle_bets_if_needed()
             self._rebuild_controls()
             self.stop()
             png_bytes = await asyncio.to_thread(render_board_png, self.game)
@@ -490,21 +504,34 @@ class OthelloLobbyView(discord.ui.View):
     async def join_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            return
         async with self.lock:
             self._lobby_message = interaction.message
             if self.is_closed:
-                await interaction.response.send_message(
-                    "このロビーはすでに終了しているゾ。", ephemeral=True
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "このロビーはすでに終了しているゾ。", ephemeral=True
+                    ),
+                    context="othello.lobby_closed",
                 )
                 return
             if interaction.user.id in self.players:
-                await interaction.response.send_message(
-                    "すでに参加しているゾ。", ephemeral=True
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "すでに参加しているゾ。", ephemeral=True
+                    ),
+                    context="othello.lobby_already",
                 )
                 return
             if len(self.players) >= 2:
-                await interaction.response.send_message(
-                    "すでに満員（2人）だゾ。", ephemeral=True
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "すでに満員（2人）だゾ。", ephemeral=True
+                    ),
+                    context="othello.lobby_full",
                 )
                 return
             if self.bet > 0:
@@ -512,17 +539,20 @@ class OthelloLobbyView(discord.ui.View):
                     self.guild_id, interaction.user.id, self.bet
                 )
                 if not ok:
-                    await interaction.response.send_message(
-                        f"タドコインが足りないゾ！（必要: **{self.bet:,}** / 所持: **{bal:,}**）",
-                        ephemeral=True,
+                    await safe_discord_call(
+                        lambda: interaction.followup.send(
+                            f"タドコインが足りないゾ！（必要: **{self.bet:,}** / 所持: **{bal:,}**）",
+                            ephemeral=True,
+                        ),
+                        context="othello.lobby_insufficient",
                     )
                     return
             self.players.append(interaction.user.id)
             try:
-                await interaction.response.edit_message(
+                await interaction.edit_original_response(
                     embed=self.build_embed(), view=self
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 if interaction.user.id in self.players:
                     self.players.remove(interaction.user.id)
                 if self.bet > 0:

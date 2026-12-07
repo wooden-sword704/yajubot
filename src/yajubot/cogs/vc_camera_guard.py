@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+import aiohttp
 import discord
 from discord.ext import commands
 
@@ -50,7 +51,7 @@ class VcCameraGuardCog(commands.Cog):
                 member.id,
             )
             return
-        except (discord.HTTPException, discord.RateLimited) as exc:
+        except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError) as exc:
             logger.warning("VC からの切断に失敗しました: %s", exc)
             return
 

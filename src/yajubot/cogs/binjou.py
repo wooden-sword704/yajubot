@@ -7,6 +7,7 @@ import logging
 import random
 import re
 import time
+import weakref
 from collections import deque
 from pathlib import Path
 
@@ -65,8 +66,19 @@ BINJOU_MESSAGES: tuple[str, ...] = (
 
 
 _BINJOU_WEBHOOK_CACHE: dict[int, discord.Webhook] = {}
+_BINJOU_WEBHOOK_LOCKS: weakref.WeakValueDictionary[int, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
 _BINJOU_AVATAR_BYTES: bytes | None = None
 _BINJOU_AVATAR_LOADED: bool = False
+
+
+def _get_binjou_webhook_lock(channel_id: int) -> asyncio.Lock:
+    lock = _BINJOU_WEBHOOK_LOCKS.get(channel_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _BINJOU_WEBHOOK_LOCKS[channel_id] = lock
+    return lock
 
 
 def _get_binjou_avatar_bytes() -> bytes | None:
@@ -78,16 +90,11 @@ def _get_binjou_avatar_bytes() -> bytes | None:
     return _BINJOU_AVATAR_BYTES
 
 
-async def _get_or_create_binjou_webhook(
+async def _fetch_or_create_binjou_webhook_unlocked(
     channel: discord.TextChannel,
     bot_user_id: int,
+    ch_id: object,
 ) -> discord.Webhook:
-    ch_id = getattr(channel, "id", None)
-    if isinstance(ch_id, int):
-        cached = _BINJOU_WEBHOOK_CACHE.get(ch_id)
-        if cached is not None and getattr(cached, "token", None) is not None:
-            return cached
-
     webhooks = await channel.webhooks()
     for wh in webhooks:
         if wh.user is not None and wh.user.id == bot_user_id and wh.name == BINJOU_WEBHOOK_NAME:
@@ -109,6 +116,25 @@ async def _get_or_create_binjou_webhook(
             _BINJOU_WEBHOOK_CACHE.clear()
         _BINJOU_WEBHOOK_CACHE[ch_id] = wh
     return wh
+
+
+async def _get_or_create_binjou_webhook(
+    channel: discord.TextChannel,
+    bot_user_id: int,
+) -> discord.Webhook:
+    ch_id = getattr(channel, "id", None)
+    if isinstance(ch_id, int):
+        cached = _BINJOU_WEBHOOK_CACHE.get(ch_id)
+        if cached is not None and getattr(cached, "token", None) is not None:
+            return cached
+        async with _get_binjou_webhook_lock(ch_id):
+            cached = _BINJOU_WEBHOOK_CACHE.get(ch_id)
+            if cached is not None and getattr(cached, "token", None) is not None:
+                return cached
+            return await _fetch_or_create_binjou_webhook_unlocked(
+                channel, bot_user_id, ch_id
+            )
+    return await _fetch_or_create_binjou_webhook_unlocked(channel, bot_user_id, ch_id)
 
 
 def _pick_normal_binjou_text() -> str:
