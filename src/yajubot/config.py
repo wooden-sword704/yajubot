@@ -26,6 +26,7 @@ class BotConfig:
     token: str = field(repr=False)
     guild_id: int | None = None
     log_level: str = "INFO"
+    tatsu_api_key: str | None = field(default=None, repr=False)
 
 
 def _parse_guild_id(raw_value: str | None) -> int | None:
@@ -89,9 +90,11 @@ def load_config(
 
     guild_id = _parse_guild_id(source.get("DISCORD_GUILD_ID"))
     log_level = _parse_log_level(source.get("LOG_LEVEL"))
+    raw_tatsu_key = (source.get("TATSU_API_KEY") or "").strip() or None
 
     return BotConfig(
         token=raw_token,
         guild_id=guild_id,
         log_level=log_level,
+        tatsu_api_key=raw_tatsu_key,
     )

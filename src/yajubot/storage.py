@@ -169,6 +169,7 @@ class GuildSettings:
     binjou_channels_inverted: bool = False
     tadocoin_excluded_channels_inverted: bool = False
     allow_general_users: bool = True
+    tatsu_migration_enabled: bool = True
 
 
 def is_guild_bot_admin(
@@ -454,6 +455,23 @@ class ProxyStorage:
                 cur.execute(
                     "ALTER TABLE guild_settings ADD COLUMN allow_general_users INTEGER NOT NULL DEFAULT 1;"
                 )
+            if "tatsu_migration_enabled" not in cols:
+                cur.execute(
+                    "ALTER TABLE guild_settings ADD COLUMN tatsu_migration_enabled INTEGER NOT NULL DEFAULT 1;"
+                )
+
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS tatsu_migrations (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    tatsu_points INTEGER NOT NULL,
+                    tadocoin_granted INTEGER NOT NULL,
+                    migrated_at TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+                """
+            )
 
             cur.execute(
                 """
@@ -851,7 +869,7 @@ class ProxyStorage:
         if cached is not None:
             return cached
         row = self._conn.execute(
-            "SELECT proxy_role_ids, admin_role_ids, log_channel_id, binjou_channel_ids, binjou_probability, stage_mod_role_ids, self_assignable_role_ids, tadocoin_excluded_channel_ids, binjou_channels_inverted, tadocoin_excluded_channels_inverted, allow_general_users FROM guild_settings WHERE guild_id = ?",
+            "SELECT proxy_role_ids, admin_role_ids, log_channel_id, binjou_channel_ids, binjou_probability, stage_mod_role_ids, self_assignable_role_ids, tadocoin_excluded_channel_ids, binjou_channels_inverted, tadocoin_excluded_channels_inverted, allow_general_users, tatsu_migration_enabled FROM guild_settings WHERE guild_id = ?",
             (guild_id,),
         ).fetchone()
         if row is None:
@@ -908,6 +926,7 @@ class ProxyStorage:
                 row["tadocoin_excluded_channels_inverted"]
             ),
             allow_general_users=bool(row["allow_general_users"]),
+            tatsu_migration_enabled=bool(row["tatsu_migration_enabled"]),
         )
         if len(self._guild_settings_cache) >= 2000:
             self._guild_settings_cache.clear()
@@ -949,6 +968,100 @@ class ProxyStorage:
                 )
             self._invalidate_guild_settings_locked(guild_id)
             return self._get_guild_settings_locked(guild_id)
+
+    def set_tatsu_migration_enabled(
+        self, guild_id: int, enabled: bool
+    ) -> GuildSettings:
+        val = 1 if enabled else 0
+        with self._lock:
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, tatsu_migration_enabled)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET tatsu_migration_enabled = excluded.tatsu_migration_enabled
+                    """,
+                    (guild_id, val),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
+
+    def has_tatsu_migrated(self, guild_id: int, user_id: int) -> bool:
+        """ユーザーが既に Tatsu ポイント移行を実行済みか返す。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM tatsu_migrations WHERE guild_id = ? AND user_id = ? LIMIT 1",
+                (guild_id, user_id),
+            ).fetchone()
+        return row is not None
+
+    def get_tatsu_migration(
+        self, guild_id: int, user_id: int
+    ) -> tuple[int, int, str] | None:
+        """ユーザーの Tatsu ポイント移行履歴 (tatsu_points, tadocoin_granted, migrated_at) を返す。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT tatsu_points, tadocoin_granted, migrated_at FROM tatsu_migrations WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            ).fetchone()
+        if row is None:
+            return None
+        return (
+            int(row["tatsu_points"]),
+            int(row["tadocoin_granted"]),
+            str(row["migrated_at"]),
+        )
+
+    def try_complete_tatsu_migration(
+        self,
+        guild_id: int,
+        user_id: int,
+        tatsu_points: int,
+        *,
+        multiplier: int = 15,
+    ) -> tuple[bool, int, int]:
+        """未移行であれば移行履歴の記録とタドコイン加算を原子的に実行する。
+
+        Returns:
+            (success, granted_tadocoin, new_balance)
+        """
+        pts = int(tatsu_points)
+        if pts <= 0 or multiplier <= 0:
+            return (False, 0, self.get_tadocoin_balance(guild_id, user_id))
+        granted = pts * int(multiplier)
+        now_str = _now_jst_str()
+        with self._lock:
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO tatsu_migrations
+                        (guild_id, user_id, tatsu_points, tadocoin_granted, migrated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (guild_id, user_id, pts, granted, now_str),
+                )
+                if (cur.rowcount or 0) == 0:
+                    row_bal = self._conn.execute(
+                        "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                        (guild_id, user_id),
+                    ).fetchone()
+                    current_bal = int(row_bal["balance"]) if row_bal is not None else 0
+                    return (False, 0, current_bal)
+
+                self._conn.execute(
+                    """
+                    INSERT INTO tadocoin_balances (guild_id, user_id, balance)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = balance + excluded.balance
+                    """,
+                    (guild_id, user_id, granted),
+                )
+                row_bal = self._conn.execute(
+                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                new_bal = int(row_bal["balance"]) if row_bal is not None else granted
+        return (True, granted, new_bal)
 
     def set_proxy_roles(self, guild_id: int, role_ids: list[int]) -> GuildSettings:
         serialized = json.dumps(sorted(set(int(r) for r in role_ids)))

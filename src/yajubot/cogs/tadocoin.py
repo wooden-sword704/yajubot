@@ -7,6 +7,7 @@ import hashlib
 import logging
 import random
 import time
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -36,6 +37,158 @@ CHAT_REWARD_COOLDOWN_SECONDS = 15.0
 SLOT_COOLDOWN_SECONDS = 10.0
 SLOT_MIN_BET = 500
 SUB_ROLE_BILLING_SECONDS = 7 * 24 * 60 * 60
+TATSU_API_BASE = "https://api.tatsu.gg/v1"
+TATSU_MIGRATE_MULTIPLIER = 15
+
+_TATSU_MIGRATE_LOCKS: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _get_tatsu_migrate_lock(guild_id: int, user_id: int) -> asyncio.Lock:
+    key = (guild_id, user_id)
+    lock = _TATSU_MIGRATE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _TATSU_MIGRATE_LOCKS[key] = lock
+    return lock
+
+
+class TatsuApiError(Exception):
+    """Tatsu API 呼び出し時のエラー。"""
+
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+async def fetch_tatsu_guild_points(
+    api_key: str,
+    guild_id: int,
+    user_id: int,
+    *,
+    session: aiohttp.ClientSession | None = None,
+) -> int:
+    """Tatsu API v1 から指定サーバー・ユーザーのサーバーポイントを取得する。"""
+    url = f"{TATSU_API_BASE}/guilds/{guild_id}/members/{user_id}/points"
+    headers = {"Authorization": api_key}
+    timeout = aiohttp.ClientTimeout(total=10)
+    own_session = session is None
+    client = session or aiohttp.ClientSession(timeout=timeout)
+    try:
+        async with client.get(url, headers=headers) as resp:
+            if resp.status == 404:
+                return 0
+            if resp.status == 429:
+                raise TatsuApiError(
+                    "Tatsu API が混雑しているゾ（レート制限）。少し待ってからやり直してくれよな～",
+                    status_code=429,
+                )
+            if resp.status in (401, 403):
+                logger.warning(
+                    "Tatsu API 認証/権限エラー (status=%d, guild=%d)",
+                    resp.status,
+                    guild_id,
+                )
+                raise TatsuApiError(
+                    "Tatsu API キーまたはサーバー権限の設定に問題があるゾ。管理者に連絡してくれよな～",
+                    status_code=resp.status,
+                )
+            if resp.status != 200:
+                logger.warning(
+                    "Tatsu API 取得エラー (status=%d, guild=%d, user=%d)",
+                    resp.status,
+                    guild_id,
+                    user_id,
+                )
+                raise TatsuApiError(
+                    "Tatsu API からのポイント取得に失敗したゾ。時間をおいて再度試してくれよな～",
+                    status_code=resp.status,
+                )
+            data = await resp.json(content_type=None)
+    except TatsuApiError:
+        raise
+    except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+        logger.warning("Tatsu API 通信エラー (GET points): %s", exc)
+        raise TatsuApiError(
+            "Tatsu API との通信に失敗したゾ。時間をおいて再度試してくれよな～"
+        ) from exc
+    finally:
+        if own_session:
+            await client.close()
+
+    if not isinstance(data, dict):
+        raise TatsuApiError("Tatsu API の応答形式が不正だゾ。")
+    raw_points = data.get("points", 0)
+    if isinstance(raw_points, bool) or not isinstance(raw_points, (int, float)):
+        raise TatsuApiError("Tatsu API のポイント値が不正だゾ。")
+    return max(0, int(raw_points))
+
+
+async def deduct_tatsu_guild_points(
+    api_key: str,
+    guild_id: int,
+    user_id: int,
+    amount: int,
+    *,
+    session: aiohttp.ClientSession | None = None,
+) -> int:
+    """Tatsu API v1 で指定サーバー・ユーザーのサーバーポイントを減算する（action=1）。"""
+    if amount <= 0:
+        return 0
+    url = f"{TATSU_API_BASE}/guilds/{guild_id}/members/{user_id}/points"
+    headers = {
+        "Authorization": api_key,
+        "Content-Type": "application/json",
+    }
+    payload = {"action": 1, "amount": int(amount)}
+    timeout = aiohttp.ClientTimeout(total=10)
+    own_session = session is None
+    client = session or aiohttp.ClientSession(timeout=timeout)
+    try:
+        async with client.patch(url, headers=headers, json=payload) as resp:
+            if resp.status == 429:
+                raise TatsuApiError(
+                    "Tatsu API が混雑しているゾ（レート制限）。少し待ってからやり直してくれよな～",
+                    status_code=429,
+                )
+            if resp.status in (401, 403):
+                logger.warning(
+                    "Tatsu API 減算権限エラー (status=%d, guild=%d)",
+                    resp.status,
+                    guild_id,
+                )
+                raise TatsuApiError(
+                    "Tatsu 側のポイント減算権限がないため移行を中止したゾ。管理者に連絡してくれよな～",
+                    status_code=resp.status,
+                )
+            if resp.status != 200:
+                logger.warning(
+                    "Tatsu API 減算エラー (status=%d, guild=%d, user=%d)",
+                    resp.status,
+                    guild_id,
+                    user_id,
+                )
+                raise TatsuApiError(
+                    "Tatsu 側のポイント減算に失敗したため移行を中止したゾ。時間をおいて再度試してくれよな～",
+                    status_code=resp.status,
+                )
+            data = await resp.json(content_type=None)
+    except TatsuApiError:
+        raise
+    except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+        logger.warning("Tatsu API 通信エラー (PATCH points): %s", exc)
+        raise TatsuApiError(
+            "Tatsu API との通信に失敗したため移行を中止したゾ。時間をおいて再度試してくれよな～"
+        ) from exc
+    finally:
+        if own_session:
+            await client.close()
+
+    if isinstance(data, dict) and isinstance(data.get("points"), int):
+        return max(0, int(data["points"]))
+    return 0
 
 FALLBACK_SLOT_EMOJIS: tuple[str, ...] = ("🍒", "🍋", "🍇", "🔔", "💎")
 SLOT_SYMBOL_COUNT = 5
@@ -742,6 +895,91 @@ class TadocoinCog(commands.Cog):
         )
         view = LeaderboardView(self.bot, guild, current_category=category)
         await interaction.response.send_message(embed=embed, view=view)
+
+    @app_commands.command(
+        name="tatsu_migrate",
+        description="自分の Tatsu サーバーポイントをタドコイン（×15）へ移行するゾ（1人1回限り）",
+    )
+    @app_commands.guild_only()
+    async def tatsu_migrate(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
+            )
+            return
+        if not is_user_allowed_in_guild(interaction.user, self.bot.storage, guild.id):
+            await interaction.response.send_message(
+                "現在このサーバーでは一般ユーザーによる機能使用が制限されているゾ。",
+                ephemeral=True,
+            )
+            return
+        settings = self.bot.storage.get_guild_settings(guild.id)
+        if not settings.tatsu_migration_enabled:
+            await interaction.response.send_message(
+                "現在、このサーバーでは Tatsu ポイント移行の受付が停止中だゾ。",
+                ephemeral=True,
+            )
+            return
+        api_key = self.bot.config.tatsu_api_key
+        if not api_key:
+            await interaction.response.send_message(
+                "Tatsu API キーが設定されていないため、現在この機能は利用できないゾ。",
+                ephemeral=True,
+            )
+            return
+
+        existing = self.bot.storage.get_tatsu_migration(guild.id, interaction.user.id)
+        if existing is not None:
+            pts, granted, migrated_at = existing
+            await interaction.response.send_message(
+                f"すでに Tatsu ポイント移行を実行済みだゾ（1人1回まで）。\n"
+                f"• 移行ポイント: **{pts:,}** pt → **{granted:,}** タドコイン（{migrated_at}）",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        try:
+            points = await fetch_tatsu_guild_points(
+                api_key, guild.id, interaction.user.id
+            )
+        except TatsuApiError as exc:
+            await interaction.followup.send(exc.message, ephemeral=True)
+            return
+
+        if points <= 0:
+            await interaction.followup.send(
+                "移行可能な Tatsu サーバーポイントがないゾ（現在 **0** pt）。\n"
+                "※ 1回限りの実行権は消費されていないゾ。",
+                ephemeral=True,
+            )
+            return
+
+        preview_granted = points * TATSU_MIGRATE_MULTIPLIER
+        embed = discord.Embed(
+            title="🔄 Tatsu サーバーポイント → タドコイン移行確認",
+            description=(
+                "自分自身の Tatsu サーバーポイントをタドコインへ移行するゾ。\n"
+                "⚠️ **注意事項**:\n"
+                "• 実行は **1人1回限り** です（取り消し不可）\n"
+                "• 移行実行時、Tatsu 側のサーバーポイントから移行分が **減算（0化）** されます\n"
+                "• 確定時の最新残高に対して **15倍** のタドコインが付与されます"
+            ),
+            color=discord.Color.gold(),
+        )
+        embed.add_field(
+            name="現在の Tatsu サーバーポイント",
+            value=f"**{points:,}** pt",
+            inline=True,
+        )
+        embed.add_field(
+            name="付与予定タドコイン（×15）",
+            value=f"**{preview_granted:,}** <:tadocoin:1575197619569958942>",
+            inline=True,
+        )
+        view = TatsuMigrateConfirmView(self.bot, guild.id, interaction.user.id)
+        await interaction.followup.send(embed=embed, view=view, ephemeral=True)
 
     async def cog_load(self) -> None:
         if not self.sub_billing_loop.is_running():
@@ -1528,6 +1766,174 @@ class SubRoleView(discord.ui.View):
                 next_view.stop()
             else:
                 self.stop()
+
+
+class TatsuMigrateConfirmView(discord.ui.View):
+    """Tatsu サーバーポイント移行の確認 View（本人限定・1回限り）。"""
+
+    def __init__(self, bot: YajuBot, guild_id: int, user_id: int) -> None:
+        super().__init__(timeout=120)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.user_id = user_id
+
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item,
+    ) -> None:
+        if isinstance(error, discord.NotFound) and getattr(error, "code", None) == 10062:
+            return
+        logger.exception("TatsuMigrateConfirmView でエラーが発生しました。", exc_info=error)
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(
+                    "移行処理中にエラーが発生したゾ。", ephemeral=True
+                )
+            else:
+                await interaction.response.send_message(
+                    "移行処理中にエラーが発生したゾ。", ephemeral=True
+                )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+            pass
+
+    @discord.ui.button(
+        label="✅ 移行を実行する", style=discord.ButtonStyle.success, row=0
+    )
+    async def confirm_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        guild = interaction.guild
+        if (
+            guild is None
+            or guild.id != self.guild_id
+            or not isinstance(interaction.user, discord.Member)
+            or interaction.user.id != self.user_id
+        ):
+            await interaction.response.send_message(
+                "このパネルは操作できないゾ。", ephemeral=True
+            )
+            return
+
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            return
+
+        async with _get_tatsu_migrate_lock(guild.id, self.user_id):
+            if not is_user_allowed_in_guild(interaction.user, self.bot.storage, guild.id):
+                await interaction.followup.send(
+                    "現在このサーバーでは一般ユーザーによる機能使用が制限されているゾ。",
+                    ephemeral=True,
+                )
+                return
+            settings = self.bot.storage.get_guild_settings(guild.id)
+            if not settings.tatsu_migration_enabled:
+                self.stop()
+                await interaction.edit_original_response(
+                    content="現在、このサーバーでは Tatsu ポイント移行の受付が停止中だゾ。",
+                    embed=None,
+                    view=None,
+                )
+                return
+            api_key = self.bot.config.tatsu_api_key
+            if not api_key:
+                self.stop()
+                await interaction.edit_original_response(
+                    content="Tatsu API キーが設定されていないため移行できないゾ。",
+                    embed=None,
+                    view=None,
+                )
+                return
+
+            if self.bot.storage.has_tatsu_migrated(guild.id, self.user_id):
+                self.stop()
+                await interaction.edit_original_response(
+                    content="すでに Tatsu ポイント移行を実行済みだゾ（1人1回まで）。",
+                    embed=None,
+                    view=None,
+                )
+                return
+
+            try:
+                latest_points = await fetch_tatsu_guild_points(
+                    api_key, guild.id, self.user_id
+                )
+            except TatsuApiError as exc:
+                await interaction.followup.send(exc.message, ephemeral=True)
+                return
+
+            if latest_points <= 0:
+                self.stop()
+                await interaction.edit_original_response(
+                    content="移行可能な Tatsu サーバーポイントが 0 pt のため中止したゾ（実行権は消費されていないゾ）。",
+                    embed=None,
+                    view=None,
+                )
+                return
+
+            try:
+                await deduct_tatsu_guild_points(
+                    api_key, guild.id, self.user_id, latest_points
+                )
+            except TatsuApiError as exc:
+                await interaction.followup.send(exc.message, ephemeral=True)
+                return
+
+            ok, granted, new_bal = self.bot.storage.try_complete_tatsu_migration(
+                guild.id,
+                self.user_id,
+                latest_points,
+                multiplier=TATSU_MIGRATE_MULTIPLIER,
+            )
+            self.stop()
+            if not ok:
+                await interaction.edit_original_response(
+                    content="すでに移行済みのため処理を中断したゾ。",
+                    embed=None,
+                    view=None,
+                )
+                return
+
+            done_embed = discord.Embed(
+                title="✅ Tatsu サーバーポイント移行完了",
+                description=(
+                    f"Tatsu サーバーポイント **{latest_points:,}** pt を減算し、\n"
+                    f"**{granted:,}** <:tadocoin:1575197619569958942> を付与したゾ！"
+                ),
+                color=discord.Color.green(),
+            )
+            done_embed.add_field(
+                name="現在のタドコイン残高",
+                value=f"**{new_bal:,}** <:tadocoin:1575197619569958942>",
+                inline=False,
+            )
+            try:
+                await interaction.edit_original_response(
+                    embed=done_embed,
+                    view=None,
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                pass
+
+    @discord.ui.button(
+        label="キャンセル", style=discord.ButtonStyle.secondary, row=0
+    )
+    async def cancel_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "他のユーザーのパネルは操作できないゾ。", ephemeral=True
+            )
+            return
+        self.stop()
+        await interaction.response.edit_message(
+            content="Tatsu ポイント移行をキャンセルしたゾ（実行権は消費されていないゾ）。",
+            embed=None,
+            view=None,
+        )
 
 
 async def setup(bot: YajuBot) -> None:

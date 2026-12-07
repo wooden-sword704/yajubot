@@ -171,6 +171,16 @@ def build_settings_embed(settings: GuildSettings) -> discord.Embed:
         value=general_state,
         inline=False,
     )
+    tatsu_state = (
+        "🟢 受付中（/tatsu_migrate 有効）"
+        if settings.tatsu_migration_enabled
+        else "🔴 停止中（/tatsu_migrate 無効）"
+    )
+    embed.add_field(
+        name="Tatsu ポイント移行受付",
+        value=tatsu_state,
+        inline=False,
+    )
     return embed
 
 
@@ -1960,6 +1970,8 @@ class AdminPanelView(_AdminBaseView):
         settings = self.bot.storage.get_guild_settings(guild_id)
         self._displayed_allow_general = settings.allow_general_users
         self._sync_toggle_button(settings.allow_general_users)
+        self._displayed_tatsu_migration = settings.tatsu_migration_enabled
+        self._sync_tatsu_toggle_button(settings.tatsu_migration_enabled)
 
     def _sync_toggle_button(self, allow_general_users: bool) -> None:
         self._displayed_allow_general = allow_general_users
@@ -1969,6 +1981,15 @@ class AdminPanelView(_AdminBaseView):
         else:
             self.toggle_general_users.label = "一般ユーザー使用: 拒否（クリックで許可）"
             self.toggle_general_users.style = discord.ButtonStyle.danger
+
+    def _sync_tatsu_toggle_button(self, enabled: bool) -> None:
+        self._displayed_tatsu_migration = enabled
+        if enabled:
+            self.toggle_tatsu_migration.label = "Tatsu移行: 受付中（クリックで停止）"
+            self.toggle_tatsu_migration.style = discord.ButtonStyle.success
+        else:
+            self.toggle_tatsu_migration.label = "Tatsu移行: 停止中（クリックで再開）"
+            self.toggle_tatsu_migration.style = discord.ButtonStyle.danger
 
     @discord.ui.button(
         label="一般ユーザー使用: 許可（クリックで制限）",
@@ -1987,6 +2008,27 @@ class AdminPanelView(_AdminBaseView):
             self.guild_id, target_allow
         )
         self._sync_toggle_button(updated.allow_general_users)
+        await interaction.response.edit_message(
+            embed=build_settings_embed(updated),
+            view=self,
+        )
+
+    @discord.ui.button(
+        label="Tatsu移行: 受付中（クリックで停止）",
+        style=discord.ButtonStyle.success,
+        row=1,
+    )
+    async def toggle_tatsu_migration(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        target_enabled = not self._displayed_tatsu_migration
+        updated = self.bot.storage.set_tatsu_migration_enabled(
+            self.guild_id, target_enabled
+        )
+        self._sync_tatsu_toggle_button(updated.tatsu_migration_enabled)
         await interaction.response.edit_message(
             embed=build_settings_embed(updated),
             view=self,
