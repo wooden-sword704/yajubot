@@ -79,6 +79,7 @@ def _make_guild_and_member(
     guild.me = SimpleNamespace(top_role=bot_top)
     guild.get_role.side_effect = lambda rid: roles_map.get(rid)
     guild.get_member.side_effect = lambda uid: member if uid == user_id else None
+    guild.fetch_member = AsyncMock(return_value=member)
     return guild, member
 
 
@@ -213,7 +214,9 @@ class UnifiedRoleAndOneTimeTest(unittest.IsolatedAsyncioTestCase):
             inter_modal.user = owner
             inter_modal.guild = guild
             inter_modal.response = MagicMock()
+            inter_modal.response.defer = AsyncMock()
             inter_modal.response.edit_message = AsyncMock()
+            inter_modal.edit_original_response = AsyncMock()
             await modal.on_submit(inter_modal)
             self.assertEqual(
                 bot.storage.get_self_role_purchase_prices(guild_id), {10: 1500}
@@ -240,7 +243,9 @@ class UnifiedRoleAndOneTimeTest(unittest.IsolatedAsyncioTestCase):
             inter_zero.user = owner
             inter_zero.guild = guild
             inter_zero.response = MagicMock()
+            inter_zero.response.defer = AsyncMock()
             inter_zero.response.edit_message = AsyncMock()
+            inter_zero.edit_original_response = AsyncMock()
             await modal_zero.on_submit(inter_zero)
             self.assertEqual(bot.storage.get_self_role_purchase_prices(guild_id), {})
         finally:
