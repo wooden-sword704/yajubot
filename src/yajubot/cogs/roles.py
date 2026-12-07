@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 import weakref
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 import aiohttp
@@ -14,9 +14,7 @@ from discord.ext import commands
 
 from yajubot.bot import YajuBot
 from yajubot.ratelimit import safe_discord_call
-from yajubot.storage import ProxyStorage, is_user_allowed_in_guild
-
-logger = logging.getLogger(__name__)
+from yajubot.storage import ProxyStorage
 
 _ROLE_USER_LOCKS: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = (
     weakref.WeakValueDictionary()
@@ -114,22 +112,19 @@ def resolve_user_eligible_roles(
     対象は「管理者が許可したロール」かつ「ユーザーが現在所持または過去に所持していたロール」のみ。
     """
     settings = storage.get_guild_settings(guild.id)
-    privileged_role_ids = (
-        set(settings.admin_role_ids)
-        | set(settings.stage_mod_role_ids)
-        | set(settings.proxy_role_ids)
-    )
     valid_roles: dict[int, discord.Role] = {}
     for rid in settings.self_assignable_role_ids:
-        if rid in privileged_role_ids:
-            continue
         role = guild.get_role(rid)
         if role is not None and not inspect_self_role(role).is_blocked:
             valid_roles[rid] = role
 
     current_member_role_ids = {r.id for r in member.roles}
     recorded_ids = storage.get_user_toggleable_roles(guild.id, member.id)
-    eligible_ids = set(valid_roles.keys()) & (current_member_role_ids | recorded_ids)
+    purchased_ids = storage.get_user_purchased_roles(guild.id, member.id)
+    sub_plan_ids = set(storage.get_sub_role_plans(guild.id).keys())
+    eligible_ids = (
+        set(valid_roles.keys()) & (current_member_role_ids | recorded_ids | purchased_ids)
+    ) - (sub_plan_ids - purchased_ids)
 
     eligible_roles = sorted(
         (valid_roles[rid] for rid in eligible_ids),
@@ -137,6 +132,33 @@ def resolve_user_eligible_roles(
         reverse=True,
     )
     return eligible_roles, current_member_role_ids
+
+
+def resolve_one_time_shop_roles(
+    storage: ProxyStorage,
+    guild: discord.Guild,
+    member: discord.Member,
+) -> list[tuple[discord.Role, int, bool]]:
+    """買い切り購入可能なロール一覧 (role, price, is_owned) を返す。"""
+    settings = storage.get_guild_settings(guild.id)
+    prices = storage.get_self_role_purchase_prices(guild.id)
+    current_member_role_ids = {r.id for r in member.roles}
+    recorded_ids = storage.get_user_toggleable_roles(guild.id, member.id)
+    purchased_ids = storage.get_user_purchased_roles(guild.id, member.id)
+    owned_ids = current_member_role_ids | recorded_ids | purchased_ids
+
+    items: list[tuple[discord.Role, int, bool]] = []
+    for rid in settings.self_assignable_role_ids:
+        price = prices.get(rid, 0)
+        if price <= 0:
+            continue
+        role = guild.get_role(rid)
+        if role is None or inspect_self_role(role).is_blocked:
+            continue
+        items.append((role, price, rid in owned_ids))
+
+    items.sort(key=lambda item: item[0].position, reverse=True)
+    return items
 
 
 def build_user_role_panel_embed(
@@ -189,11 +211,14 @@ class SelfRoleToggleView(discord.ui.View):
         user_id: int,
         eligible_roles: list[discord.Role],
         current_role_ids: set[int],
+        *,
+        on_back: Callable[[discord.Interaction], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(timeout=180)
         self.bot = bot
         self.guild_id = guild_id
         self.user_id = user_id
+        self.on_back = on_back
 
         displayable = eligible_roles[: self.MAX_SELECTS * self.CHUNK_SIZE]
         total_chunks = max(
@@ -227,26 +252,24 @@ class SelfRoleToggleView(discord.ui.View):
             select.callback = self._make_select_callback(chunk_role_ids)
             self.add_item(select)
 
-    async def on_error(
-        self,
-        interaction: discord.Interaction,
-        error: Exception,
-        item: discord.ui.Item,
-    ) -> None:
-        if isinstance(error, discord.NotFound) and getattr(error, "code", None) == 10062:
+        if on_back is not None:
+            back_btn = discord.ui.Button(
+                label="◀ メニューに戻る",
+                style=discord.ButtonStyle.secondary,
+                row=4,
+            )
+            back_btn.callback = self._on_back_click
+            self.add_item(back_btn)
+
+    async def _on_back_click(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "他のユーザーのパネルは操作できないゾ。", ephemeral=True
+            )
             return
-        logger.exception("SelfRoleToggleView でエラーが発生しました。", exc_info=error)
-        try:
-            if interaction.response.is_done():
-                await interaction.followup.send(
-                    "ロールの更新中にエラーが発生したゾ。", ephemeral=True
-                )
-            else:
-                await interaction.response.send_message(
-                    "ロールの更新中にエラーが発生したゾ。", ephemeral=True
-                )
-        except (discord.NotFound, discord.HTTPException, discord.RateLimited):
-            pass
+        if self.on_back is not None:
+            self.stop()
+            await self.on_back(interaction)
 
     def _make_select_callback(self, chunk_role_ids: set[int]):
         async def _callback(interaction: discord.Interaction) -> None:
@@ -268,34 +291,12 @@ class SelfRoleToggleView(discord.ui.View):
                 "他のユーザーのパネルは操作できないゾ。", ephemeral=True
             )
             return
-        if not is_user_allowed_in_guild(interaction.user, self.bot.storage, guild.id):
-            await interaction.response.send_message(
-                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
-                ephemeral=True,
-            )
-            return
 
         await interaction.response.defer()
         values = list(interaction.data.get("values", [])) if interaction.data else []
 
         async with _get_role_user_lock(guild.id, interaction.user.id):
-            # 異クライアント同時操作時にロック待ちで古いスナップショットを使わないよう最新メンバーを取得
-            member: discord.Member = interaction.user
-            if hasattr(guild, "fetch_member"):
-                try:
-                    fetched = await guild.fetch_member(interaction.user.id)
-                    if isinstance(fetched, discord.Member):
-                        member = fetched
-                except (
-                    discord.NotFound,
-                    discord.Forbidden,
-                    discord.HTTPException,
-                    discord.RateLimited,
-                    aiohttp.ClientError,
-                    TimeoutError,
-                    TypeError,
-                ):
-                    pass
+            member = guild.get_member(interaction.user.id) or interaction.user
             eligible_roles, current_role_ids = resolve_user_eligible_roles(
                 self.bot.storage, guild, member
             )
@@ -328,39 +329,22 @@ class SelfRoleToggleView(discord.ui.View):
                 if to_add:
                     await member.add_roles(*to_add, reason="/role によるロール付与")
                     added_roles = to_add
-                    await asyncio.to_thread(
-                        self.bot.storage.remove_user_toggleable_roles,
-                        guild.id,
-                        member.id,
-                        [r.id for r in added_roles],
+                    self.bot.storage.remove_user_toggleable_roles(
+                        guild.id, member.id, [r.id for r in added_roles]
                     )
                     notes.append("付与: " + " ".join(r.mention for r in added_roles))
                 if to_remove:
-                    # 通信断による永久喪失を防ぐため、解除前に履歴を先行記録し確定失敗(Forbidden)時のみ戻す
-                    remove_ids = [r.id for r in to_remove]
-                    await asyncio.to_thread(
-                        self.bot.storage.record_user_toggleable_roles,
-                        guild.id,
-                        member.id,
-                        remove_ids,
-                    )
-                    try:
-                        await member.remove_roles(*to_remove, reason="/role によるロール解除")
-                    except discord.Forbidden:
-                        await asyncio.to_thread(
-                            self.bot.storage.remove_user_toggleable_roles,
-                            guild.id,
-                            member.id,
-                            remove_ids,
-                        )
-                        raise
+                    await member.remove_roles(*to_remove, reason="/role によるロール解除")
                     removed_roles = to_remove
+                    self.bot.storage.record_user_toggleable_roles(
+                        guild.id, member.id, [r.id for r in removed_roles]
+                    )
                     notes.append("解除: " + " ".join(r.mention for r in removed_roles))
                 if not to_add and not to_remove:
                     notes.append("変更はなかったゾ。")
             except discord.Forbidden:
                 error_msg = "Bot の権限不足、またはロール順位が Bot より高いため変更できなかったゾ。"
-            except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+            except discord.HTTPException:
                 error_msg = "ロールの更新中にエラーが発生したゾ。時間をおいて再度試してくれよな～"
 
             updated_role_ids = (
@@ -374,6 +358,7 @@ class SelfRoleToggleView(discord.ui.View):
                 member.id,
                 eligible_roles,
                 updated_role_ids,
+                on_back=self.on_back,
             )
             try:
                 await interaction.edit_original_response(
@@ -394,16 +379,571 @@ class SelfRoleToggleView(discord.ui.View):
                     pass
 
 
+def build_one_time_shop_embed(
+    shop_items: list[tuple[discord.Role, int, bool]],
+    balance: int,
+    *,
+    status_note: str | None = None,
+) -> discord.Embed:
+    """買い切りロール購入画面の Embed を生成する。"""
+    embed = discord.Embed(
+        title="🛒 買い切りロール購入",
+        description=(
+            "タドコインでロールを買い切り購入できるゾ。\n"
+            "一度購入したロールは、以後「🏷️ ロール付け外し」からいつでも無料で付け外しできるゾ！"
+        ),
+        color=discord.Color.green(),
+    )
+    embed.add_field(
+        name="現在の所持タドコイン",
+        value=f"**{balance:,}** <:tadocoin:1575197619569958942>",
+        inline=False,
+    )
+    lines: list[str] = []
+    used_len = 0
+    for role, price, is_owned in shop_items:
+        if is_owned:
+            line = f"✅ {role.mention} — 購入済み／所持済み（無料で付け外し可）"
+        else:
+            line = f"🛒 {role.mention} — **{price:,}** タドコイン"
+        next_len = used_len + len(line) + (1 if lines else 0)
+        if next_len > 950:
+            lines.append(f"ほか {len(shop_items) - len(lines)} 件")
+            break
+        lines.append(line)
+        used_len = next_len
+    embed.add_field(
+        name="買い切り対象ロール一覧",
+        value="\n".join(lines) if lines else "現在、購入可能な買い切りロールはないゾ。",
+        inline=False,
+    )
+    if status_note:
+        note_val = status_note if len(status_note) <= 1024 else status_note[:1021] + "..."
+        embed.add_field(name="処理結果", value=note_val, inline=False)
+    return embed
+
+
+class OneTimeRoleShopView(discord.ui.View):
+    """ユーザーが買い切りロールを購入する View。"""
+
+    PAGE_SIZE = 25
+
+    def __init__(
+        self,
+        bot: YajuBot,
+        guild_id: int,
+        user_id: int,
+        shop_items: list[tuple[discord.Role, int, bool]],
+        *,
+        page: int = 0,
+        on_back: Callable[[discord.Interaction], Awaitable[None]] | None = None,
+    ) -> None:
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.user_id = user_id
+        self.on_back = on_back
+
+        purchasable = [
+            (role, price) for role, price, is_owned in shop_items if not is_owned
+        ]
+        total_pages = max(1, (len(purchasable) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+        self.page = max(0, min(page, total_pages - 1))
+        chunk = purchasable[
+            self.page * self.PAGE_SIZE : (self.page + 1) * self.PAGE_SIZE
+        ]
+
+        if chunk:
+            options = [
+                discord.SelectOption(
+                    label=f"購入: {role.name}"[:100],
+                    description=f"価格: {price:,} タドコイン（買い切り）",
+                    value=str(role.id),
+                )
+                for role, price in chunk
+            ]
+            select = discord.ui.Select(
+                placeholder="購入する買い切りロールを選択",
+                options=options,
+                min_values=1,
+                max_values=1,
+                row=0,
+            )
+            select.callback = self._on_select
+            self.add_item(select)
+
+        if total_pages > 1:
+            prev_btn = discord.ui.Button(
+                label="◀ 前へ",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.page <= 0,
+                row=1,
+            )
+            prev_btn.callback = self._on_prev_page
+            self.add_item(prev_btn)
+
+            next_btn = discord.ui.Button(
+                label="次へ ▶",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.page >= total_pages - 1,
+                row=1,
+            )
+            next_btn.callback = self._on_next_page
+            self.add_item(next_btn)
+
+        if on_back is not None:
+            back_btn = discord.ui.Button(
+                label="◀ メニューに戻る",
+                style=discord.ButtonStyle.secondary,
+                row=1,
+            )
+            back_btn.callback = self._on_back_click
+            self.add_item(back_btn)
+
+    async def _on_back_click(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "他のユーザーのパネルは操作できないゾ。", ephemeral=True
+            )
+            return
+        if self.on_back is not None:
+            self.stop()
+            await self.on_back(interaction)
+
+    async def _on_prev_page(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
+            )
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "他のユーザーのパネルは操作できないゾ。", ephemeral=True
+            )
+            return
+        shop_items = resolve_one_time_shop_roles(
+            self.bot.storage, interaction.guild, interaction.user
+        )
+        balance = self.bot.storage.get_tadocoin_balance(
+            interaction.guild.id, interaction.user.id
+        )
+        self.stop()
+        await interaction.response.edit_message(
+            embed=build_one_time_shop_embed(shop_items, balance),
+            view=OneTimeRoleShopView(
+                self.bot,
+                interaction.guild.id,
+                interaction.user.id,
+                shop_items,
+                page=self.page - 1,
+                on_back=self.on_back,
+            ),
+        )
+
+    async def _on_next_page(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
+            )
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "他のユーザーのパネルは操作できないゾ。", ephemeral=True
+            )
+            return
+        shop_items = resolve_one_time_shop_roles(
+            self.bot.storage, interaction.guild, interaction.user
+        )
+        balance = self.bot.storage.get_tadocoin_balance(
+            interaction.guild.id, interaction.user.id
+        )
+        self.stop()
+        await interaction.response.edit_message(
+            embed=build_one_time_shop_embed(shop_items, balance),
+            view=OneTimeRoleShopView(
+                self.bot,
+                interaction.guild.id,
+                interaction.user.id,
+                shop_items,
+                page=self.page + 1,
+                on_back=self.on_back,
+            ),
+        )
+
+    async def _on_select(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
+            )
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "他のユーザーのパネルは操作できないゾ。", ephemeral=True
+            )
+            return
+
+        try:
+            await interaction.response.defer()
+        except (
+            discord.NotFound,
+            discord.HTTPException,
+            aiohttp.ClientError,
+            discord.RateLimited,
+        ):
+            return
+
+        raw_vals = interaction.data.get("values", []) if interaction.data else []
+        if not raw_vals:
+            return
+        rid = int(raw_vals[0])
+
+        async with _get_role_user_lock(guild.id, interaction.user.id):
+            member = guild.get_member(interaction.user.id) or interaction.user
+            settings = self.bot.storage.get_guild_settings(guild.id)
+            prices = self.bot.storage.get_self_role_purchase_prices(guild.id)
+            price = prices.get(rid, 0)
+            role = guild.get_role(rid)
+
+            if (
+                role is None
+                or rid not in settings.self_assignable_role_ids
+                or price <= 0
+            ):
+                try:
+                    await interaction.followup.send(
+                        "そのロールは現在買い切り購入できないゾ。", ephemeral=True
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                ):
+                    pass
+                return
+
+            if inspect_self_role(role).is_blocked:
+                try:
+                    await interaction.followup.send(
+                        f"{role.mention} は高度な権限が付与されているため購入できないゾ。",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                ):
+                    pass
+                return
+
+            if guild.me is not None and role >= guild.me.top_role:
+                try:
+                    await interaction.followup.send(
+                        f"{role.mention} は Bot のロール順位より高いため付与できないゾ。",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                ):
+                    pass
+                return
+
+            owned_ids = (
+                {r.id for r in member.roles}
+                | self.bot.storage.get_user_toggleable_roles(guild.id, member.id)
+                | self.bot.storage.get_user_purchased_roles(guild.id, member.id)
+            )
+            if rid in owned_ids:
+                try:
+                    await interaction.followup.send(
+                        f"{role.mention} はすでに所持または購入済みだゾ。「🏷️ ロール付け外し」から無料で付け外しできるゾ。",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                ):
+                    pass
+                return
+
+            ok, current = self.bot.storage.try_spend_tadocoin(
+                guild.id, member.id, price
+            )
+            if not ok:
+                try:
+                    await interaction.followup.send(
+                        f"タドコインが足りないゾ！（必要: **{price:,}** / 所持: **{current:,}**）",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                ):
+                    pass
+                return
+
+            try:
+                await member.add_roles(role, reason="/role 買い切りロール購入")
+            except (
+                discord.Forbidden,
+                discord.HTTPException,
+                discord.RateLimited,
+                aiohttp.ClientError,
+            ):
+                self.bot.storage.add_tadocoin(guild.id, member.id, price)
+                try:
+                    await interaction.followup.send(
+                        "ロールの付与に失敗したためタドコインを返金したゾ（Bot権限・順位を確認してくれよな～）。",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                ):
+                    pass
+                return
+
+            self.bot.storage.record_user_purchased_role(
+                guild.id, member.id, rid, price_paid=price
+            )
+            note = (
+                f"{role.mention} を **{price:,}** タドコインで買い切り購入したゾ！\n"
+                "以後は「🏷️ ロール付け外し」から無料で付け外しできるゾ。"
+            )
+            shop_items = resolve_one_time_shop_roles(self.bot.storage, guild, member)
+            new_balance = self.bot.storage.get_tadocoin_balance(guild.id, member.id)
+            self.stop()
+            try:
+                await interaction.edit_original_response(
+                    embed=build_one_time_shop_embed(
+                        shop_items, new_balance, status_note=note
+                    ),
+                    view=OneTimeRoleShopView(
+                        self.bot,
+                        guild.id,
+                        member.id,
+                        shop_items,
+                        page=self.page,
+                        on_back=self.on_back,
+                    ),
+                )
+            except (
+                discord.NotFound,
+                discord.HTTPException,
+                aiohttp.ClientError,
+                discord.RateLimited,
+            ):
+                pass
+
+
+def build_role_menu_embed(
+    bot: YajuBot,
+    guild: discord.Guild,
+    member: discord.Member,
+) -> discord.Embed:
+    """/role メニュー選択画面の Embed を生成する。"""
+    balance = bot.storage.get_tadocoin_balance(guild.id, member.id)
+    eligible_roles, _ = resolve_user_eligible_roles(bot.storage, guild, member)
+    shop_items = resolve_one_time_shop_roles(bot.storage, guild, member)
+    unowned_shop = sum(1 for _, _, owned in shop_items if not owned)
+    plans = bot.storage.get_sub_role_plans(guild.id)
+    subs = bot.storage.get_user_subscriptions(guild.id, member.id)
+
+    embed = discord.Embed(
+        title="🎭 ロールメニュー（/role）",
+        description=(
+            "利用したいメニューを下のボタンから選んでくれよな～\n"
+            "• **🏷️ ロール付け外し**: 所持済み・買い切り済みロールを無料で付け外し\n"
+            "• **🛒 買い切りロール購入**: タドコインで一度購入すると以後無料で付け外し可能\n"
+            "• **👑 サブスクロール**: タドコインを毎週消費してロールを維持"
+        ),
+        color=discord.Color.blurple(),
+    )
+    embed.add_field(
+        name="現在の所持タドコイン",
+        value=f"**{balance:,}** <:tadocoin:1575197619569958942>",
+        inline=False,
+    )
+    embed.add_field(
+        name="利用状況",
+        value=(
+            f"• 付け外し可能ロール: **{len(eligible_roles)}** 件\n"
+            f"• 未購入の買い切りロール: **{unowned_shop}** 件（全 {len(shop_items)} 件）\n"
+            f"• サブスクロール: 加入中 **{len(subs)}** 件 / 全 **{len(plans)}** プラン"
+        ),
+        inline=False,
+    )
+    return embed
+
+
+class RoleMenuView(discord.ui.View):
+    """/role のメニュー選択ハブ View。"""
+
+    def __init__(self, bot: YajuBot, guild_id: int, user_id: int) -> None:
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.user_id = user_id
+
+    async def _return_to_menu(self, interaction: discord.Interaction) -> None:
+        guild = interaction.guild
+        if guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
+            )
+            return
+        await interaction.response.edit_message(
+            embed=build_role_menu_embed(self.bot, guild, interaction.user),
+            view=RoleMenuView(self.bot, guild.id, interaction.user.id),
+        )
+
+    @discord.ui.button(
+        label="🏷️ ロール付け外し", style=discord.ButtonStyle.primary, row=0
+    )
+    async def toggle_menu_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        guild = interaction.guild
+        if guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
+            )
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "他のユーザーのパネルは操作できないゾ。", ephemeral=True
+            )
+            return
+
+        eligible_roles, current_role_ids = resolve_user_eligible_roles(
+            self.bot.storage, guild, interaction.user
+        )
+        if not eligible_roles:
+            await interaction.response.send_message(
+                "付け外しできるロールが現在ないゾ（買い切りロールを購入するか、対象ロールを所持している必要があるゾ）。",
+                ephemeral=True,
+            )
+            return
+
+        self.stop()
+        await interaction.response.edit_message(
+            embed=build_user_role_panel_embed(eligible_roles, current_role_ids),
+            view=SelfRoleToggleView(
+                self.bot,
+                guild.id,
+                interaction.user.id,
+                eligible_roles,
+                current_role_ids,
+                on_back=self._return_to_menu,
+            ),
+        )
+
+    @discord.ui.button(
+        label="🛒 買い切りロール購入", style=discord.ButtonStyle.success, row=0
+    )
+    async def shop_menu_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        guild = interaction.guild
+        if guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
+            )
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "他のユーザーのパネルは操作できないゾ。", ephemeral=True
+            )
+            return
+
+        shop_items = resolve_one_time_shop_roles(
+            self.bot.storage, guild, interaction.user
+        )
+        if not shop_items:
+            await interaction.response.send_message(
+                "現在、買い切り購入可能なロールが設定されていないゾ。",
+                ephemeral=True,
+            )
+            return
+
+        balance = self.bot.storage.get_tadocoin_balance(guild.id, interaction.user.id)
+        self.stop()
+        await interaction.response.edit_message(
+            embed=build_one_time_shop_embed(shop_items, balance),
+            view=OneTimeRoleShopView(
+                self.bot,
+                guild.id,
+                interaction.user.id,
+                shop_items,
+                on_back=self._return_to_menu,
+            ),
+        )
+
+    @discord.ui.button(
+        label="👑 サブスクロール（週次）", style=discord.ButtonStyle.secondary, row=0
+    )
+    async def subrole_menu_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        from yajubot.cogs.tadocoin import SubRoleView, build_sub_role_embed
+
+        guild = interaction.guild
+        if guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
+            )
+            return
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "他のユーザーのパネルは操作できないゾ。", ephemeral=True
+            )
+            return
+
+        plans = self.bot.storage.get_sub_role_plans(guild.id)
+        if not plans:
+            await interaction.response.send_message(
+                "現在、サブスクロールが設定されていないゾ。",
+                ephemeral=True,
+            )
+            return
+
+        subs = self.bot.storage.get_user_subscriptions(guild.id, interaction.user.id)
+        balance = self.bot.storage.get_tadocoin_balance(guild.id, interaction.user.id)
+        self.stop()
+        await interaction.response.edit_message(
+            embed=build_sub_role_embed(guild, plans, subs, balance),
+            view=SubRoleView(
+                self.bot,
+                guild,
+                interaction.user.id,
+                plans,
+                subs,
+                on_back=self._return_to_menu,
+            ),
+        )
+
+
 @app_commands.guild_only()
 class RolesCog(commands.Cog):
-    """ユーザー自身のロール付け外しコマンドを提供する Cog。"""
+    """ユーザー自身のロール付け外し・買い切り購入・サブスクロールコマンドを提供する Cog。"""
 
     def __init__(self, bot: YajuBot) -> None:
         self.bot = bot
 
     @app_commands.command(
         name="role",
-        description="元々持っている対象ロールを自分で付け外しするゾ",
+        description="ロールの付け外し・買い切り購入・サブスクロールメニューを開くゾ",
     )
     async def role_panel(self, interaction: discord.Interaction) -> None:
         guild = interaction.guild
@@ -413,34 +953,9 @@ class RolesCog(commands.Cog):
             )
             return
 
-        settings = self.bot.storage.get_guild_settings(guild.id)
-        if not settings.self_assignable_role_ids:
-            await interaction.response.send_message(
-                "変更できるロールが設定されていない、または設定されたロールはすべて持っていないゾ。",
-                ephemeral=True,
-            )
-            return
-
-        eligible_roles, current_role_ids = resolve_user_eligible_roles(
-            self.bot.storage, guild, interaction.user
-        )
-        if not eligible_roles:
-            await interaction.response.send_message(
-                "変更できるロールが設定されていない、または設定されたロールはすべて持っていないゾ。",
-                ephemeral=True,
-            )
-            return
-
-        view = SelfRoleToggleView(
-            self.bot,
-            guild.id,
-            interaction.user.id,
-            eligible_roles,
-            current_role_ids,
-        )
         await interaction.response.send_message(
-            embed=build_user_role_panel_embed(eligible_roles, current_role_ids),
-            view=view,
+            embed=build_role_menu_embed(self.bot, guild, interaction.user),
+            view=RoleMenuView(self.bot, guild.id, interaction.user.id),
             ephemeral=True,
         )
 

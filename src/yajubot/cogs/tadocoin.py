@@ -7,7 +7,7 @@ import hashlib
 import logging
 import random
 import time
-import weakref
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
@@ -17,26 +17,14 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from yajubot.bot import YajuBot
-from yajubot.cogs.roles import inspect_self_role
+from yajubot.cogs.roles import _get_role_user_lock, inspect_self_role
 from yajubot.ratelimit import safe_discord_call
 from yajubot.storage import is_user_allowed_in_guild
 from yajubot.storage import JST
 
 logger = logging.getLogger(__name__)
 _SLOT_SYMBOLS_CACHE: dict[tuple[int, str, tuple[str, ...]], list[str]] = {}
-
-_SUB_ROLE_USER_LOCKS: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = (
-    weakref.WeakValueDictionary()
-)
-
-
-def _get_sub_role_lock(guild_id: int, user_id: int) -> asyncio.Lock:
-    key = (guild_id, user_id)
-    lock = _SUB_ROLE_USER_LOCKS.get(key)
-    if lock is None:
-        lock = asyncio.Lock()
-        _SUB_ROLE_USER_LOCKS[key] = lock
-    return lock
+_get_sub_role_lock = _get_role_user_lock
 
 CHAT_REWARD_AMOUNT = 2
 CHAT_REWARD_COOLDOWN_SECONDS = 15.0
@@ -750,32 +738,6 @@ class TadocoinCog(commands.Cog):
         view = LeaderboardView(self.bot, guild, current_category=category)
         await interaction.response.send_message(embed=embed, view=view)
 
-    @app_commands.command(
-        name="subrole",
-        description="タドコインで毎週更新のロールを購入するゾ。14万てぼったくりやろコレェ！",
-    )
-    @app_commands.guild_only()
-    async def subrole(self, interaction: discord.Interaction) -> None:
-        guild = interaction.guild
-        if guild is None or not isinstance(interaction.user, discord.Member):
-            await interaction.response.send_message(
-                "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
-            )
-            return
-        plans = self.bot.storage.get_sub_role_plans(guild.id)
-        if not plans:
-            await interaction.response.send_message(
-                "現在、購入可能なロールが設定されていないゾ。", ephemeral=True
-            )
-            return
-        subs = self.bot.storage.get_user_subscriptions(guild.id, interaction.user.id)
-        balance = self.bot.storage.get_tadocoin_balance(guild.id, interaction.user.id)
-        await interaction.response.send_message(
-            embed=build_sub_role_embed(guild, plans, subs, balance),
-            view=SubRoleView(self.bot, guild, interaction.user.id, plans, subs),
-            ephemeral=True,
-        )
-
     async def cog_load(self) -> None:
         if not self.sub_billing_loop.is_running():
             self.sub_billing_loop.start()
@@ -1102,11 +1064,14 @@ class SubRoleView(discord.ui.View):
         user_id: int,
         plans: dict[int, int],
         subs: dict[int, int],
+        *,
+        on_back: Callable[[discord.Interaction], Awaitable[None]] | None = None,
     ) -> None:
         super().__init__(timeout=180)
         self.bot = bot
         self.guild = guild
         self.user_id = user_id
+        self.on_back = on_back
 
         options: list[discord.SelectOption] = []
         for rid, cost in list(plans.items())[:25]:
@@ -1131,6 +1096,25 @@ class SubRoleView(discord.ui.View):
             )
             select.callback = self._on_select
             self.add_item(select)
+
+        if on_back is not None:
+            back_btn = discord.ui.Button(
+                label="◀ メニューに戻る",
+                style=discord.ButtonStyle.secondary,
+                row=1,
+            )
+            back_btn.callback = self._on_back_click
+            self.add_item(back_btn)
+
+    async def _on_back_click(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(
+                "他のユーザーのパネルは操作できないゾ。", ephemeral=True
+            )
+            return
+        if self.on_back is not None:
+            self.stop()
+            await self.on_back(interaction)
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
         if (
@@ -1228,6 +1212,18 @@ class SubRoleView(discord.ui.View):
                     except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                         pass
                     return
+                if (
+                    interaction.guild.me is not None
+                    and role >= interaction.guild.me.top_role
+                ):
+                    try:
+                        await interaction.followup.send(
+                            f"{role.mention} は Bot のロール順位より高いため付与できないゾ。",
+                            ephemeral=True,
+                        )
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                        pass
+                    return
                 # 加入（初回分を即時引き落とし）
                 ok, current = self.bot.storage.try_spend_tadocoin(
                     interaction.guild.id, member.id, cost
@@ -1273,7 +1269,12 @@ class SubRoleView(discord.ui.View):
                         interaction.guild, plans, new_subs, new_bal, status_note=note
                     ),
                     view=SubRoleView(
-                        self.bot, interaction.guild, member.id, plans, new_subs
+                        self.bot,
+                        interaction.guild,
+                        member.id,
+                        plans,
+                        new_subs,
+                        on_back=self.on_back,
                     ),
                 )
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):

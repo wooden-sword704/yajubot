@@ -208,23 +208,43 @@ def build_log_channel_setting_embed(settings: GuildSettings) -> discord.Embed:
     return embed
 
 
-def build_self_role_setting_embed(settings: GuildSettings) -> discord.Embed:
+def build_self_role_setting_embed(
+    settings: GuildSettings,
+    purchase_prices: dict[int, int] | None = None,
+) -> discord.Embed:
     """ロール付け外し設定画面用の説明付き Embed を生成する。"""
     embed = discord.Embed(
         title="🏷️ ロール付け外し設定（/role）",
         description=(
-            "ユーザーが `/role` で付け外しできるロールを設定するゾ（元々ユーザーに付いているロールのみ付け外し可能）。\n"
+            "ユーザーが `/role` で付け外し・買い切り購入できるロールを設定するゾ。\n"
             "選択メニューは25件ずつ追加・削除できます。全件解除ボタンで設定を空にできます。\n"
+            "「💰 買い切り価格設定」から、非所持ユーザーにタドコインで購入させるか（0で非所持時は購入不可）を設定できるゾ。\n"
             "※ 権限付きロールは警告が表示され、高度な権限（管理者・BAN・キック・TO・チャンネル/サーバー管理等）を持つロールは設定できないゾ。"
         ),
         color=discord.Color.gold(),
     )
+    prices = purchase_prices or {}
+    if settings.self_assignable_role_ids:
+        lines: list[str] = []
+        used_len = 0
+        for rid in settings.self_assignable_role_ids:
+            price = prices.get(rid, 0)
+            if price > 0:
+                line = f"• <@&{rid}> — 買い切り可: **{price:,}** <:tadocoin:1575197619569958942>"
+            else:
+                line = f"• <@&{rid}> — 非所持時は購入不可（所持者のみ）"
+            next_len = used_len + len(line) + (1 if lines else 0)
+            if next_len > 950:
+                lines.append(f"ほか {len(settings.self_assignable_role_ids) - len(lines)} 件")
+                break
+            lines.append(line)
+            used_len = next_len
+        value_text = "\n".join(lines)
+    else:
+        value_text = "未設定（ユーザーによるロール付け外しは無効）"
     embed.add_field(
         name="現在の設定（付け外し可能ロール）",
-        value=_format_roles(
-            list(settings.self_assignable_role_ids),
-            "未設定（ユーザーによるロール付け外しは無効）",
-        ),
+        value=value_text,
         inline=False,
     )
     return embed
@@ -329,7 +349,7 @@ def build_sub_role_plan_embed(bot: YajuBot, guild_id: int) -> discord.Embed:
     """サブスクロール設定画面用の Embed を生成する。"""
     plans = bot.storage.get_sub_role_plans(guild_id)
     embed = discord.Embed(
-        title="👑 サブスクロール設定（/subrole）",
+        title="👑 サブスクロール設定（/role）",
         description=(
             "ユーザーが週額タドコインで維持できるサブスクロールを設定するゾ。\n"
             "下の選択メニューからロールを選ぶと、毎週の引き落とし額入力モーダルが開くゾ（0 を入力するとプラン解除）。"
@@ -808,8 +828,9 @@ class SelfRoleConfirmView(_AdminBaseView):
                 self.guild_id,
                 merged_ids,
             )
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
         await interaction.response.edit_message(
-            embed=build_self_role_setting_embed(settings),
+            embed=build_self_role_setting_embed(settings, prices),
             view=SelfRoleSettingView(self.bot, self.guild_id),
         )
 
@@ -824,8 +845,249 @@ class SelfRoleConfirmView(_AdminBaseView):
             return
         self.stop()
         settings = self.bot.storage.get_guild_settings(self.guild_id)
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
         await interaction.response.edit_message(
-            embed=build_self_role_setting_embed(settings),
+            embed=build_self_role_setting_embed(settings, prices),
+            view=SelfRoleSettingView(self.bot, self.guild_id),
+        )
+
+
+class SelfRolePriceModal(discord.ui.Modal, title="買い切りロール価格の設定"):
+    """付け外し可能ロールの非所持時買い切り価格を入力するモーダル。"""
+
+    price_input: discord.ui.TextInput = discord.ui.TextInput(
+        label="購入価格（タドコイン、0または空で非所持時購入不可）",
+        placeholder="例: 1000（0 を入力すると非所持時は購入不可）",
+        required=False,
+        max_length=10,
+    )
+
+    def __init__(
+        self,
+        bot: YajuBot,
+        guild_id: int,
+        role: discord.Role,
+        parent_view: SelfRolePurchaseSettingView,
+    ) -> None:
+        super().__init__(timeout=180)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.role = role
+        self.parent_view = parent_view
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        raw = (self.price_input.value or "").strip()
+        if raw == "":
+            price = 0
+        else:
+            try:
+                price = int(raw)
+            except ValueError:
+                await interaction.response.send_message(
+                    "0以上の整数を入力してくれよな～", ephemeral=True
+                )
+                return
+        if price < 0 or price > 1_000_000_000:
+            await interaction.response.send_message(
+                "0〜1,000,000,000 の範囲の整数を指定してくれよな～", ephemeral=True
+            )
+            return
+
+        guild = interaction.guild
+        if price > 0:
+            settings = self.bot.storage.get_guild_settings(self.guild_id)
+            if self.role.id not in settings.self_assignable_role_ids:
+                await interaction.response.send_message(
+                    f"{self.role.mention} は付け外し可能ロールに含まれていないため設定できないゾ。",
+                    ephemeral=True,
+                )
+                return
+            inspection = inspect_self_role(self.role)
+            if inspection.is_blocked:
+                await interaction.response.send_message(
+                    f"{self.role.mention} は設定できないゾ: {' / '.join(inspection.blocked_reasons)}",
+                    ephemeral=True,
+                )
+                return
+            if guild is not None:
+                hierarchy_err = _check_role_hierarchy(guild, interaction.user, self.role)
+                if hierarchy_err is not None:
+                    await interaction.response.send_message(hierarchy_err, ephemeral=True)
+                    return
+
+        self.bot.storage.set_self_role_purchase_price(
+            self.guild_id, self.role.id, price
+        )
+        settings = self.bot.storage.get_guild_settings(self.guild_id)
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
+        next_view = SelfRolePurchaseSettingView(
+            self.bot,
+            self.guild_id,
+            guild=guild,
+            page=self.parent_view.page,
+        )
+        await interaction.response.edit_message(
+            embed=build_self_role_setting_embed(settings, prices),
+            view=next_view,
+        )
+
+
+class SelfRolePurchaseSettingView(discord.ui.View):
+    """付け外し可能ロールごとの非所持時購入可否・価格を設定する View。"""
+
+    PAGE_SIZE = 25
+
+    def __init__(
+        self,
+        bot: YajuBot,
+        guild_id: int,
+        *,
+        guild: discord.Guild | None = None,
+        page: int = 0,
+    ) -> None:
+        super().__init__(timeout=300)
+        self.bot = bot
+        self.guild_id = guild_id
+        settings = bot.storage.get_guild_settings(guild_id)
+        prices = bot.storage.get_self_role_purchase_prices(guild_id)
+        role_ids = list(settings.self_assignable_role_ids)
+        total_pages = max(1, (len(role_ids) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+        self.page = max(0, min(page, total_pages - 1))
+
+        chunk = role_ids[
+            self.page * self.PAGE_SIZE : (self.page + 1) * self.PAGE_SIZE
+        ]
+        options: list[discord.SelectOption] = []
+        for rid in chunk:
+            role = guild.get_role(rid) if guild is not None else None
+            role_name = role.name if role is not None else f"ロールID:{rid}"
+            price = prices.get(rid, 0)
+            desc = (
+                f"現在: 買い切り可 ({price:,} タドコイン)"
+                if price > 0
+                else "現在: 非所持時は購入不可"
+            )
+            options.append(
+                discord.SelectOption(
+                    label=role_name[:100],
+                    description=desc[:100],
+                    value=str(rid),
+                )
+            )
+
+        if options:
+            select = discord.ui.Select(
+                placeholder="価格を設定・変更するロールを選択",
+                options=options,
+                min_values=1,
+                max_values=1,
+                row=0,
+            )
+            select.callback = self._on_select_role
+            self.add_item(select)
+
+        if total_pages > 1:
+            prev_btn = discord.ui.Button(
+                label="◀ 前へ",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.page <= 0,
+                row=1,
+            )
+            prev_btn.callback = self._on_prev_page
+            self.add_item(prev_btn)
+
+            next_btn = discord.ui.Button(
+                label="次へ ▶",
+                style=discord.ButtonStyle.secondary,
+                disabled=self.page >= total_pages - 1,
+                row=1,
+            )
+            next_btn.callback = self._on_next_page
+            self.add_item(next_btn)
+
+        back_btn = discord.ui.Button(
+            label="◀ 付け外し設定に戻る",
+            style=discord.ButtonStyle.primary,
+            row=1,
+        )
+        back_btn.callback = self._on_back
+        self.add_item(back_btn)
+
+    async def _on_select_role(self, interaction: discord.Interaction) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message(
+                "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
+            )
+            return
+        raw_vals = interaction.data.get("values", []) if interaction.data else []
+        if not raw_vals:
+            return
+        rid = int(raw_vals[0])
+        role = guild.get_role(rid)
+        if role is None:
+            await interaction.response.send_message(
+                "そのロールはサーバーに見つからないゾ。", ephemeral=True
+            )
+            return
+        inspection = inspect_self_role(role)
+        if inspection.is_blocked:
+            await interaction.response.send_message(
+                f"{role.mention} は設定できないゾ: {' / '.join(inspection.blocked_reasons)}",
+                ephemeral=True,
+            )
+            return
+        hierarchy_err = _check_role_hierarchy(guild, interaction.user, role)
+        if hierarchy_err is not None:
+            await interaction.response.send_message(hierarchy_err, ephemeral=True)
+            return
+        await interaction.response.send_modal(
+            SelfRolePriceModal(self.bot, self.guild_id, role, self)
+        )
+
+    async def _on_prev_page(self, interaction: discord.Interaction) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        self.stop()
+        settings = self.bot.storage.get_guild_settings(self.guild_id)
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_self_role_setting_embed(settings, prices),
+            view=SelfRolePurchaseSettingView(
+                self.bot, self.guild_id, guild=interaction.guild, page=self.page - 1
+            ),
+        )
+
+    async def _on_next_page(self, interaction: discord.Interaction) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        self.stop()
+        settings = self.bot.storage.get_guild_settings(self.guild_id)
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_self_role_setting_embed(settings, prices),
+            view=SelfRolePurchaseSettingView(
+                self.bot, self.guild_id, guild=interaction.guild, page=self.page + 1
+            ),
+        )
+
+    async def _on_back(self, interaction: discord.Interaction) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        self.stop()
+        settings = self.bot.storage.get_guild_settings(self.guild_id)
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_self_role_setting_embed(settings, prices),
             view=SelfRoleSettingView(self.bot, self.guild_id),
         )
 
@@ -921,13 +1183,9 @@ class SelfRoleSettingView(_AdminBaseView):
                 self.guild_id,
                 role_ids,
             )
-        if self.remove_selected:
-            await interaction.response.edit_message(
-                embed=build_self_role_setting_embed(settings), view=self
-            )
-            return
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
         await interaction.response.edit_message(
-            embed=build_self_role_setting_embed(settings),
+            embed=build_self_role_setting_embed(settings, prices),
             view=self,
         )
 
@@ -946,8 +1204,9 @@ class SelfRoleSettingView(_AdminBaseView):
             self.bot.storage.restore_role_toggle_backup, self.guild_id
         )
         settings = self.bot.storage.get_guild_settings(self.guild_id)
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
         await interaction.response.edit_message(
-            embed=build_self_role_setting_embed(settings), view=self
+            embed=build_self_role_setting_embed(settings, prices), view=self
         )
         await interaction.followup.send(
             f"バックアップから復元したゾ（設定復元: {restored_guilds}件 / ユーザー履歴復元: {restored_entries}件）。",
@@ -966,8 +1225,9 @@ class SelfRoleSettingView(_AdminBaseView):
         self.remove_selected = not self.remove_selected
         button.label = "選択を削除" if self.remove_selected else "選択を追加"
         current = self.bot.storage.get_guild_settings(self.guild_id)
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
         await interaction.response.edit_message(
-            embed=build_self_role_setting_embed(current),
+            embed=build_self_role_setting_embed(current, prices),
             view=self,
         )
 
@@ -981,8 +1241,9 @@ class SelfRoleSettingView(_AdminBaseView):
         settings = await asyncio.to_thread(
             self.bot.storage.set_self_assignable_roles, self.guild_id, []
         )
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
         await interaction.response.edit_message(
-            embed=build_self_role_setting_embed(settings), view=self
+            embed=build_self_role_setting_embed(settings, prices), view=self
         )
 
     @discord.ui.button(
@@ -1015,6 +1276,30 @@ class SelfRoleSettingView(_AdminBaseView):
         await interaction.response.edit_message(
             embed=build_settings_embed(settings),
             view=AdminPanelView(self.bot, self.guild_id),
+        )
+
+    @discord.ui.button(
+        label="💰 買い切り価格設定", style=discord.ButtonStyle.success, row=2
+    )
+    async def purchase_price_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        settings = self.bot.storage.get_guild_settings(self.guild_id)
+        if not settings.self_assignable_role_ids:
+            await interaction.response.send_message(
+                "先に付け外しを許可するロールを追加してくれゾ。", ephemeral=True
+            )
+            return
+        self.stop()
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_self_role_setting_embed(settings, prices),
+            view=SelfRolePurchaseSettingView(
+                self.bot, self.guild_id, guild=interaction.guild
+            ),
         )
 
 
@@ -1654,8 +1939,9 @@ class AdminPanelView(_AdminBaseView):
                 view=BinjouSettingsView(self.bot, self.guild_id),
             )
         elif choice == "self_roles":
+            prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
             await interaction.response.edit_message(
-                embed=build_self_role_setting_embed(settings),
+                embed=build_self_role_setting_embed(settings, prices),
                 view=SelfRoleSettingView(self.bot, self.guild_id),
             )
         elif choice == "tadocoin_excluded":

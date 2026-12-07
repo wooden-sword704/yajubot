@@ -467,6 +467,28 @@ class ProxyStorage:
             )
             cur.execute(
                 """
+                CREATE TABLE IF NOT EXISTS self_role_purchase_prices (
+                    guild_id INTEGER NOT NULL,
+                    role_id INTEGER NOT NULL,
+                    price INTEGER NOT NULL,
+                    PRIMARY KEY (guild_id, role_id)
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_purchased_roles (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    role_id INTEGER NOT NULL,
+                    price_paid INTEGER NOT NULL DEFAULT 0,
+                    purchased_at TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (guild_id, user_id, role_id)
+                );
+                """
+            )
+            cur.execute(
+                """
                 CREATE TABLE IF NOT EXISTS tadocoin_balances (
                     guild_id INTEGER NOT NULL,
                     user_id INTEGER NOT NULL,
@@ -1154,6 +1176,66 @@ class ProxyStorage:
             except OSError as exc:
                 logger.warning("古い日次ロールバックアップの削除に失敗しました (%s): %s", old_file.name, exc)
 
+    def set_self_role_purchase_price(
+        self, guild_id: int, role_id: int, price: int
+    ) -> None:
+        """付け外し可能ロールの非所持時買い切り購入価格を設定（0以下で解除）する。"""
+        with self._lock:
+            with self._immediate_tx_locked():
+                if price <= 0:
+                    self._conn.execute(
+                        "DELETE FROM self_role_purchase_prices WHERE guild_id = ? AND role_id = ?",
+                        (guild_id, int(role_id)),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        INSERT INTO self_role_purchase_prices (guild_id, role_id, price)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(guild_id, role_id) DO UPDATE SET price = excluded.price
+                        """,
+                        (guild_id, int(role_id), int(price)),
+                    )
+            self._sync_role_toggle_backup_locked(
+                overwrite_purchase_prices_guild_id=guild_id
+            )
+
+    def get_self_role_purchase_prices(self, guild_id: int) -> dict[int, int]:
+        """サーバーに設定された買い切りロールの価格一覧 {role_id: price} を返す。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT role_id, price FROM self_role_purchase_prices WHERE guild_id = ? ORDER BY price ASC, role_id ASC",
+                (guild_id,),
+            ).fetchall()
+        return {int(r["role_id"]): int(r["price"]) for r in rows}
+
+    def get_user_purchased_roles(self, guild_id: int, user_id: int) -> set[int]:
+        """ユーザーが買い切り購入したロール ID 集合を返す。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT role_id FROM user_purchased_roles WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            ).fetchall()
+        return {int(r["role_id"]) for r in rows}
+
+    def record_user_purchased_role(
+        self, guild_id: int, user_id: int, role_id: int, price_paid: int = 0
+    ) -> None:
+        """ユーザーの買い切りロール購入履歴を記録する。"""
+        now_str = _now_jst_str()
+        with self._lock:
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO user_purchased_roles (guild_id, user_id, role_id, price_paid, purchased_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (guild_id, user_id, int(role_id), int(price_paid), now_str),
+                )
+                inserted = cur.rowcount or 0
+            if inserted > 0:
+                self._sync_role_toggle_backup_locked()
+
     def _load_role_backup_raw(self) -> dict[str, dict]:
         if self._role_backup_path is None or not self._role_backup_path.exists():
             return {"guilds": {}}
@@ -1170,8 +1252,9 @@ class ProxyStorage:
         *,
         overwrite_guild_settings_id: int | None = None,
         overwrite_user_key: tuple[int, int] | None = None,
+        overwrite_purchase_prices_guild_id: int | None = None,
     ) -> None:
-        """ロール付け外し設定と対象ユーザー履歴を非暗号化 JSON に同期する。"""
+        """ロール付け外し設定・買い切り価格設定・ユーザー履歴を非暗号化 JSON に同期する。"""
         if self._role_backup_path is None:
             return
         backup = self._load_role_backup_raw()
@@ -1194,6 +1277,39 @@ class ProxyStorage:
             else:
                 entry.setdefault("self_assignable_role_ids", [])
             entry.setdefault("users", {})
+            entry.setdefault("purchase_prices", {})
+            entry.setdefault("purchased_users", {})
+
+        if overwrite_purchase_prices_guild_id is not None:
+            ow_entry = guilds_map.setdefault(
+                str(overwrite_purchase_prices_guild_id),
+                {
+                    "self_assignable_role_ids": [],
+                    "users": {},
+                    "purchase_prices": {},
+                    "purchased_users": {},
+                },
+            )
+            ow_entry["purchase_prices"] = {}
+
+        for row in self._conn.execute(
+            "SELECT guild_id, role_id, price FROM self_role_purchase_prices"
+        ).fetchall():
+            gid_key = str(int(row["guild_id"]))
+            rid_key = str(int(row["role_id"]))
+            price = int(row["price"])
+            entry = guilds_map.setdefault(
+                gid_key,
+                {
+                    "self_assignable_role_ids": [],
+                    "users": {},
+                    "purchase_prices": {},
+                    "purchased_users": {},
+                },
+            )
+            prices_map = entry.setdefault("purchase_prices", {})
+            if isinstance(prices_map, dict) and price > 0:
+                prices_map[rid_key] = price
 
         if overwrite_user_key is not None:
             ow_gid, ow_uid = overwrite_user_key
@@ -1208,7 +1324,13 @@ class ProxyStorage:
             uid_key = str(int(row["user_id"]))
             rid = int(row["role_id"])
             entry = guilds_map.setdefault(
-                gid_key, {"self_assignable_role_ids": [], "users": {}}
+                gid_key,
+                {
+                    "self_assignable_role_ids": [],
+                    "users": {},
+                    "purchase_prices": {},
+                    "purchased_users": {},
+                },
             )
             users_map = entry.setdefault("users", {})
             existing: set[int] = set()
@@ -1219,6 +1341,31 @@ class ProxyStorage:
                     continue
             existing.add(rid)
             users_map[uid_key] = sorted(existing)
+
+        for row in self._conn.execute(
+            "SELECT guild_id, user_id, role_id FROM user_purchased_roles"
+        ).fetchall():
+            gid_key = str(int(row["guild_id"]))
+            uid_key = str(int(row["user_id"]))
+            rid = int(row["role_id"])
+            entry = guilds_map.setdefault(
+                gid_key,
+                {
+                    "self_assignable_role_ids": [],
+                    "users": {},
+                    "purchase_prices": {},
+                    "purchased_users": {},
+                },
+            )
+            purchased_map = entry.setdefault("purchased_users", {})
+            existing_p: set[int] = set()
+            for x in purchased_map.get(uid_key, []):
+                try:
+                    existing_p.add(int(x))
+                except (ValueError, TypeError):
+                    continue
+            existing_p.add(rid)
+            purchased_map[uid_key] = sorted(existing_p)
 
         tmp_path = self._role_backup_path.with_suffix(".json.tmp")
         try:
@@ -1240,10 +1387,13 @@ class ProxyStorage:
         if self._role_backup_path is None or not self._role_backup_path.exists():
             return
         with self._lock:
-            has_any = self._conn.execute(
+            has_any_toggle = self._conn.execute(
                 "SELECT 1 FROM user_toggleable_roles LIMIT 1"
             ).fetchone()
-        if has_any is None:
+            has_any_purchased = self._conn.execute(
+                "SELECT 1 FROM user_purchased_roles LIMIT 1"
+            ).fetchone()
+        if has_any_toggle is None or has_any_purchased is None:
             restored_guilds, restored_entries = self.restore_role_toggle_backup()
             if restored_guilds or restored_entries:
                 logger.info(
@@ -1326,6 +1476,54 @@ class ProxyStorage:
                                 VALUES (?, ?, ?)
                                 """,
                                 (gid, uid, rid_int),
+                            )
+                            if cur.rowcount and cur.rowcount > 0:
+                                restored_entries += 1
+
+                raw_prices = gdata.get("purchase_prices", {})
+                if isinstance(raw_prices, dict) and raw_prices:
+                    has_prices = self._conn.execute(
+                        "SELECT 1 FROM self_role_purchase_prices WHERE guild_id = ? LIMIT 1",
+                        (gid,),
+                    ).fetchone()
+                    if has_prices is None:
+                        for rid_key, raw_price in raw_prices.items():
+                            try:
+                                rid_int = int(rid_key)
+                                price_int = int(raw_price)
+                            except (ValueError, TypeError):
+                                continue
+                            if price_int <= 0:
+                                continue
+                            self._conn.execute(
+                                """
+                                INSERT OR IGNORE INTO self_role_purchase_prices (guild_id, role_id, price)
+                                VALUES (?, ?, ?)
+                                """,
+                                (gid, rid_int, price_int),
+                            )
+
+                purchased_map = gdata.get("purchased_users", {})
+                if isinstance(purchased_map, dict):
+                    now_str = _now_jst_str()
+                    for uid_key, rids in purchased_map.items():
+                        try:
+                            uid = int(uid_key)
+                        except (ValueError, TypeError):
+                            continue
+                        if not isinstance(rids, list):
+                            continue
+                        for rid in rids:
+                            try:
+                                rid_int = int(rid)
+                            except (ValueError, TypeError):
+                                continue
+                            cur = self._conn.execute(
+                                """
+                                INSERT OR IGNORE INTO user_purchased_roles (guild_id, user_id, role_id, price_paid, purchased_at)
+                                VALUES (?, ?, ?, 0, ?)
+                                """,
+                                (gid, uid, rid_int, now_str),
                             )
                             if cur.rowcount and cur.rowcount > 0:
                                 restored_entries += 1
