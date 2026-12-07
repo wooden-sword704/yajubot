@@ -20,6 +20,7 @@ from yajubot.ratelimit import retry_on_ratelimit, safe_discord_call
 from yajubot.cogs.proxy import (
     REPLY1_EMOJI,
     REPLY2_EMOJI,
+    strip_invisible_meta,
     strip_reply_header,
 )
 from yajubot.translator import (
@@ -125,7 +126,7 @@ class TranslateCog(commands.Cog):
         *,
         source_message: discord.Message | None = None,
     ) -> None:
-        cleaned = strip_reply_header(raw_text).strip()
+        cleaned = strip_invisible_meta(strip_reply_header(raw_text)).strip()
         if not cleaned:
             await interaction.response.send_message(
                 "翻訳するテキストがないやん！",
@@ -162,7 +163,8 @@ class TranslateCog(commands.Cog):
             cleaned, interaction.user, source_message=source_message
         )
 
-        output = f"{header}\n{translated}"[:DISCORD_MESSAGE_MAX_LENGTH]
+        safe_translated = strip_invisible_meta(translated)
+        output = f"{header}\n{safe_translated}"[:DISCORD_MESSAGE_MAX_LENGTH]
         bot_user = self.bot.user
         channel = interaction.channel
         webhook_channel: discord.TextChannel | None = None

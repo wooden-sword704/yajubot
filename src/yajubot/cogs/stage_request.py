@@ -413,12 +413,19 @@ class StageHandRaisePromptView(discord.ui.View):
 
         self._handled = True
         self.stop()
-        await interaction.response.defer(ephemeral=True)
+        # defer()/delete() 前に先行予約し、コマンド申請との同時送信による二重発行を防止する
+        self.cog.add_pending(self.guild_id, self.requester_id, None)
+        try:
+            await interaction.response.defer(ephemeral=True)
+        except Exception:
+            if self.cog._pending_requests.get((self.guild_id, self.requester_id)) is None:
+                self.cog.clear_pending(self.guild_id, self.requester_id)
+            raise
 
         if interaction.message is not None:
             try:
                 await interaction.message.delete()
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException, discord.RateLimited):
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException, discord.RateLimited, TimeoutError):
                 pass
 
         try:
@@ -429,13 +436,15 @@ class StageHandRaisePromptView(discord.ui.View):
                 mention=True,
                 reason=None,
             )
-        except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
+        except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+            if self.cog._pending_requests.get((self.guild_id, self.requester_id)) is None:
+                self.cog.clear_pending(self.guild_id, self.requester_id)
             try:
                 await interaction.followup.send(
                     "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
                     ephemeral=True,
                 )
-            except (discord.HTTPException, discord.RateLimited):
+            except (discord.HTTPException, discord.RateLimited, TimeoutError):
                 pass
             return
 

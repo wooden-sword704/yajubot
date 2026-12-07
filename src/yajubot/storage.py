@@ -1141,6 +1141,10 @@ class ProxyStorage:
                 raw_bytes = self._role_backup_path.read_bytes()
                 backup_dir.mkdir(parents=True, exist_ok=True)
                 tmp_path.write_bytes(raw_bytes)
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
                 os.replace(tmp_path, snapshot_path)
             except OSError as exc:
                 logger.warning("日次ロールバックアップのスナップショット作成に失敗しました: %s", exc)
@@ -1374,6 +1378,10 @@ class ProxyStorage:
                 json.dumps(backup, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
             os.replace(tmp_path, self._role_backup_path)
         except OSError as exc:
             logger.warning("非暗号化ロールバックアップの保存に失敗しました: %s", exc)
@@ -1437,10 +1445,16 @@ class ProxyStorage:
                         continue
 
                     cur_gs = self._get_guild_settings_locked(gid)
+                    sub_plan_rows = self._conn.execute(
+                        "SELECT role_id FROM sub_role_plans WHERE guild_id = ?",
+                        (gid,),
+                    ).fetchall()
+                    sub_plan_ids = {int(r["role_id"]) for r in sub_plan_rows}
                     blocked_rids = (
                         set(cur_gs.admin_role_ids)
                         | set(cur_gs.stage_mod_role_ids)
                         | set(cur_gs.proxy_role_ids)
+                        | sub_plan_ids
                         | extra_excluded
                     )
 
@@ -1481,6 +1495,8 @@ class ProxyStorage:
                                 try:
                                     rid_int = int(rid)
                                 except (ValueError, TypeError):
+                                    continue
+                                if rid_int in blocked_rids:
                                     continue
                                 cur = self._conn.execute(
                                     """
@@ -1529,6 +1545,8 @@ class ProxyStorage:
                                 try:
                                     rid_int = int(rid)
                                 except (ValueError, TypeError):
+                                    continue
+                                if rid_int in blocked_rids:
                                     continue
                                 cur = self._conn.execute(
                                     """
@@ -1925,6 +1943,46 @@ class ProxyStorage:
                     """,
                     (int(next_billing_ts), guild_id, user_id, role_id),
                 )
+
+    def try_renew_subscription_billing(
+        self,
+        guild_id: int,
+        user_id: int,
+        role_id: int,
+        cost: int,
+        next_billing_ts: int,
+    ) -> tuple[bool, int]:
+        """タドコイン残高の減算と次回引き落とし日時の更新を単一トランザクションで実行する。"""
+        spend = int(cost)
+        if spend <= 0:
+            return False, self.get_tadocoin_balance(guild_id, user_id)
+        with self._lock:
+            with self._immediate_tx_locked():
+                row = self._conn.execute(
+                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                current = int(row["balance"]) if row is not None else 0
+                if current < spend:
+                    return False, current
+                new_balance = current - spend
+                self._conn.execute(
+                    """
+                    INSERT INTO tadocoin_balances (guild_id, user_id, balance)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
+                    """,
+                    (guild_id, user_id, new_balance),
+                )
+                self._conn.execute(
+                    """
+                    UPDATE user_role_subscriptions
+                    SET next_billing_ts = ?
+                    WHERE guild_id = ? AND user_id = ? AND role_id = ?
+                    """,
+                    (int(next_billing_ts), guild_id, user_id, role_id),
+                )
+                return True, new_balance
 
     def is_sub_notify_muted(
         self, guild_id: int, user_id: int, *, role_id: int | None = None

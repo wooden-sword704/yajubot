@@ -129,6 +129,72 @@ async def _fetch_fresh_member(
         return guild.get_member(user.id)
 
 
+async def grant_role_safely(
+    guild: discord.Guild,
+    member: discord.Member,
+    role: discord.Role,
+    *,
+    reason: str,
+    already_had_role: bool = False,
+) -> tuple[str, discord.Member]:
+    """ロールを付与し、通信断時は再確認・ロールバックまで行って結果を返す。
+
+    戻り値 status:
+      - "granted": 付与成功を確認
+      - "not_granted": 未付与またはロールバック（解除）成功を確認（安全に返金可能）
+      - "uncertain": 通信断継続により付与成否もロールバックも確認不能（即返金禁止）
+    """
+    try:
+        await member.add_roles(role, reason=reason)
+        return "granted", member
+    except discord.Forbidden:
+        return "not_granted", member
+    except (
+        discord.HTTPException,
+        discord.RateLimited,
+        aiohttp.ClientError,
+        TimeoutError,
+    ):
+        pass
+
+    # 通信断でレスポンスが欠落した可能性があるため、最新状態を最大2回確認する
+    for attempt in range(2):
+        if attempt > 0:
+            await asyncio.sleep(1.0)
+        try:
+            checked = await guild.fetch_member(member.id)
+            if any(r.id == role.id for r in checked.roles):
+                return "granted", checked
+            return "not_granted", checked
+        except discord.NotFound:
+            return "not_granted", member
+        except (
+            discord.Forbidden,
+            discord.HTTPException,
+            discord.RateLimited,
+            aiohttp.ClientError,
+            TimeoutError,
+        ):
+            continue
+
+    # 元々所持していたロール（サブスク等）の場合は誤剥奪を防ぐため解除しない
+    if already_had_role:
+        return "granted", member
+
+    # 状態確認もできない場合は、付与済みロールの無償残存を防ぐため解除を試行する
+    try:
+        await member.remove_roles(role, reason=f"{reason} 失敗に伴うロールバック")
+        return "not_granted", member
+    except (
+        discord.Forbidden,
+        discord.HTTPException,
+        discord.RateLimited,
+        aiohttp.ClientError,
+        TimeoutError,
+    ):
+        return "uncertain", member
+
+
 def resolve_user_eligible_roles(
     storage: ProxyStorage,
     guild: discord.Guild,
@@ -152,9 +218,11 @@ def resolve_user_eligible_roles(
     recorded_ids = storage.get_user_toggleable_roles(guild.id, member.id)
     purchased_ids = storage.get_user_purchased_roles(guild.id, member.id)
     sub_plan_ids = set(storage.get_sub_role_plans(guild.id).keys())
+    active_sub_ids = set(storage.get_user_subscriptions(guild.id, member.id).keys())
+    blocked_sub_ids = (sub_plan_ids | active_sub_ids) - purchased_ids
     eligible_ids = (
         set(valid_roles.keys()) & (current_member_role_ids | recorded_ids | purchased_ids)
-    ) - (sub_plan_ids - purchased_ids)
+    ) - blocked_sub_ids
 
     eligible_roles = sorted(
         (valid_roles[rid] for rid in eligible_ids),
@@ -314,7 +382,8 @@ class SelfRoleToggleView(discord.ui.View):
             return
         if self.on_back is not None:
             await self.on_back(interaction)
-            self.stop()
+            if interaction.response.is_done():
+                self.stop()
 
     def _make_select_callback(self, chunk_role_ids: set[int]):
         async def _callback(interaction: discord.Interaction) -> None:
@@ -387,47 +456,57 @@ class SelfRoleToggleView(discord.ui.View):
             notes: list[str] = []
             error_msg: str | None = None
 
+            # 途中失敗時に先行成功ロールの履歴・表示が壊れないよう1ロールずつ処理する
             try:
-                if to_add:
-                    await member.add_roles(*to_add, reason="/role によるロール付与")
-                    added_roles = to_add
+                for role in to_add:
+                    await member.add_roles(role, reason="/role によるロール付与")
+                    added_roles.append(role)
                     await asyncio.to_thread(
                         self.bot.storage.remove_user_toggleable_roles,
                         guild.id,
                         member.id,
-                        [r.id for r in added_roles],
+                        [role.id],
                     )
+                if added_roles:
                     notes.append("付与: " + " ".join(r.mention for r in added_roles))
-                if to_remove:
-                    # 通信断でロール解除だけ成功した場合の再付与権消失を防ぐため、履歴を先行記録する
-                    remove_ids = [r.id for r in to_remove]
-                    prev_recorded = self.bot.storage.get_user_toggleable_roles(
-                        guild.id, member.id
-                    )
-                    newly_recorded = [rid for rid in remove_ids if rid not in prev_recorded]
-                    if newly_recorded:
+
+                prev_recorded = (
+                    self.bot.storage.get_user_toggleable_roles(guild.id, member.id)
+                    if to_remove
+                    else set()
+                )
+                for role in to_remove:
+                    # 通信断でロール解除だけ成功した場合の再付与権消失を防ぐため、1件ずつ履歴を先行記録する
+                    was_recorded = role.id in prev_recorded
+                    if not was_recorded:
                         await asyncio.to_thread(
                             self.bot.storage.record_user_toggleable_roles,
                             guild.id,
                             member.id,
-                            newly_recorded,
+                            [role.id],
                         )
                     try:
-                        await member.remove_roles(*to_remove, reason="/role によるロール解除")
+                        await member.remove_roles(role, reason="/role によるロール解除")
                     except discord.Forbidden:
-                        if newly_recorded:
+                        if not was_recorded:
                             await asyncio.to_thread(
                                 self.bot.storage.remove_user_toggleable_roles,
                                 guild.id,
                                 member.id,
-                                newly_recorded,
+                                [role.id],
                             )
                         raise
-                    removed_roles = to_remove
+                    prev_recorded.add(role.id)
+                    removed_roles.append(role)
+                if removed_roles:
                     notes.append("解除: " + " ".join(r.mention for r in removed_roles))
                 if not to_add and not to_remove:
                     notes.append("変更はなかったゾ。")
             except discord.Forbidden:
+                if added_roles and not any(n.startswith("付与: ") for n in notes):
+                    notes.append("付与: " + " ".join(r.mention for r in added_roles))
+                if removed_roles and not any(n.startswith("解除: ") for n in notes):
+                    notes.append("解除: " + " ".join(r.mention for r in removed_roles))
                 error_msg = "Bot の権限不足、またはロール順位が Bot より高いため変更できなかったゾ。"
             except (
                 discord.HTTPException,
@@ -435,6 +514,10 @@ class SelfRoleToggleView(discord.ui.View):
                 aiohttp.ClientError,
                 TimeoutError,
             ):
+                if added_roles and not any(n.startswith("付与: ") for n in notes):
+                    notes.append("付与: " + " ".join(r.mention for r in added_roles))
+                if removed_roles and not any(n.startswith("解除: ") for n in notes):
+                    notes.append("解除: " + " ".join(r.mention for r in removed_roles))
                 error_msg = "ロールの更新中にエラーが発生したゾ。時間をおいて再度試してくれよな～"
 
             updated_role_ids = (
@@ -616,7 +699,8 @@ class OneTimeRoleShopView(discord.ui.View):
             return
         if self.on_back is not None:
             await self.on_back(interaction)
-            self.stop()
+            if interaction.response.is_done():
+                self.stop()
 
     async def _on_prev_page(self, interaction: discord.Interaction) -> None:
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
@@ -643,11 +727,15 @@ class OneTimeRoleShopView(discord.ui.View):
             page=self.page - 1,
             on_back=self.on_back,
         )
-        await interaction.response.edit_message(
-            embed=build_one_time_shop_embed(shop_items, balance),
-            view=next_view,
-        )
-        self.stop()
+        try:
+            await interaction.response.edit_message(
+                embed=build_one_time_shop_embed(shop_items, balance),
+                view=next_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            next_view.stop()
+        else:
+            self.stop()
 
     async def _on_next_page(self, interaction: discord.Interaction) -> None:
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
@@ -674,11 +762,15 @@ class OneTimeRoleShopView(discord.ui.View):
             page=self.page + 1,
             on_back=self.on_back,
         )
-        await interaction.response.edit_message(
-            embed=build_one_time_shop_embed(shop_items, balance),
-            view=next_view,
-        )
-        self.stop()
+        try:
+            await interaction.response.edit_message(
+                embed=build_one_time_shop_embed(shop_items, balance),
+                view=next_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            next_view.stop()
+        else:
+            self.stop()
 
     async def _on_select(self, interaction: discord.Interaction) -> None:
         guild = interaction.guild
@@ -810,26 +902,15 @@ class OneTimeRoleShopView(discord.ui.View):
                     pass
                 return
 
-            granted = False
-            try:
-                await member.add_roles(role, reason="/role 買い切りロール購入")
-                granted = True
-            except discord.Forbidden:
-                granted = False
-            except (
-                discord.HTTPException,
-                discord.RateLimited,
-                aiohttp.ClientError,
-                TimeoutError,
-            ):
-                try:
-                    checked_member = await guild.fetch_member(member.id)
-                    granted = any(r.id == rid for r in checked_member.roles)
-                    member = checked_member
-                except Exception:
-                    granted = False
-
-            if not granted:
+            already_had_role = any(r.id == rid for r in member.roles)
+            grant_status, member = await grant_role_safely(
+                guild,
+                member,
+                role,
+                reason="/role 買い切りロール購入",
+                already_had_role=already_had_role,
+            )
+            if grant_status == "not_granted":
                 self.bot.storage.add_tadocoin(guild.id, member.id, price)
                 try:
                     await interaction.followup.send(
@@ -841,6 +922,32 @@ class OneTimeRoleShopView(discord.ui.View):
                     discord.HTTPException,
                     aiohttp.ClientError,
                     discord.RateLimited,
+                    TimeoutError,
+                ):
+                    pass
+                return
+            if grant_status == "uncertain":
+                # 通信断継続で付与成否・ロールバックとも確認できない場合は無償付与＋返金を防ぐため購入記録を確定させる
+                await asyncio.to_thread(
+                    self.bot.storage.record_user_purchased_role,
+                    guild.id,
+                    member.id,
+                    rid,
+                    price_paid=price,
+                )
+                if rid in active_sub_ids:
+                    self.bot.storage.unsubscribe_user_role(guild.id, member.id, rid)
+                try:
+                    await interaction.followup.send(
+                        f"通信エラーにより {role.mention} の付与完了を確認できなかったゾ。購入履歴は記録済みなので、付与されていない場合は「🏷️ ロール付け外し」から無料で付与できるゾ。",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                    TimeoutError,
                 ):
                     pass
                 return
@@ -995,11 +1102,15 @@ class RoleMenuView(discord.ui.View):
             current_role_ids,
             on_back=self._return_to_menu,
         )
-        await interaction.response.edit_message(
-            embed=build_user_role_panel_embed(eligible_roles, current_role_ids),
-            view=next_view,
-        )
-        self.stop()
+        try:
+            await interaction.response.edit_message(
+                embed=build_user_role_panel_embed(eligible_roles, current_role_ids),
+                view=next_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            next_view.stop()
+        else:
+            self.stop()
 
     @discord.ui.button(
         label="🛒 買い切りロール購入", style=discord.ButtonStyle.success, row=0
@@ -1037,11 +1148,15 @@ class RoleMenuView(discord.ui.View):
             shop_items,
             on_back=self._return_to_menu,
         )
-        await interaction.response.edit_message(
-            embed=build_one_time_shop_embed(shop_items, balance),
-            view=next_view,
-        )
-        self.stop()
+        try:
+            await interaction.response.edit_message(
+                embed=build_one_time_shop_embed(shop_items, balance),
+                view=next_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            next_view.stop()
+        else:
+            self.stop()
 
     @discord.ui.button(
         label="👑 サブスクロール（週次）", style=discord.ButtonStyle.secondary, row=0
@@ -1081,11 +1196,15 @@ class RoleMenuView(discord.ui.View):
             subs,
             on_back=self._return_to_menu,
         )
-        await interaction.response.edit_message(
-            embed=build_sub_role_embed(guild, plans, subs, balance),
-            view=next_view,
-        )
-        self.stop()
+        try:
+            await interaction.response.edit_message(
+                embed=build_sub_role_embed(guild, plans, subs, balance),
+                view=next_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            next_view.stop()
+        else:
+            self.stop()
 
 
 @app_commands.guild_only()

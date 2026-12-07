@@ -744,6 +744,22 @@ class RouletteModeSelectView(discord.ui.View):
                 return
 
         async with self.cog._get_roulette_lock(self.roulette_id):
+            fresh_roulette = self.cog.bot.storage.get_roulette(self.roulette_id)
+            if fresh_roulette is None:
+                try:
+                    await interaction.edit_original_response(
+                        content="このルーレットはすでに開始・終了または削除されているゾ。",
+                        view=None,
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, TimeoutError):
+                    pass
+                return
+            roulette = fresh_roulette
+            rollback_status = (
+                "waiting_start"
+                if int(time.time()) >= roulette.deadline_ts
+                else roulette.status
+            )
             claimed = self.cog.bot.storage.try_claim_roulette_status(
                 self.roulette_id, ("open", "waiting_start"), "closed"
             )
@@ -753,7 +769,7 @@ class RouletteModeSelectView(discord.ui.View):
                         content="このルーレットはすでに開始・終了または削除されているゾ。",
                         view=None,
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, TimeoutError):
                     pass
                 return
 
@@ -762,7 +778,7 @@ class RouletteModeSelectView(discord.ui.View):
             )
             if not candidates:
                 self.cog.bot.storage.set_roulette_status(
-                    self.roulette_id, roulette.status
+                    self.roulette_id, rollback_status
                 )
                 try:
                     await interaction.edit_original_response(
@@ -783,14 +799,14 @@ class RouletteModeSelectView(discord.ui.View):
             if not isinstance(channel, (discord.TextChannel, discord.Thread)):
                 export_view.stop()
                 self.cog.bot.storage.set_roulette_status(
-                    self.roulette_id, roulette.status
+                    self.roulette_id, rollback_status
                 )
                 try:
                     await interaction.edit_original_response(
                         content="結果の送信先チャンネルが見つからないため選抜を中断したゾ。",
                         view=None,
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, TimeoutError):
                     pass
                 return
             try:
@@ -798,7 +814,7 @@ class RouletteModeSelectView(discord.ui.View):
             except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 export_view.stop()
                 self.cog.bot.storage.set_roulette_status(
-                    self.roulette_id, roulette.status
+                    self.roulette_id, rollback_status
                 )
                 try:
                     await interaction.edit_original_response(
@@ -908,6 +924,22 @@ class RouletteEliminationCountView(discord.ui.View):
                 return
 
         async with self.cog._get_roulette_lock(self.roulette_id):
+            fresh_roulette = self.cog.bot.storage.get_roulette(self.roulette_id)
+            if fresh_roulette is None:
+                try:
+                    await interaction.edit_original_response(
+                        content="このルーレットはすでに開始・終了または削除されているゾ。",
+                        view=None,
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, TimeoutError):
+                    pass
+                return
+            roulette = fresh_roulette
+            rollback_status = (
+                "waiting_start"
+                if int(time.time()) >= roulette.deadline_ts
+                else roulette.status
+            )
             claimed = self.cog.bot.storage.try_claim_roulette_status(
                 self.roulette_id, ("open", "waiting_start"), "running_elimination"
             )
@@ -917,7 +949,7 @@ class RouletteEliminationCountView(discord.ui.View):
                         content="このルーレットはすでに開始・終了または削除されているゾ。",
                         view=None,
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, TimeoutError):
                     pass
                 return
 
@@ -926,7 +958,7 @@ class RouletteEliminationCountView(discord.ui.View):
             )
             if len(candidates) < 2:
                 self.cog.bot.storage.set_roulette_status(
-                    self.roulette_id, roulette.status
+                    self.roulette_id, rollback_status
                 )
                 try:
                     await interaction.edit_original_response(
@@ -944,14 +976,14 @@ class RouletteEliminationCountView(discord.ui.View):
             if not isinstance(channel, (discord.TextChannel, discord.Thread)):
                 view.stop()
                 self.cog.bot.storage.set_roulette_status(
-                    self.roulette_id, roulette.status
+                    self.roulette_id, rollback_status
                 )
                 try:
                     await interaction.edit_original_response(
                         content="送信先チャンネルが見つからないため脱落選抜を開始できなかったゾ。",
                         view=None,
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, TimeoutError):
                     pass
                 return
             try:
@@ -962,7 +994,7 @@ class RouletteEliminationCountView(discord.ui.View):
             except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 view.stop()
                 self.cog.bot.storage.set_roulette_status(
-                    self.roulette_id, roulette.status
+                    self.roulette_id, rollback_status
                 )
                 try:
                     await interaction.edit_original_response(
@@ -1359,7 +1391,7 @@ class RouletteCog(commands.Cog):
                 current = self.bot.storage.get_roulette(roulette.id)
                 if current is None or current.status != "waiting_start":
                     continue
-                channel = self.bot.get_channel(current.channel_id)
+                channel = await self._resolve_channel(current.channel_id)
                 if isinstance(channel, (discord.TextChannel, discord.Thread)):
                     view = discord.ui.View(timeout=None)
                     view.add_item(

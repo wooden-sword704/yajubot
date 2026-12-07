@@ -481,6 +481,23 @@ class OthelloLobbyView(discord.ui.View):
         _ACTIVE_OTHELLO_LOBBIES.discard(self)
         super().stop()
 
+    def _refund_single_player(self, user_id: int) -> bool:
+        """参加者をロビーから除外し、未返金分を1回だけ返金する。"""
+        if user_id not in self.players:
+            return False
+        self.players.remove(user_id)
+        if self.bet > 0:
+            self.bot.storage.add_tadocoin(self.guild_id, user_id, self.bet)
+        return True
+
+    def _refund_all_players(self) -> None:
+        """ロビー内の全参加者を空にして1回だけ返金する（cog_unload 等との二重返金防止）。"""
+        to_refund = list(self.players)
+        self.players.clear()
+        if self.bet > 0:
+            for uid in to_refund:
+                self.bot.storage.add_tadocoin(self.guild_id, uid, self.bet)
+
     def build_embed(self) -> discord.Embed:
         bet_text = f"**{self.bet:,}** タドコイン" if self.bet > 0 else "無料（賭けなし）"
         embed = discord.Embed(
@@ -553,34 +570,38 @@ class OthelloLobbyView(discord.ui.View):
                     embed=self.build_embed(), view=self
                 )
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
-                if interaction.user.id in self.players:
-                    self.players.remove(interaction.user.id)
-                if self.bet > 0:
-                    self.bot.storage.add_tadocoin(
-                        self.guild_id, interaction.user.id, self.bet
-                    )
+                if not self.is_closed:
+                    self._refund_single_player(interaction.user.id)
 
     @discord.ui.button(label="抜ける / 解散", style=discord.ButtonStyle.secondary)
     async def leave_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            return
         async with self.lock:
             self._lobby_message = interaction.message
             if self.is_closed:
-                await interaction.response.send_message(
-                    "このロビーはすでに終了しているゾ。", ephemeral=True
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "このロビーはすでに終了しているゾ。", ephemeral=True
+                    ),
+                    context="othello.leave_closed",
                 )
                 return
             if interaction.user.id not in self.players:
-                await interaction.response.send_message(
-                    "このロビーに参加していないゾ。", ephemeral=True
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "このロビーに参加していないゾ。", ephemeral=True
+                    ),
+                    context="othello.leave_not_member",
                 )
                 return
             if interaction.user.id == self.host_id:
                 self.is_closed = True
-                if self.bet > 0:
-                    for uid in self.players:
-                        self.bot.storage.add_tadocoin(self.guild_id, uid, self.bet)
+                self._refund_all_players()
                 self.stop()
                 embed = discord.Embed(
                     title="オセロ募集解散",
@@ -588,31 +609,32 @@ class OthelloLobbyView(discord.ui.View):
                     color=discord.Color.dark_grey(),
                 )
                 try:
-                    await interaction.response.edit_message(embed=embed, view=None)
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
-                    pass
+                    await interaction.edit_original_response(embed=embed, view=None)
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                    if self._lobby_message is not None:
+                        await safe_discord_call(
+                            lambda: self._lobby_message.edit(embed=embed, view=None),  # type: ignore[union-attr]
+                            context="othello.leave_host_fallback",
+                        )
                 return
 
-            self.players.remove(interaction.user.id)
-            if self.bet > 0:
-                self.bot.storage.add_tadocoin(
-                    self.guild_id, interaction.user.id, self.bet
-                )
+            self._refund_single_player(interaction.user.id)
+            embed = self.build_embed()
             try:
-                await interaction.response.edit_message(
-                    embed=self.build_embed(), view=self
-                )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
-                pass
+                await interaction.edit_original_response(embed=embed, view=self)
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                if self._lobby_message is not None:
+                    await safe_discord_call(
+                        lambda: self._lobby_message.edit(embed=embed, view=self),  # type: ignore[union-attr]
+                        context="othello.leave_fallback",
+                    )
 
     async def on_timeout(self) -> None:
         async with self.lock:
             if self.is_closed:
                 return
             self.is_closed = True
-            if self.bet > 0:
-                for uid in self.players:
-                    self.bot.storage.add_tadocoin(self.guild_id, uid, self.bet)
+            self._refund_all_players()
             self.stop()
             if self._lobby_message is not None:
                 embed = discord.Embed(
@@ -678,7 +700,7 @@ class OthelloLobbyView(discord.ui.View):
                 await interaction.edit_original_response(
                     embed=embed, attachments=[file], view=board_view
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 board_view.game.is_aborted = True
                 board_view._settle_bets_if_needed()
                 board_view.stop()
@@ -718,7 +740,9 @@ class OthelloModeSelectView(discord.ui.View):
             )
             return
         if self._chosen:
-            await interaction.response.defer()
+            await interaction.response.send_message(
+                "すでに選択済みだゾ。", ephemeral=True
+            )
             return
         if self.bet > 0:
             ok, bal = self.bot.storage.try_spend_tadocoin(
@@ -740,11 +764,10 @@ class OthelloModeSelectView(discord.ui.View):
             await interaction.response.edit_message(
                 embed=lobby.build_embed(), view=lobby
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             lobby.is_closed = True
+            lobby._refund_all_players()
             lobby.stop()
-            if self.bet > 0:
-                self.bot.storage.add_tadocoin(self.guild_id, self.host_id, self.bet)
 
     @discord.ui.button(label="AI対戦", style=discord.ButtonStyle.success)
     async def ai_btn(
@@ -756,7 +779,9 @@ class OthelloModeSelectView(discord.ui.View):
             )
             return
         if self._chosen:
-            await interaction.response.defer()
+            await interaction.response.send_message(
+                "すでに選択済みだゾ。", ephemeral=True
+            )
             return
         self._chosen = True
         self.stop()
@@ -807,7 +832,9 @@ class OthelloAiDifficultyView(discord.ui.View):
             )
             return
         if self._chosen:
-            await interaction.response.defer()
+            await interaction.response.send_message(
+                "すでに選択済みだゾ。", ephemeral=True
+            )
             return
         self._chosen = True
         self.stop()
@@ -862,7 +889,9 @@ class OthelloAiDifficultyView(discord.ui.View):
             )
             return
         if self._chosen:
-            await interaction.response.defer()
+            await interaction.response.send_message(
+                "すでに選択済みだゾ。", ephemeral=True
+            )
             return
         self._chosen = True
         self.stop()
@@ -888,9 +917,7 @@ class OthelloCog(commands.Cog):
             if lobby.bot is not self.bot or lobby.is_closed:
                 continue
             lobby.is_closed = True
-            if lobby.bet > 0:
-                for uid in list(lobby.players):
-                    self.bot.storage.add_tadocoin(lobby.guild_id, uid, lobby.bet)
+            lobby._refund_all_players()
             lobby.stop()
         for board in list(_ACTIVE_OTHELLO_BOARDS):
             if board.bot is not self.bot or board._payout_done:

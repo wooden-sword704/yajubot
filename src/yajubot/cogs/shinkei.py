@@ -808,23 +808,31 @@ class ShinkeiBoardView(discord.ui.View):
                 )
         finally:
             if not busy_cleared:
-                self.game.first_pick = None
-                self.game.second_pick = None
-                self.game.is_busy = False
-                self._rebuild_buttons()
-                self._render_seq += 1
-                if not self.game.is_aborted and not self.game.is_finished and self._board_message is not None:
-                    try:
-                        loop = asyncio.get_running_loop()
-                        loop.create_task(
-                            self._sync_board_message(
-                                interaction,
-                                self.build_embed("盤面を復旧したゾ。次のカードを選んでくれよな～"),
-                                target_seq=self._render_seq,
-                            )
+                async def _recover_busy_state() -> None:
+                    recover_embed: discord.Embed | None = None
+                    recover_seq = 0
+                    async with self.game.lock:
+                        if self.game.is_busy:
+                            self.game.first_pick = None
+                            self.game.second_pick = None
+                            self.game.is_busy = False
+                            self._rebuild_buttons()
+                            self._render_seq += 1
+                            recover_seq = self._render_seq
+                            if not self.game.is_aborted and not self.game.is_finished:
+                                recover_embed = self.build_embed(
+                                    "盤面を復旧したゾ。次のカードを選んでくれよな～"
+                                )
+                    if recover_embed is not None and self._board_message is not None:
+                        await self._sync_board_message(
+                            interaction, recover_embed, target_seq=recover_seq
                         )
-                    except RuntimeError:
-                        pass
+
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(_recover_busy_state())
+                except RuntimeError:
+                    pass
 
 
 class ShinkeiQuitConfirmView(discord.ui.View):
@@ -1186,7 +1194,9 @@ class ShinkeiModeSelectView(discord.ui.View):
             )
             return
         if self._chosen:
-            await interaction.response.defer()
+            await interaction.response.send_message(
+                "すでに選択済みだゾ。", ephemeral=True
+            )
             return
         if interaction.guild is None:
             return
@@ -1223,7 +1233,9 @@ class ShinkeiModeSelectView(discord.ui.View):
             )
             return
         if self._chosen:
-            await interaction.response.defer()
+            await interaction.response.send_message(
+                "すでに選択済みだゾ。", ephemeral=True
+            )
             return
         self._chosen = True
         lobby = ShinkeiLobbyView(
@@ -1253,7 +1265,9 @@ class ShinkeiModeSelectView(discord.ui.View):
             )
             return
         if self._chosen:
-            await interaction.response.defer()
+            await interaction.response.send_message(
+                "すでに選択済みだゾ。", ephemeral=True
+            )
             return
         self._chosen = True
         self.stop()
@@ -1325,7 +1339,9 @@ class ShinkeiDifficultySelectView(discord.ui.View):
             )
             return
         if self._chosen:
-            await interaction.response.defer()
+            await interaction.response.send_message(
+                "すでに選択済みだゾ。", ephemeral=True
+            )
             return
         if interaction.guild is None:
             return

@@ -77,7 +77,7 @@ def _is_retryable_discord_error(
         status = getattr(error, "status", None)
         if isinstance(status, int) and 500 <= status < 600:
             return True, 0.75
-    if isinstance(error, aiohttp.ClientError):
+    if isinstance(error, (aiohttp.ClientError, TimeoutError)):
         return True, 0.5
     return False, 0.0
 
@@ -99,6 +99,7 @@ async def retry_on_ratelimit(
             discord.RateLimited,
             discord.HTTPException,
             aiohttp.ClientError,
+            TimeoutError,
         ) as exc:
             retryable, delay = _is_retryable_discord_error(
                 exc, retry_network_errors=retry_network_errors
@@ -140,6 +141,7 @@ async def safe_discord_call(
         discord.RateLimited,
         discord.HTTPException,
         aiohttp.ClientError,
+        TimeoutError,
     ) as exc:
         logger.warning(
             "Discord API 呼び出しに失敗しました%s: %s",

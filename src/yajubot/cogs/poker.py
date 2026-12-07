@@ -356,8 +356,35 @@ class PokerTableView(discord.ui.View):
             self.table.get_legal_actions(cp.user_id) if cp is not None else None
         )
 
-        # Row 0: 手番アクション
+        # Row 0: 手番アクション（遅延・異クライアント連打での誤実行を防ぐためハンド・フェーズを束縛）
         if legal is not None:
+            expected_hand = self.table.hand_number
+            expected_phase = self.table.phase
+
+            async def _cb_check_or_call(interaction: discord.Interaction) -> None:
+                await self.handle_player_action(
+                    interaction,
+                    "check_or_call",
+                    expected_hand=expected_hand,
+                    expected_phase=expected_phase,
+                )
+
+            async def _cb_all_in(interaction: discord.Interaction) -> None:
+                await self.handle_player_action(
+                    interaction,
+                    "all_in",
+                    expected_hand=expected_hand,
+                    expected_phase=expected_phase,
+                )
+
+            async def _cb_fold(interaction: discord.Interaction) -> None:
+                await self.handle_player_action(
+                    interaction,
+                    "fold",
+                    expected_hand=expected_hand,
+                    expected_phase=expected_phase,
+                )
+
             check_call_label = (
                 "チェック" if legal.can_check else f"コール ({legal.to_call:,})"
             )
@@ -366,7 +393,7 @@ class PokerTableView(discord.ui.View):
                 style=discord.ButtonStyle.primary,
                 row=0,
             )
-            check_call_btn.callback = self._on_check_or_call
+            check_call_btn.callback = _cb_check_or_call
             self.add_item(check_call_btn)
 
             if legal.can_bet_or_raise:
@@ -385,7 +412,7 @@ class PokerTableView(discord.ui.View):
                     style=discord.ButtonStyle.danger,
                     row=0,
                 )
-                all_in_btn.callback = self._on_all_in
+                all_in_btn.callback = _cb_all_in
                 self.add_item(all_in_btn)
 
             fold_btn = discord.ui.Button(
@@ -393,7 +420,7 @@ class PokerTableView(discord.ui.View):
                 style=discord.ButtonStyle.secondary,
                 row=0,
             )
-            fold_btn.callback = self._on_fold
+            fold_btn.callback = _cb_fold
             self.add_item(fold_btn)
 
         # Row 1: 盤面を変更しない補助ボタン（誰がいつ押しても安全）
@@ -666,15 +693,25 @@ class PokerTableView(discord.ui.View):
         await interaction.response.send_message(POKER_HELP_TEXT, ephemeral=True)
 
     async def _on_next_hand(self, interaction: discord.Interaction) -> None:
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            return
         async with self.lock:
             if self.is_closed or self.table.phase != "SHOWDOWN":
-                await interaction.response.send_message(
-                    "今は次のハンドを開始できないゾ。", ephemeral=True
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "今は次のハンドを開始できないゾ。", ephemeral=True
+                    ),
+                    context="poker.next_hand_invalid",
                 )
                 return
             if self.table.get_player(interaction.user.id) is None:
-                await interaction.response.send_message(
-                    "このテーブルに参加していないゾ。", ephemeral=True
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "このテーブルに参加していないゾ。", ephemeral=True
+                    ),
+                    context="poker.next_hand_not_member",
                 )
                 return
             try:
@@ -682,21 +719,27 @@ class PokerTableView(discord.ui.View):
             except ValueError as exc:
                 self._close_and_cashout_all()
                 self._build_controls()
+                embed = self.build_embed()
                 try:
-                    await interaction.response.edit_message(
-                        embed=self.build_embed(), view=None
-                    )
-                    await interaction.followup.send(str(exc), ephemeral=True)
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
-                    pass
+                    await interaction.edit_original_response(embed=embed, view=None)
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                    if self._board_message is not None:
+                        await safe_discord_call(
+                            lambda: self._board_message.edit(embed=embed, view=None),  # type: ignore[union-attr]
+                            context="poker.next_hand_close_fallback",
+                        )
+                await safe_discord_call(
+                    lambda: interaction.followup.send(str(exc), ephemeral=True),
+                    context="poker.next_hand_err",
+                )
                 return
 
             self._post_action_housekeeping()
             embed = self.build_embed()
             view_arg: discord.ui.View | None = None if self.is_closed else self
             try:
-                await interaction.response.edit_message(embed=embed, view=view_arg)
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited) as exc:
+                await interaction.edit_original_response(embed=embed, view=view_arg)
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError) as exc:
                 logger.warning("ポーカー盤面の更新に失敗したゾ: %s", exc)
                 if self._board_message is not None:
                     await safe_discord_call(
@@ -705,25 +748,45 @@ class PokerTableView(discord.ui.View):
                     )
 
     async def _on_cashout_leave(self, interaction: discord.Interaction) -> None:
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            return
         async with self.lock:
             if self.is_closed or self.table.phase != "SHOWDOWN":
-                await interaction.response.send_message(
-                    "精算離脱はハンド終了後（ショーダウン後）にできるゾ。",
-                    ephemeral=True,
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "精算離脱はハンド終了後（ショーダウン後）にできるゾ。",
+                        ephemeral=True,
+                    ),
+                    context="poker.cashout_invalid",
                 )
                 return
             player = self.table.get_player(interaction.user.id)
             if player is None:
-                await interaction.response.send_message(
-                    "このテーブルに参加していないゾ。", ephemeral=True
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "このテーブルに参加していないゾ。", ephemeral=True
+                    ),
+                    context="poker.cashout_not_member",
                 )
                 return
 
             refund_chips = player.chips
             self._refund_player(player.user_id, refund_chips)
+            removed_idx = next(
+                (i for i, p in enumerate(self.table.players) if p.user_id == interaction.user.id),
+                None,
+            )
             self.table.players = [
                 p for p in self.table.players if p.user_id != interaction.user.id
             ]
+            if removed_idx is not None and self.table.players:
+                if removed_idx < self.table.dealer_idx:
+                    self.table.dealer_idx -= 1
+                self.table.dealer_idx %= len(self.table.players)
+            else:
+                self.table.dealer_idx = 0
             self.table.last_action_text = f"<@{interaction.user.id}> が精算して離脱したゾ"
 
             survivors = [p for p in self.table.players if p.chips > 0]
@@ -738,8 +801,8 @@ class PokerTableView(discord.ui.View):
             embed = self.build_embed()
             view_arg: discord.ui.View | None = None if self.is_closed else self
             try:
-                await interaction.response.edit_message(embed=embed, view=view_arg)
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                await interaction.edit_original_response(embed=embed, view=view_arg)
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 if self._board_message is not None:
                     await safe_discord_call(
                         lambda: self._board_message.edit(embed=embed, view=view_arg),  # type: ignore[union-attr]
@@ -859,6 +922,23 @@ class PokerLobbyView(discord.ui.View):
         _ACTIVE_POKER_LOBBIES.discard(self)
         super().stop()
 
+    def _refund_single_player(self, user_id: int) -> bool:
+        """参加者をロビーから除外し、未返金分を1回だけ返金する。"""
+        if user_id not in self.players:
+            return False
+        self.players.remove(user_id)
+        if self.is_real_tadocoin:
+            self.bot.storage.add_tadocoin(self.guild_id, user_id, self.buy_in)
+        return True
+
+    def _refund_all_players(self) -> None:
+        """ロビー内の全参加者を空にして1回だけ返金する（cog_unload 等との二重返金防止）。"""
+        to_refund = list(self.players)
+        self.players.clear()
+        if self.is_real_tadocoin:
+            for uid in to_refund:
+                self.bot.storage.add_tadocoin(self.guild_id, uid, self.buy_in)
+
     @property
     def is_real_tadocoin(self) -> bool:
         return self.buy_in > 0
@@ -947,35 +1027,39 @@ class PokerLobbyView(discord.ui.View):
                     embed=self.build_embed(), view=self
                 )
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
-                if interaction.user.id in self.players:
-                    self.players.remove(interaction.user.id)
-                if self.is_real_tadocoin:
-                    self.bot.storage.add_tadocoin(
-                        self.guild_id, interaction.user.id, self.buy_in
-                    )
+                if not self.is_closed:
+                    self._refund_single_player(interaction.user.id)
 
     @discord.ui.button(label="抜ける / 解散", emoji="🚪", style=discord.ButtonStyle.secondary)
     async def leave_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            return
         async with self.lock:
             self._lobby_message = interaction.message
             if self.is_closed:
-                await interaction.response.send_message(
-                    "このロビーはすでに終了しているゾ。", ephemeral=True
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "このロビーはすでに終了しているゾ。", ephemeral=True
+                    ),
+                    context="poker.leave_closed",
                 )
                 return
             if interaction.user.id not in self.players:
-                await interaction.response.send_message(
-                    "このロビーに参加していないゾ。", ephemeral=True
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "このロビーに参加していないゾ。", ephemeral=True
+                    ),
+                    context="poker.leave_not_member",
                 )
                 return
 
             if interaction.user.id == self.host_id:
                 self.is_closed = True
-                if self.is_real_tadocoin:
-                    for uid in self.players:
-                        self.bot.storage.add_tadocoin(self.guild_id, uid, self.buy_in)
+                self._refund_all_players()
                 self.stop()
                 embed = discord.Embed(
                     title="🃏 ポーカー募集解散",
@@ -985,43 +1069,59 @@ class PokerLobbyView(discord.ui.View):
                     color=discord.Color.dark_grey(),
                 )
                 try:
-                    await interaction.response.edit_message(embed=embed, view=None)
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
-                    pass
+                    await interaction.edit_original_response(embed=embed, view=None)
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                    if self._lobby_message is not None:
+                        await safe_discord_call(
+                            lambda: self._lobby_message.edit(embed=embed, view=None),  # type: ignore[union-attr]
+                            context="poker.leave_host_fallback",
+                        )
                 return
 
-            self.players.remove(interaction.user.id)
-            if self.is_real_tadocoin:
-                self.bot.storage.add_tadocoin(
-                    self.guild_id, interaction.user.id, self.buy_in
-                )
+            self._refund_single_player(interaction.user.id)
+            embed = self.build_embed()
             try:
-                await interaction.response.edit_message(
-                    embed=self.build_embed(), view=self
-                )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
-                pass
+                await interaction.edit_original_response(embed=embed, view=self)
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                if self._lobby_message is not None:
+                    await safe_discord_call(
+                        lambda: self._lobby_message.edit(embed=embed, view=self),  # type: ignore[union-attr]
+                        context="poker.leave_fallback",
+                    )
 
     @discord.ui.button(label="ゲーム開始", emoji="▶️", style=discord.ButtonStyle.primary)
     async def start_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            return
         async with self.lock:
             self._lobby_message = interaction.message
             if self.is_closed:
-                await interaction.response.send_message(
-                    "このロビーはすでに開始・終了しているゾ。", ephemeral=True
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "このロビーはすでに開始・終了しているゾ。", ephemeral=True
+                    ),
+                    context="poker.start_closed",
                 )
                 return
             if interaction.user.id != self.host_id:
-                await interaction.response.send_message(
-                    "ゲームを開始できるのはホストだけだゾ。", ephemeral=True
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        "ゲームを開始できるのはホストだけだゾ。", ephemeral=True
+                    ),
+                    context="poker.start_not_host",
                 )
                 return
             if len(self.players) < MIN_POKER_PLAYERS:
-                await interaction.response.send_message(
-                    f"ポーカーは {MIN_POKER_PLAYERS} 人以上いないと開始できないゾ！",
-                    ephemeral=True,
+                await safe_discord_call(
+                    lambda: interaction.followup.send(
+                        f"ポーカーは {MIN_POKER_PLAYERS} 人以上いないと開始できないゾ！",
+                        ephemeral=True,
+                    ),
+                    context="poker.start_too_few",
                 )
                 return
 
@@ -1029,12 +1129,13 @@ class PokerLobbyView(discord.ui.View):
                 self.buy_in if self.is_real_tadocoin else FREE_PRACTICE_CHIPS
             )
             table = PokerTable(
-                self.players,
+                list(self.players),
                 starting_chips=starting_chips,
                 small_blind=self.small_blind,
             )
             table.start_hand()
             self.is_closed = True
+            self.players.clear()
             self.stop()
 
             table_view = PokerTableView(
@@ -1046,10 +1147,10 @@ class PokerLobbyView(discord.ui.View):
                 board_message=interaction.message,
             )
             try:
-                await interaction.response.edit_message(
+                await interaction.edit_original_response(
                     embed=table_view.build_embed(), view=table_view
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 table_view._close_and_cashout_all()
 
     @discord.ui.button(label="ルール・役一覧", emoji="📖", style=discord.ButtonStyle.secondary)
@@ -1063,9 +1164,7 @@ class PokerLobbyView(discord.ui.View):
             if self.is_closed:
                 return
             self.is_closed = True
-            if self.is_real_tadocoin:
-                for uid in self.players:
-                    self.bot.storage.add_tadocoin(self.guild_id, uid, self.buy_in)
+            self._refund_all_players()
             self.stop()
             if self._lobby_message is not None:
                 embed = discord.Embed(
@@ -1121,7 +1220,9 @@ class PokerModeSelectView(discord.ui.View):
             )
             return
         if self._chosen:
-            await interaction.response.defer()
+            await interaction.response.send_message(
+                "すでに選択済みだゾ。", ephemeral=True
+            )
             return
         if self.buy_in < self.small_blind * 2:
             await interaction.response.send_message(
@@ -1152,10 +1253,10 @@ class PokerModeSelectView(discord.ui.View):
             await interaction.response.edit_message(
                 embed=lobby.build_embed(), view=lobby
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             lobby.is_closed = True
+            lobby._refund_all_players()
             lobby.stop()
-            self.bot.storage.add_tadocoin(self.guild_id, self.host_id, self.buy_in)
 
     @discord.ui.button(label="1人練習（Bot相手・無料）", style=discord.ButtonStyle.success)
     async def practice_btn(
@@ -1167,7 +1268,9 @@ class PokerModeSelectView(discord.ui.View):
             )
             return
         if self._chosen:
-            await interaction.response.defer()
+            await interaction.response.send_message(
+                "すでに選択済みだゾ。", ephemeral=True
+            )
             return
         self._chosen = True
         self.stop()
@@ -1206,9 +1309,7 @@ class PokerCog(commands.Cog):
             if lobby.bot is not self.bot or lobby.is_closed:
                 continue
             lobby.is_closed = True
-            if lobby.is_real_tadocoin:
-                for uid in list(lobby.players):
-                    self.bot.storage.add_tadocoin(lobby.guild_id, uid, lobby.buy_in)
+            lobby._refund_all_players()
             lobby.stop()
         for table_view in list(_ACTIVE_POKER_TABLES):
             if table_view.bot is not self.bot or table_view.is_closed:

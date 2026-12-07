@@ -19,7 +19,7 @@ from discord.ext import commands
 
 from yajubot.bot import YajuBot
 from yajubot.ratelimit import retry_on_ratelimit, safe_discord_call
-from yajubot.cogs.proxy import REPLY1_EMOJI, REPLY2_EMOJI
+from yajubot.cogs.proxy import REPLY1_EMOJI, REPLY2_EMOJI, strip_invisible_meta
 from yajubot.storage import JST
 
 logger = logging.getLogger(__name__)
@@ -260,7 +260,7 @@ class MurCog(commands.Cog):
         interaction: discord.Interaction,
         topic: str,
     ) -> None:
-        cleaned = topic.strip()
+        cleaned = strip_invisible_meta(topic).strip()
         if not cleaned:
             await interaction.response.send_message(
                 "おっ、そうか…？はいじゃあ議題出せ！", ephemeral=True

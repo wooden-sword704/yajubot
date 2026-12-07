@@ -271,7 +271,10 @@ class BinjouCog(commands.Cog):
             return
 
         settings = self.bot.storage.get_guild_settings(message.guild.id)
-        in_binjou = message.channel.id in settings.binjou_channel_ids
+        parent_id = getattr(message.channel, "parent_id", None)
+        in_binjou = message.channel.id in settings.binjou_channel_ids or (
+            parent_id is not None and parent_id in settings.binjou_channel_ids
+        )
         is_binjou_enabled = (
             not in_binjou if settings.binjou_channels_inverted else in_binjou
         )
