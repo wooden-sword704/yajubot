@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 import discord
@@ -10,6 +11,7 @@ from discord.ext import commands
 
 from yajubot.bot import YajuBot
 from yajubot.cogs.proxy import can_manage_bot
+from yajubot.storage import is_user_allowed_in_guild
 
 HAND_RAISE_COOLDOWN_SECONDS = 30.0
 
@@ -94,23 +96,24 @@ class StageRejectTimeoutView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        if rv.is_finished():
-            self.stop()
-            await interaction.response.edit_message(
-                content="このリクエストはすでに対応済みまたは期限切れだゾ。", view=None
-            )
-            return
-        if rv._handled:
-            await interaction.response.send_message(
-                "他のモデレーターがこのリクエストを処理中だゾ。少し待ってから確認してくれよな～",
-                ephemeral=True,
-            )
-            return
+        async with rv._lock:
+            if rv.is_finished():
+                self.stop()
+                await interaction.response.edit_message(
+                    content="このリクエストはすでに対応済みまたは期限切れだゾ。", view=None
+                )
+                return
+            if rv._handled:
+                await interaction.response.send_message(
+                    "他のモデレーターがこのリクエストを処理中だゾ。少し待ってから確認してくれよな～",
+                    ephemeral=True,
+                )
+                return
 
-        rv._handled = True
-        rv.stop()
-        self.stop()
-        rv.cog.clear_pending(rv.guild_id, rv.requester_id, expected_view=rv)
+            rv._handled = True
+            rv.stop()
+            self.stop()
+            rv.cog.clear_pending(rv.guild_id, rv.requester_id, expected_view=rv)
 
         await interaction.response.defer()
 
@@ -163,6 +166,7 @@ class StageRequestView(discord.ui.View):
         self.requester_id = requester_id
         self.reason = reason
         self._handled = False
+        self._lock = asyncio.Lock()
 
     async def on_timeout(self) -> None:
         self._handled = True
@@ -201,25 +205,39 @@ class StageRequestView(discord.ui.View):
         guild = interaction.guild
         if guild is None:
             return
-        member = guild.get_member(self.requester_id)
-        if member is None:
-            await interaction.response.send_message(
-                "要請者がサーバーから見つからないゾ。", ephemeral=True
-            )
-            return
-        if (
-            member.voice is None
-            or member.voice.channel is None
-            or member.voice.channel.id != self.stage_channel_id
-        ):
-            await interaction.response.send_message(
-                "要請者が現在このステージチャンネルに接続していないため、スピーカー招待を送れないゾ。",
-                ephemeral=True,
-            )
-            return
 
-        self._handled = True
         await interaction.response.defer()
+        async with self._lock:
+            if self._handled or self.is_finished():
+                return
+            member = guild.get_member(self.requester_id)
+            if member is None:
+                try:
+                    member = await guild.fetch_member(self.requester_id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException, discord.RateLimited):
+                    member = None
+            if member is None:
+                try:
+                    await interaction.followup.send(
+                        "要請者がサーバーから見つからないゾ。", ephemeral=True
+                    )
+                except (discord.HTTPException, discord.RateLimited):
+                    pass
+                return
+            if (
+                member.voice is None
+                or member.voice.channel is None
+                or member.voice.channel.id != self.stage_channel_id
+            ):
+                try:
+                    await interaction.followup.send(
+                        "要請者が現在このステージチャンネルに接続していないため、スピーカー招待を送れないゾ。",
+                        ephemeral=True,
+                    )
+                except (discord.HTTPException, discord.RateLimited):
+                    pass
+                return
+            self._handled = True
         try:
             await member.edit(
                 suppress=False,
@@ -308,6 +326,14 @@ class StageHandRaisePromptView(discord.ui.View):
         if interaction.user.id != self.requester_id:
             await interaction.response.send_message(
                 "本人のみ操作できるゾ。", ephemeral=True
+            )
+            return
+        if not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, self.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
             )
             return
         if self._handled:
@@ -526,6 +552,8 @@ class StageRequestCog(commands.Cog):
             return
 
         guild_id = member.guild.id
+        if not is_user_allowed_in_guild(member, self.bot.storage, guild_id):
+            return
         key = (guild_id, member.id)
 
         # すでに申請中なら何も言わない

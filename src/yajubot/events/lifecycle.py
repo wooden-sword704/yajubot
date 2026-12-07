@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import datetime, timezone
 
@@ -39,6 +40,8 @@ class LifecycleEvents(commands.Cog):
     async def cog_unload(self) -> None:
         if self._status_task.is_running():
             self._status_task.cancel()
+        if self._daily_backup_task.is_running():
+            self._daily_backup_task.cancel()
 
     async def _update_presence(self) -> None:
         uptime = format_status_uptime(self.bot.started_at)
@@ -58,6 +61,19 @@ class LifecycleEvents(commands.Cog):
 
     @_status_task.before_loop
     async def _before_status_task(self) -> None:
+        await self.bot.wait_until_ready()
+
+    @tasks.loop(hours=1)
+    async def _daily_backup_task(self) -> None:
+        if getattr(self.bot.storage, "is_closed", False):
+            return
+        try:
+            await asyncio.to_thread(self.bot.storage.snapshot_role_toggle_backup)
+        except Exception:
+            logger.warning("日次ロールバックアップの定期実行に失敗しました。", exc_info=True)
+
+    @_daily_backup_task.before_loop
+    async def _before_daily_backup_task(self) -> None:
         await self.bot.wait_until_ready()
 
     @commands.Cog.listener()
@@ -91,11 +107,15 @@ class LifecycleEvents(commands.Cog):
             await self._update_presence()
             if not self._status_task.is_running():
                 self._status_task.start()
+            if not self._daily_backup_task.is_running():
+                self._daily_backup_task.start()
         else:
             logger.info("Gateway に再接続しました: %s", user)
             await self._update_presence()
             if not self._status_task.is_running():
                 self._status_task.start()
+            if not self._daily_backup_task.is_running():
+                self._daily_backup_task.start()
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:

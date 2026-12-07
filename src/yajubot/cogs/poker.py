@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import weakref
 
 import aiohttp
 import discord
@@ -14,6 +15,10 @@ from discord.ext import commands
 from yajubot.bot import YajuBot
 from yajubot.poker_engine import PokerTable, evaluate_best_hand
 from yajubot.ratelimit import safe_discord_call
+from yajubot.storage import is_user_allowed_in_guild
+
+_ACTIVE_POKER_TABLES: weakref.WeakSet[PokerTableView] = weakref.WeakSet()
+_ACTIVE_POKER_LOBBIES: weakref.WeakSet[PokerLobbyView] = weakref.WeakSet()
 
 logger = logging.getLogger(__name__)
 
@@ -77,12 +82,17 @@ class PokerRaiseModal(discord.ui.Modal, title="ベット / レイズ額の入力
         min_raise_to: int,
         max_raise_to: int,
         is_bet: bool,
+        *,
+        expected_hand: int,
+        expected_phase: str,
     ) -> None:
         super().__init__()
         self.table_view = table_view
         self.min_raise_to = min_raise_to
         self.max_raise_to = max_raise_to
         self.is_bet = is_bet
+        self.expected_hand = expected_hand
+        self.expected_phase = expected_phase
         self.amount_input.label = (
             f"{'ベット' if is_bet else 'レイズ'}先の合計額（{min_raise_to:,}〜{max_raise_to:,}）"
         )
@@ -100,7 +110,11 @@ class PokerRaiseModal(discord.ui.Modal, title="ベット / レイズ額の入力
 
         action = "bet" if self.is_bet else "raise"
         await self.table_view.handle_player_action(
-            interaction, action, raise_to=target_amount
+            interaction,
+            action,
+            raise_to=target_amount,
+            expected_hand=self.expected_hand,
+            expected_phase=self.expected_phase,
         )
 
 
@@ -130,6 +144,7 @@ class PokerTableView(discord.ui.View):
         self._turn_timer_task: asyncio.Task[None] | None = None
         self.is_closed = False
         self._cashed_out_ids: set[int] = set()
+        _ACTIVE_POKER_TABLES.add(self)
 
         self._run_npc_turns()
         self._build_controls()
@@ -167,8 +182,20 @@ class PokerTableView(discord.ui.View):
                 f"<@{NPC_BOT_ID}>", "練習Bot"
             )
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_user_allowed_in_guild(
+            interaction.user, self.bot.storage, self.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
     def stop(self) -> None:
         self._cancel_turn_timer()
+        _ACTIVE_POKER_TABLES.discard(self)
         super().stop()
 
     async def on_timeout(self) -> None:
@@ -247,7 +274,8 @@ class PokerTableView(discord.ui.View):
             if self._board_message is not None:
                 try:
                     await self._board_message.edit(
-                        embed=self.build_embed(), view=self
+                        embed=self.build_embed(),
+                        view=None if self.is_closed else self,
                     )
                 except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
@@ -261,8 +289,15 @@ class PokerTableView(discord.ui.View):
 
     def _close_and_cashout_all(self) -> None:
         self.is_closed = True
+        in_active_hand = self.table.phase not in ("WAITING", "SHOWDOWN")
         for p in self.table.players:
-            self._refund_player(p.user_id, p.chips)
+            refund = p.chips + (p.total_bet if in_active_hand else 0)
+            if in_active_hand:
+                p.total_bet = 0
+                p.street_bet = 0
+            self._refund_player(p.user_id, refund)
+        if in_active_hand:
+            self.table.pot = 0
         self.stop()
 
     def _post_action_housekeeping(self) -> None:
@@ -493,6 +528,8 @@ class PokerTableView(discord.ui.View):
         action: str,
         *,
         raise_to: int = 0,
+        expected_hand: int | None = None,
+        expected_phase: str | None = None,
     ) -> None:
         if self._board_message is None and interaction.message is not None:
             self._board_message = interaction.message
@@ -501,6 +538,16 @@ class PokerTableView(discord.ui.View):
             if self.is_closed or self.table.phase in ("WAITING", "SHOWDOWN"):
                 await interaction.response.send_message(
                     "このハンドはすでに終了しているゾ。", ephemeral=True
+                )
+                return
+            if (
+                expected_hand is not None and self.table.hand_number != expected_hand
+            ) or (
+                expected_phase is not None and self.table.phase != expected_phase
+            ):
+                await interaction.response.send_message(
+                    "入力中に局面が進んだため、このベット／レイズはキャンセルされたゾ。もう一度操作してくれよな～",
+                    ephemeral=True,
                 )
                 return
 
@@ -566,7 +613,12 @@ class PokerTableView(discord.ui.View):
                 return
             is_bet = self.table.current_bet == 0
             modal = PokerRaiseModal(
-                self, legal.min_raise_to, legal.max_raise_to, is_bet
+                self,
+                legal.min_raise_to,
+                legal.max_raise_to,
+                is_bet,
+                expected_hand=self.table.hand_number,
+                expected_phase=self.table.phase,
             )
         await interaction.response.send_modal(modal)
 
@@ -693,6 +745,9 @@ class PokerTableView(discord.ui.View):
                 )
                 return
             if self.is_closed:
+                await interaction.response.send_message(
+                    "このテーブルはすでに終了しているゾ。", ephemeral=True
+                )
                 return
             self._close_and_cashout_all()
             self._build_controls()
@@ -725,6 +780,43 @@ class PokerLobbyView(discord.ui.View):
         self.lock = asyncio.Lock()
         self.is_closed = False
         self._lobby_message: discord.Message | None = None
+        _ACTIVE_POKER_LOBBIES.add(self)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_user_allowed_in_guild(
+            interaction.user, self.bot.storage, self.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item,
+    ) -> None:
+        if isinstance(error, discord.NotFound) and getattr(error, "code", None) == 10062:
+            return
+        logger.exception("PokerLobbyView でエラーが発生しました。", exc_info=error)
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(
+                    "ポーカーロビーの処理中にエラーが発生したゾ。", ephemeral=True
+                )
+            else:
+                await interaction.response.send_message(
+                    "ポーカーロビーの処理中にエラーが発生したゾ。", ephemeral=True
+                )
+        except (discord.NotFound, discord.HTTPException, discord.RateLimited):
+            pass
+
+    def stop(self) -> None:
+        _ACTIVE_POKER_LOBBIES.discard(self)
+        super().stop()
 
     @property
     def is_real_tadocoin(self) -> bool:
@@ -951,6 +1043,17 @@ class PokerModeSelectView(discord.ui.View):
         self.small_blind = small_blind
         self._chosen = False
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_user_allowed_in_guild(
+            interaction.user, self.bot.storage, self.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
     @discord.ui.button(label="対人戦（募集）", style=discord.ButtonStyle.primary)
     async def pvp_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -1040,6 +1143,20 @@ class PokerCog(commands.Cog):
 
     def __init__(self, bot: YajuBot) -> None:
         self.bot = bot
+
+    async def cog_unload(self) -> None:
+        for lobby in list(_ACTIVE_POKER_LOBBIES):
+            if lobby.bot is not self.bot or lobby.is_closed:
+                continue
+            lobby.is_closed = True
+            if lobby.is_real_tadocoin:
+                for uid in list(lobby.players):
+                    self.bot.storage.add_tadocoin(lobby.guild_id, uid, lobby.buy_in)
+            lobby.stop()
+        for table_view in list(_ACTIVE_POKER_TABLES):
+            if table_view.bot is not self.bot or table_view.is_closed:
+                continue
+            table_view._close_and_cashout_all()
 
     @app_commands.command(
         name="poker",

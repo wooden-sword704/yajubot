@@ -540,7 +540,10 @@ class PokerTable:
                 p for p in self.players if p.is_in_hand and p.total_bet >= level
             ]
             if not eligible:
-                continue
+                # 最高拠出者がフォールド等で抜けたデッドマネー層も、残存プレイヤーへ分配してチップ総量を保存する
+                eligible = [p for p in self.players if p.is_in_hand]
+                if not eligible:
+                    continue
 
             best_rank = max(hand_ranks[p.user_id] for p in eligible)
             winners = [

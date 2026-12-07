@@ -16,7 +16,6 @@ from discord import app_commands
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
-from yajubot.cogs.proxy import can_manage_bot
 from yajubot.omikuji_data import (
     OMIKUJI_CATEGORIES,
     OMIKUJI_RANDOM_CATEGORIES,

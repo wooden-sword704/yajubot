@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
 import aiohttp
@@ -39,6 +40,7 @@ DEFAULT_RELAY_COUNT: int = 4
 
 DEFAULT_TIMEOUT_SECONDS: float = 10.0
 MYMEMORY_MAX_QUERY_CHARS: int = 500
+MAX_RESPONSE_BYTES: int = 512 * 1024  # 512 KiB 上限
 
 _KAKASI = pykakasi.kakasi()
 _PUNCTUATION_RE = re.compile(
@@ -66,6 +68,36 @@ def build_random_route(
 
 class TranslationError(RuntimeError):
     """翻訳処理の失敗を表す例外。"""
+
+
+async def _read_json_limited(
+    resp: aiohttp.ClientResponse,
+    *,
+    max_bytes: int = MAX_RESPONSE_BYTES,
+    label: str = "翻訳 API",
+) -> Any:
+    """受信サイズ上限付きで HTTP レスポンスから JSON を読み込む。"""
+    headers = getattr(resp, "headers", None)
+    if isinstance(headers, Mapping):
+        raw_cl = headers.get("Content-Length")
+        if raw_cl is not None:
+            try:
+                if int(raw_cl) > max_bytes:
+                    raise TranslationError(f"{label} の応答サイズが上限を超えました。")
+            except ValueError:
+                pass
+
+    content = getattr(resp, "content", None)
+    if isinstance(content, aiohttp.StreamReader):
+        raw = await content.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise TranslationError(f"{label} の応答サイズが上限を超えました。")
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError(f"JSON 変換失敗: {exc}") from exc
+
+    return await resp.json(content_type=None)
 
 
 class TranslatorBackend(Protocol):
@@ -108,7 +140,9 @@ class MyMemoryTranslator:
                     raise TranslationError(
                         f"MyMemory API が HTTP {resp.status} を返しました。"
                     )
-                payload: dict[str, Any] = await resp.json(content_type=None)
+                payload: dict[str, Any] = await _read_json_limited(
+                    resp, label="MyMemory API"
+                )
         except aiohttp.ClientError as exc:
             raise TranslationError(f"MyMemory API 通信エラー: {exc}") from exc
         except TimeoutError as exc:
@@ -176,7 +210,9 @@ class GoogleUnofficialTranslator:
                     raise TranslationError(
                         f"Google 非公式翻訳が HTTP {resp.status} を返しました。"
                     )
-                payload: Any = await resp.json(content_type=None)
+                payload: Any = await _read_json_limited(
+                    resp, label="Google 非公式翻訳"
+                )
         except aiohttp.ClientError as exc:
             raise TranslationError(f"Google 非公式翻訳 通信エラー: {exc}") from exc
         except TimeoutError as exc:

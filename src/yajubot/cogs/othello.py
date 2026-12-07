@@ -6,6 +6,7 @@ import asyncio
 import io
 import logging
 import random
+import weakref
 
 import aiohttp
 import discord
@@ -14,6 +15,7 @@ from discord.ext import commands
 
 from yajubot.bot import YajuBot
 from yajubot.ratelimit import safe_discord_call
+from yajubot.storage import is_user_allowed_in_guild
 from yajubot.othello_engine import (
     BLACK,
     WHITE,
@@ -24,6 +26,8 @@ from yajubot.othello_engine import (
 )
 
 logger = logging.getLogger(__name__)
+_ACTIVE_OTHELLO_BOARDS: weakref.WeakSet[OthelloBoardView] = weakref.WeakSet()
+_ACTIVE_OTHELLO_LOBBIES: weakref.WeakSet[OthelloLobbyView] = weakref.WeakSet()
 
 CPU_USER_ID = -1
 MAX_SELECT_OPTIONS = 25
@@ -85,11 +89,24 @@ class OthelloBoardView(discord.ui.View):
         self.last_note: str = "置きたいマスを下のドロップダウンから選んでくれよな〜"
         self._payout_done = False
         self._board_message: discord.Message | None = None
+        _ACTIVE_OTHELLO_BOARDS.add(self)
 
         self._run_cpu_turns()
         self._rebuild_controls()
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_user_allowed_in_guild(
+            interaction.user, self.bot.storage, self.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
     def stop(self) -> None:
+        _ACTIVE_OTHELLO_BOARDS.discard(self)
         super().stop()
 
     async def on_timeout(self) -> None:
@@ -385,6 +402,16 @@ class OthelloBoardView(discord.ui.View):
                 )
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited) as exc:
                 logger.warning("オセロ投了更新に失敗したゾ: %s", exc)
+                if self._board_message is not None:
+                    retry_file = discord.File(
+                        io.BytesIO(png_bytes), filename="othello.png"
+                    )
+                    await safe_discord_call(
+                        lambda: self._board_message.edit(  # type: ignore[union-attr]
+                            embed=embed, attachments=[retry_file], view=None
+                        ),
+                        context="othello.forfeit_edit",
+                    )
 
 
 class OthelloLobbyView(discord.ui.View):
@@ -402,6 +429,43 @@ class OthelloLobbyView(discord.ui.View):
         self.lock = asyncio.Lock()
         self.is_closed = False
         self._lobby_message: discord.Message | None = None
+        _ACTIVE_OTHELLO_LOBBIES.add(self)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_user_allowed_in_guild(
+            interaction.user, self.bot.storage, self.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item,
+    ) -> None:
+        if isinstance(error, discord.NotFound) and getattr(error, "code", None) == 10062:
+            return
+        logger.exception("OthelloLobbyView でエラーが発生しました。", exc_info=error)
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(
+                    "オセロロビーの処理中にエラーが発生したゾ。", ephemeral=True
+                )
+            else:
+                await interaction.response.send_message(
+                    "オセロロビーの処理中にエラーが発生したゾ。", ephemeral=True
+                )
+        except (discord.NotFound, discord.HTTPException, discord.RateLimited):
+            pass
+
+    def stop(self) -> None:
+        _ACTIVE_OTHELLO_LOBBIES.discard(self)
+        super().stop()
 
     def build_embed(self) -> discord.Embed:
         bet_text = f"**{self.bet:,}** タドコイン" if self.bet > 0 else "無料（賭けなし）"
@@ -603,6 +667,17 @@ class OthelloModeSelectView(discord.ui.View):
         self.bet = bet
         self._chosen = False
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_user_allowed_in_guild(
+            interaction.user, self.bot.storage, self.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
     @discord.ui.button(label="対人戦（募集）", style=discord.ButtonStyle.primary)
     async def pvp_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -681,6 +756,17 @@ class OthelloAiDifficultyView(discord.ui.View):
         self.host_id = host_id
         self.bet = bet
         self._chosen = False
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not is_user_allowed_in_guild(
+            interaction.user, self.bot.storage, self.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
 
     async def _start_ai(
         self, interaction: discord.Interaction, difficulty: str
@@ -766,6 +852,24 @@ class OthelloCog(commands.Cog):
 
     def __init__(self, bot: YajuBot) -> None:
         self.bot = bot
+
+    async def cog_unload(self) -> None:
+        for lobby in list(_ACTIVE_OTHELLO_LOBBIES):
+            if lobby.bot is not self.bot or lobby.is_closed:
+                continue
+            lobby.is_closed = True
+            if lobby.bet > 0:
+                for uid in list(lobby.players):
+                    self.bot.storage.add_tadocoin(lobby.guild_id, uid, lobby.bet)
+            lobby.stop()
+        for board in list(_ACTIVE_OTHELLO_BOARDS):
+            if board.bot is not self.bot or board._payout_done:
+                continue
+            if not board.game.is_finished and not board.game.is_aborted:
+                board.game.is_aborted = True
+                board.game.aborted_by = None
+                board._settle_bets_if_needed()
+            board.stop()
 
     @app_commands.command(
         name="othello",

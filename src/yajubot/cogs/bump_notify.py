@@ -7,13 +7,14 @@ import logging
 import re
 import time
 from collections import deque
+from datetime import datetime, timezone
 from typing import Literal
 
 import discord
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
-from yajubot.ratelimit import retry_on_ratelimit, safe_discord_call
+from yajubot.ratelimit import safe_discord_call
 from yajubot.storage import BumpNotifySettings, BumpReminderRecord
 
 logger = logging.getLogger(__name__)
@@ -427,6 +428,15 @@ class BumpNotifyCog(commands.Cog):
             return
         if message.id in self._processed_message_ids:
             return
+        created_at = getattr(message, "created_at", None)
+        if isinstance(created_at, datetime):
+            created_utc = (
+                created_at.replace(tzinfo=timezone.utc)
+                if created_at.tzinfo is None
+                else created_at.astimezone(timezone.utc)
+            )
+            if (datetime.now(timezone.utc) - created_utc).total_seconds() > 300:
+                return
 
         settings = self.bot.storage.get_bump_notify_settings(message.guild.id)
         detected = detect_bump_or_up_command(message, settings)

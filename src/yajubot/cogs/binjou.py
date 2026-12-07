@@ -216,9 +216,17 @@ class BinjouCog(commands.Cog):
             queue = self._pending_queues.get(guild_id)
             while queue and not self._is_silenced(guild_id):
                 webhook_channel, thread, content, image_path = queue.popleft()
-                await self._send_queued_item(
-                    guild_id, bot_user_id, webhook_channel, thread, content, image_path
-                )
+                try:
+                    await self._send_queued_item(
+                        guild_id, bot_user_id, webhook_channel, thread, content, image_path
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "便乗メッセージのワーカー処理中に予期しないエラーが発生しました (guild_id=%s)",
+                        guild_id,
+                    )
         finally:
             if self._active_workers.get(guild_id) is asyncio.current_task():
                 self._active_workers.pop(guild_id, None)

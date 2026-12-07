@@ -13,6 +13,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import discord
+
 from yajubot.bot import YajuBot
 from yajubot.cogs.binjou import BINJOU_MESSAGES
 from yajubot.cogs.tadocoin import process_sub_role_billing
@@ -189,22 +191,33 @@ class DebugConsoleController:
 
     def _action_trigger_binjou(self) -> str:
         async def _send() -> str:
+            attempted = False
             for guild in self.bot.guilds:
                 settings = self.bot.storage.get_guild_settings(guild.id)
                 if settings.binjou_channels_inverted:
                     excluded = set(settings.binjou_channel_ids)
                     for ch in guild.text_channels:
                         if ch.id not in excluded:
+                            attempted = True
                             msg = random.choice(BINJOU_MESSAGES)
-                            await ch.send(msg)
+                            try:
+                                await ch.send(msg)
+                            except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
+                                continue
                             return f"ギルド「{guild.name}」の <#{ch.id}> に便乗イベントを発火しました。"
                 elif settings.binjou_channel_ids:
                     for ch_id in settings.binjou_channel_ids:
                         ch = self.bot.get_channel(ch_id)
                         if ch is not None and hasattr(ch, "send"):
+                            attempted = True
                             msg = random.choice(BINJOU_MESSAGES)
-                            await ch.send(msg)
+                            try:
+                                await ch.send(msg)
+                            except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
+                                continue
                             return f"ギルド「{guild.name}」の <#{ch_id}> に便乗イベントを発火しました。"
+            if attempted:
+                return "送信権限のある便乗有効チャンネルが見つかりませんでした。"
             return "便乗有効チャンネルが設定されているギルドが見つかりませんでした。"
 
         return self._run_coro(_send())

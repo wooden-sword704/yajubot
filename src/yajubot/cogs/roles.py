@@ -3,16 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import weakref
 from dataclasses import dataclass, field
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
 from yajubot.ratelimit import safe_discord_call
-from yajubot.storage import ProxyStorage
+from yajubot.storage import ProxyStorage, is_user_allowed_in_guild
+
+logger = logging.getLogger(__name__)
 
 _ROLE_USER_LOCKS: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = (
     weakref.WeakValueDictionary()
@@ -110,8 +114,15 @@ def resolve_user_eligible_roles(
     対象は「管理者が許可したロール」かつ「ユーザーが現在所持または過去に所持していたロール」のみ。
     """
     settings = storage.get_guild_settings(guild.id)
+    privileged_role_ids = (
+        set(settings.admin_role_ids)
+        | set(settings.stage_mod_role_ids)
+        | set(settings.proxy_role_ids)
+    )
     valid_roles: dict[int, discord.Role] = {}
     for rid in settings.self_assignable_role_ids:
+        if rid in privileged_role_ids:
+            continue
         role = guild.get_role(rid)
         if role is not None and not inspect_self_role(role).is_blocked:
             valid_roles[rid] = role
@@ -216,6 +227,27 @@ class SelfRoleToggleView(discord.ui.View):
             select.callback = self._make_select_callback(chunk_role_ids)
             self.add_item(select)
 
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item,
+    ) -> None:
+        if isinstance(error, discord.NotFound) and getattr(error, "code", None) == 10062:
+            return
+        logger.exception("SelfRoleToggleView でエラーが発生しました。", exc_info=error)
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(
+                    "ロールの更新中にエラーが発生したゾ。", ephemeral=True
+                )
+            else:
+                await interaction.response.send_message(
+                    "ロールの更新中にエラーが発生したゾ。", ephemeral=True
+                )
+        except (discord.NotFound, discord.HTTPException, discord.RateLimited):
+            pass
+
     def _make_select_callback(self, chunk_role_ids: set[int]):
         async def _callback(interaction: discord.Interaction) -> None:
             await self._on_select(interaction, chunk_role_ids)
@@ -236,12 +268,34 @@ class SelfRoleToggleView(discord.ui.View):
                 "他のユーザーのパネルは操作できないゾ。", ephemeral=True
             )
             return
+        if not is_user_allowed_in_guild(interaction.user, self.bot.storage, guild.id):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
 
         await interaction.response.defer()
         values = list(interaction.data.get("values", [])) if interaction.data else []
 
         async with _get_role_user_lock(guild.id, interaction.user.id):
-            member = guild.get_member(interaction.user.id) or interaction.user
+            # 異クライアント同時操作時にロック待ちで古いスナップショットを使わないよう最新メンバーを取得
+            member: discord.Member = interaction.user
+            if hasattr(guild, "fetch_member"):
+                try:
+                    fetched = await guild.fetch_member(interaction.user.id)
+                    if isinstance(fetched, discord.Member):
+                        member = fetched
+                except (
+                    discord.NotFound,
+                    discord.Forbidden,
+                    discord.HTTPException,
+                    discord.RateLimited,
+                    aiohttp.ClientError,
+                    TimeoutError,
+                    TypeError,
+                ):
+                    pass
             eligible_roles, current_role_ids = resolve_user_eligible_roles(
                 self.bot.storage, guild, member
             )
@@ -274,22 +328,39 @@ class SelfRoleToggleView(discord.ui.View):
                 if to_add:
                     await member.add_roles(*to_add, reason="/role によるロール付与")
                     added_roles = to_add
-                    self.bot.storage.remove_user_toggleable_roles(
-                        guild.id, member.id, [r.id for r in added_roles]
+                    await asyncio.to_thread(
+                        self.bot.storage.remove_user_toggleable_roles,
+                        guild.id,
+                        member.id,
+                        [r.id for r in added_roles],
                     )
                     notes.append("付与: " + " ".join(r.mention for r in added_roles))
                 if to_remove:
-                    await member.remove_roles(*to_remove, reason="/role によるロール解除")
-                    removed_roles = to_remove
-                    self.bot.storage.record_user_toggleable_roles(
-                        guild.id, member.id, [r.id for r in removed_roles]
+                    # 通信断による永久喪失を防ぐため、解除前に履歴を先行記録し確定失敗(Forbidden)時のみ戻す
+                    remove_ids = [r.id for r in to_remove]
+                    await asyncio.to_thread(
+                        self.bot.storage.record_user_toggleable_roles,
+                        guild.id,
+                        member.id,
+                        remove_ids,
                     )
+                    try:
+                        await member.remove_roles(*to_remove, reason="/role によるロール解除")
+                    except discord.Forbidden:
+                        await asyncio.to_thread(
+                            self.bot.storage.remove_user_toggleable_roles,
+                            guild.id,
+                            member.id,
+                            remove_ids,
+                        )
+                        raise
+                    removed_roles = to_remove
                     notes.append("解除: " + " ".join(r.mention for r in removed_roles))
                 if not to_add and not to_remove:
                     notes.append("変更はなかったゾ。")
             except discord.Forbidden:
                 error_msg = "Bot の権限不足、またはロール順位が Bot より高いため変更できなかったゾ。"
-            except discord.HTTPException:
+            except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                 error_msg = "ロールの更新中にエラーが発生したゾ。時間をおいて再度試してくれよな～"
 
             updated_role_ids = (

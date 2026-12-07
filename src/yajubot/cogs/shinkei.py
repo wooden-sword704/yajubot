@@ -14,7 +14,9 @@ from discord.ext import commands
 
 from yajubot.bot import YajuBot
 from yajubot.ratelimit import retry_on_ratelimit, safe_discord_call
-from yajubot.storage import ProxyStorage
+from yajubot.storage import ProxyStorage, is_user_allowed_in_guild
+
+MULTIPLAYER_IDLE_TIMEOUT_SECONDS: float = 1800.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,7 +333,11 @@ class ShinkeiBoardView(discord.ui.View):
         board_message: discord.Message | None = None,
         bot: YajuBot | None = None,
     ) -> None:
-        timeout = None if game.is_multiplayer else game.difficulty.timeout_seconds
+        timeout = (
+            MULTIPLAYER_IDLE_TIMEOUT_SECONDS
+            if game.is_multiplayer
+            else game.difficulty.timeout_seconds
+        )
         super().__init__(timeout=timeout)
         self.game = game
         self._bot = bot
@@ -350,6 +356,18 @@ class ShinkeiBoardView(discord.ui.View):
                 self._deadline_task = loop.create_task(self._wait_for_deadline())
             except RuntimeError:
                 pass
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        storage = getattr(self._bot or interaction.client, "storage", None)
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
 
     def stop(self) -> None:
         if self._deadline_task is not None and not self._deadline_task.done():
@@ -708,78 +726,91 @@ class ShinkeiBoardView(discord.ui.View):
                 )
             return
 
-        if action_embed is not None:
-            synced = await self._sync_board_message(
-                interaction, action_embed, target_seq=render_seq
-            )
-            if action_kind == "mismatch" and not synced:
-                # 公開表示に失敗した場合は即座にリセットして次の操作を受け付ける
-                async with self.game.lock:
-                    if (
-                        not self.game.is_aborted
-                        and not self.game.is_finished
-                        and self.game.is_busy
-                    ):
-                        self.game.first_pick = None
-                        self.game.second_pick = None
-                        self.game.is_busy = False
-                        self._rebuild_buttons()
-                return
-
         if action_kind != "mismatch":
+            if action_embed is not None:
+                await self._sync_board_message(
+                    interaction, action_embed, target_seq=render_seq
+                )
             return
 
-        await asyncio.sleep(self.game.difficulty.reveal_seconds)
+        busy_cleared = False
+        try:
+            if action_embed is not None:
+                synced = await self._sync_board_message(
+                    interaction, action_embed, target_seq=render_seq
+                )
+                if not synced:
+                    # 公開表示に失敗した場合は即座にリセットして次の操作を受け付ける
+                    async with self.game.lock:
+                        if (
+                            not self.game.is_aborted
+                            and not self.game.is_finished
+                            and self.game.is_busy
+                        ):
+                            self.game.first_pick = None
+                            self.game.second_pick = None
+                            self.game.is_busy = False
+                            self._rebuild_buttons()
+                        busy_cleared = True
+                    return
 
-        next_embed: discord.Embed | None = None
-        next_seq = 0
-        async with self.game.lock:
-            self.game.first_pick = None
-            self.game.second_pick = None
-            self.game.is_busy = False
-            if self.game.is_aborted or self.game.is_finished:
+            await asyncio.sleep(self.game.difficulty.reveal_seconds)
+
+            next_embed: discord.Embed | None = None
+            next_seq = 0
+            async with self.game.lock:
+                self.game.first_pick = None
+                self.game.second_pick = None
+                self.game.is_busy = False
+                busy_cleared = True
+                if self.game.is_aborted or self.game.is_finished:
+                    self._rebuild_buttons()
+                    return
+                shuffled = False
+                forced_interval = self.game.difficulty.forced_shuffle_interval
+                is_forced_shuffle = (
+                    forced_interval > 0
+                    and self.game.moves > 0
+                    and self.game.moves % forced_interval == 0
+                )
+                if is_forced_shuffle or (
+                    self.game.difficulty.shuffle_chance > 0.0
+                    and random.random() < self.game.difficulty.shuffle_chance
+                ):
+                    shuffled = self.game.shuffle_unmatched()
+
+                if self.game.is_multiplayer and self.game.turn_epoch == expected_epoch:
+                    self.game.advance_turn()
                 self._rebuild_buttons()
-                return
-            shuffled = False
-            forced_interval = self.game.difficulty.forced_shuffle_interval
-            is_forced_shuffle = (
-                forced_interval > 0
-                and self.game.moves > 0
-                and self.game.moves % forced_interval == 0
-            )
-            if is_forced_shuffle or (
-                self.game.difficulty.shuffle_chance > 0.0
-                and random.random() < self.game.difficulty.shuffle_chance
-            ):
-                shuffled = self.game.shuffle_unmatched()
+                self._render_seq += 1
+                next_seq = self._render_seq
+                note = (
+                    f"次は <@{self.game.current_player_id}> の手番です！"
+                    if self.game.is_multiplayer
+                    else "次のカードを選んでくれよ〜（マジキチスマイル）"
+                )
+                if shuffled:
+                    if is_forced_shuffle:
+                        note = (
+                            f"🌪️ **{forced_interval}ターン経過！強制シャッフル発動！！（絶望）**\n"
+                            + note
+                        )
+                    else:
+                        note = (
+                            "🌪️ **イキスギミック発動！残りのカードがシャッフルされたゾ！！（絶望）**\n"
+                            + note
+                        )
+                next_embed = self.build_embed(note)
 
-            if self.game.is_multiplayer and self.game.turn_epoch == expected_epoch:
-                self.game.advance_turn()
-            self._rebuild_buttons()
-            self._render_seq += 1
-            next_seq = self._render_seq
-            note = (
-                f"次は <@{self.game.current_player_id}> の手番です！"
-                if self.game.is_multiplayer
-                else "次のカードを選んでくれよ〜（マジキチスマイル）"
-            )
-            if shuffled:
-                if is_forced_shuffle:
-                    note = (
-                        f"🌪️ **{forced_interval}ターン経過！強制シャッフル発動！！（絶望）**\n"
-                        + note
-                    )
-                else:
-                    note = (
-                        "🌪️ **イキスギミック発動！残りのカードがシャッフルされたゾ！！（絶望）**\n"
-                        + note
-                    )
-            next_embed = self.build_embed(note)
-
-        if next_embed is not None:
-            await self._sync_board_message(
-                interaction, next_embed, target_seq=next_seq
-            )
+            if next_embed is not None:
+                await self._sync_board_message(
+                    interaction, next_embed, target_seq=next_seq
+                )
+        finally:
+            if not busy_cleared:
+                self.game.first_pick = None
+                self.game.second_pick = None
+                self.game.is_busy = False
 
 
 class ShinkeiQuitConfirmView(discord.ui.View):
@@ -796,12 +827,15 @@ class ShinkeiQuitConfirmView(discord.ui.View):
     async def confirm_btn(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        self.stop()
         try:
             await interaction.response.defer()
         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
             return
 
         game = self.board_view.game
+        board_embed: discord.Embed | None = None
+        render_seq = 0
         async with game.lock:
             if game.is_finished or game.is_aborted:
                 try:
@@ -823,14 +857,21 @@ class ShinkeiQuitConfirmView(discord.ui.View):
             if outcome == "aborted":
                 self.board_view.stop()
             self.board_view._rebuild_buttons()
-            if self.board_message is not None:
-                try:
-                    await self.board_message.edit(
-                        embed=self.board_view.build_embed(),
-                        view=None if outcome == "aborted" else self.board_view,
-                    )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
-                    pass
+            self.board_view._render_seq += 1
+            render_seq = self.board_view._render_seq
+            board_embed = self.board_view.build_embed()
+
+        target_message = self.board_message or self.board_view._board_message
+        if target_message is not None and board_embed is not None:
+            async with self.board_view._edit_lock:
+                if render_seq >= self.board_view._render_seq:
+                    try:
+                        await target_message.edit(
+                            embed=board_embed,
+                            view=None if outcome == "aborted" else self.board_view,
+                        )
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                        pass
 
         msg = (
             "ゲームを途中閉廷したゾ"
@@ -947,6 +988,18 @@ class ShinkeiLobbyView(discord.ui.View):
         self.lock = asyncio.Lock()
         self.is_closed: bool = False
         self._lobby_message: discord.Message | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        storage = getattr(self.bot or interaction.client, "storage", None)
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
 
     async def on_timeout(self) -> None:
         async with self.lock:
@@ -1085,6 +1138,18 @@ class ShinkeiModeSelectView(discord.ui.View):
         self.bot = bot
         self._chosen = False
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        storage = getattr(self.bot or interaction.client, "storage", None)
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
     @discord.ui.button(label="1人プレイ", emoji="👤", style=discord.ButtonStyle.primary)
     async def solo_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
@@ -1212,6 +1277,18 @@ class ShinkeiDifficultySelectView(discord.ui.View):
         self._chosen = False
         if not unlocked_super_ikisugi:
             self.remove_item(self.super_ikisugi_btn)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        storage = getattr(self.bot or interaction.client, "storage", None)
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
 
     async def _choose(
         self, interaction: discord.Interaction, diff_key: str

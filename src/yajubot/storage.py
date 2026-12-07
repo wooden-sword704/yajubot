@@ -332,6 +332,8 @@ class ProxyStorage:
         try:
             self._init_schema()
             self._auto_restore_role_backup_if_empty()
+            if not self._is_memory:
+                self.snapshot_role_toggle_backup()
         except BaseException:
             self._conn.close()
             raise
@@ -534,6 +536,13 @@ class ProxyStorage:
                 """
                 CREATE INDEX IF NOT EXISTS idx_sub_due
                 ON user_role_subscriptions(next_billing_ts);
+                """
+            )
+            cur.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_sub_muted_user
+                ON user_role_subscriptions(user_id)
+                WHERE notify_muted = 1;
                 """
             )
             cur.execute(
@@ -1062,6 +1071,88 @@ class ProxyStorage:
                 self._sync_role_toggle_backup_locked(
                     overwrite_user_key=(guild_id, user_id)
                 )
+
+    def clear_user_toggleable_roles(self, guild_id: int, user_id: int) -> int:
+        """指定ユーザーのロール付け外し履歴を DB と非暗号化バックアップから全消去する。"""
+        with self._lock:
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    """
+                    DELETE FROM user_toggleable_roles
+                    WHERE guild_id = ? AND user_id = ?
+                    """,
+                    (guild_id, user_id),
+                )
+                deleted = cur.rowcount or 0
+            # DB が 0 件でもバックアップ JSON 側に残存している可能性があるため必ず同期削除する
+            self._sync_role_toggle_backup_locked(
+                overwrite_user_key=(guild_id, user_id)
+            )
+            return deleted
+
+    def snapshot_role_toggle_backup(
+        self,
+        *,
+        date_jst: str | None = None,
+        retention_days: int = 14,
+    ) -> Path | None:
+        """非暗号化ロールバックアップを日次スナップショットとしてコピーし、最大 retention_days 日分保持する。"""
+        if self._role_backup_path is None or self._is_memory:
+            return None
+        target_date = date_jst or _now_jst_str()[:10]
+        keep_count = max(1, int(retention_days))
+        backup_dir = self._role_backup_path.parent / "role_toggle_backups"
+        snapshot_path = backup_dir / f"role_toggle_backup_{target_date}.json"
+        tmp_path = backup_dir / f"role_toggle_backup_{target_date}.json.tmp"
+
+        with self._lock:
+            if not self._role_backup_path.exists():
+                return None
+            try:
+                src_mtime = self._role_backup_path.stat().st_mtime
+                if (
+                    snapshot_path.exists()
+                    and snapshot_path.stat().st_mtime >= src_mtime
+                ):
+                    self._prune_role_backup_snapshots_locked(backup_dir, keep_count)
+                    return snapshot_path
+                raw_bytes = self._role_backup_path.read_bytes()
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                tmp_path.write_bytes(raw_bytes)
+                os.replace(tmp_path, snapshot_path)
+            except OSError as exc:
+                logger.warning("日次ロールバックアップのスナップショット作成に失敗しました: %s", exc)
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                return None
+
+            self._prune_role_backup_snapshots_locked(backup_dir, keep_count)
+            return snapshot_path
+
+    def _prune_role_backup_snapshots_locked(
+        self, backup_dir: Path, keep_count: int
+    ) -> None:
+        """日次スナップショットが keep_count 件を超えた場合、古いファイルから削除する。"""
+        if not backup_dir.is_dir():
+            return
+        dated_files: list[Path] = []
+        for entry in backup_dir.iterdir():
+            if not entry.is_file():
+                continue
+            name = entry.name
+            if name.startswith("role_toggle_backup_") and name.endswith(".json"):
+                date_part = name[len("role_toggle_backup_") : -len(".json")]
+                if len(date_part) == 10 and date_part[4] == "-" and date_part[7] == "-":
+                    dated_files.append(entry)
+        dated_files.sort(key=lambda p: p.name, reverse=True)
+        for old_file in dated_files[keep_count:]:
+            try:
+                old_file.unlink()
+            except OSError as exc:
+                logger.warning("古い日次ロールバックアップの削除に失敗しました (%s): %s", old_file.name, exc)
 
     def _load_role_backup_raw(self) -> dict[str, dict]:
         if self._role_backup_path is None or not self._role_backup_path.exists():
@@ -1666,6 +1757,12 @@ class ProxyStorage:
 
     def unmute_user_sub_notifications(self, user_id: int) -> int:
         with self._lock:
+            has_muted = self._conn.execute(
+                "SELECT 1 FROM user_role_subscriptions WHERE user_id = ? AND notify_muted = 1 LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            if has_muted is None:
+                return 0
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
                     "UPDATE user_role_subscriptions SET notify_muted = 0 WHERE user_id = ? AND notify_muted = 1",
@@ -1772,14 +1869,19 @@ class ProxyStorage:
                 "DELETE FROM proxy_messages WHERE proxy_msg_id < ?",
                 (cutoff_msg_id,),
             )
+            self._conn.execute(
+                "DELETE FROM proxy_edit_history WHERE proxy_msg_id < ?",
+                (cutoff_msg_id,),
+            )
 
-        # 親メッセージが存在しない孤立した編集履歴を削除
-        self._conn.execute(
-            """
-            DELETE FROM proxy_edit_history
-            WHERE proxy_msg_id NOT IN (SELECT proxy_msg_id FROM proxy_messages)
-            """
-        )
+        # 孤立した編集履歴の一括掃除は起動時（force=True）のみ実行し、通常書き込み時の全表スキャンを避ける
+        if force:
+            self._conn.execute(
+                """
+                DELETE FROM proxy_edit_history
+                WHERE proxy_msg_id NOT IN (SELECT proxy_msg_id FROM proxy_messages)
+                """
+            )
 
         hist_cutoff = self._conn.execute(
             "SELECT id FROM proxy_edit_history ORDER BY id DESC LIMIT 1 OFFSET ?",
@@ -2147,6 +2249,15 @@ class ProxyStorage:
             )
             for r in rows
         ]
+
+    def reset_running_elimination_roulettes(self) -> int:
+        """再起動時に脱落選抜中で宙吊りになったルーレットを waiting_start へ復旧する。"""
+        with self._lock:
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    "UPDATE roulettes SET status = 'waiting_start' WHERE status = 'running_elimination'"
+                )
+                return cur.rowcount or 0
 
     def delete_roulette(self, roulette_id: int) -> bool:
         with self._lock:

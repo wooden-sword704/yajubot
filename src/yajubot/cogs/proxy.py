@@ -986,52 +986,60 @@ class ProxyEditModal(discord.ui.Modal, title="メッセージを編集"):
 
         try:
             ensure_channel_send_permission(channel, interaction.user)
-            target_channel, thread = await resolve_webhook_target(channel)
-            webhook = await get_or_create_proxy_webhook(target_channel, bot_user.id)
-
-            # ユーザー入力内のゼロ幅偽装メタデータを除去してから絵文字展開
-            sanitized_content = strip_invisible_meta(new_content)
-            emoji_map = await self.cog.get_available_emojis(guild)
-            processed_content = expand_custom_emojis(sanitized_content, emoji_map)
-
-            # 既存メッセージの返信ヘッダーを保持
-            raw_target_content = getattr(self.target_message, "content", "") or ""
-            existing_header = extract_reply_header(raw_target_content)
-
-            if existing_header:
-                final_content = f"{existing_header}\n{processed_content}"
-            else:
-                final_content = processed_content
-
-            if len(final_content) > DISCORD_MESSAGE_MAX_LENGTH:
-                raise ProxyError(
-                    f"文字数制限（{DISCORD_MESSAGE_MAX_LENGTH}文字）を超えているゾ（現在 {len(final_content)} 文字）。"
-                    "もう少し短くしてくれよな～頼むよ～"
-                )
-
-            edit_kwargs: dict[str, Any] = {
-                "message_id": self.target_message.id,
-                "content": final_content,
-                "allowed_mentions": discord.AllowedMentions.none(),
-            }
-            if thread is not None:
-                edit_kwargs["thread"] = thread
-
-            try:
-                await retry_on_ratelimit(
-                    lambda: webhook.edit_message(**edit_kwargs),
-                    context="proxy.edit_modal",
-                )
-            except discord.NotFound:
-                _invalidate_proxy_webhook_cache(target_channel)
+            async with self.cog._get_lock(channel.id):
+                target_channel, thread = await resolve_webhook_target(channel)
                 webhook = await get_or_create_proxy_webhook(target_channel, bot_user.id)
-                await retry_on_ratelimit(
-                    lambda: webhook.edit_message(**edit_kwargs),
-                    context="proxy.edit_modal_retry",
+
+                # ユーザー入力内のゼロ幅偽装メタデータを除去してから絵文字展開
+                sanitized_content = strip_invisible_meta(new_content)
+                emoji_map = await self.cog.get_available_emojis(guild)
+                processed_content = expand_custom_emojis(sanitized_content, emoji_map)
+
+                # 編集モーダルを開いている間に返信元削除でヘッダーが変わっている場合に備え、最新本文を優先取得
+                raw_target_content = getattr(self.target_message, "content", "") or ""
+                if hasattr(channel, "fetch_message"):
+                    try:
+                        fresh_msg = await channel.fetch_message(self.target_message.id)
+                        if isinstance(getattr(fresh_msg, "content", None), str):
+                            raw_target_content = fresh_msg.content
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException, aiohttp.ClientError, TimeoutError, TypeError):
+                        pass
+                existing_header = extract_reply_header(raw_target_content)
+
+                if existing_header:
+                    final_content = f"{existing_header}\n{processed_content}"
+                else:
+                    final_content = processed_content
+
+                if len(final_content) > DISCORD_MESSAGE_MAX_LENGTH:
+                    raise ProxyError(
+                        f"文字数制限（{DISCORD_MESSAGE_MAX_LENGTH}文字）を超えているゾ（現在 {len(final_content)} 文字）。"
+                        "もう少し短くしてくれよな～頼むよ～"
+                    )
+
+                edit_kwargs: dict[str, Any] = {
+                    "message_id": self.target_message.id,
+                    "content": final_content,
+                    "allowed_mentions": discord.AllowedMentions.none(),
+                }
+                if thread is not None:
+                    edit_kwargs["thread"] = thread
+
+                try:
+                    await retry_on_ratelimit(
+                        lambda: webhook.edit_message(**edit_kwargs),
+                        context="proxy.edit_modal",
+                    )
+                except discord.NotFound:
+                    _invalidate_proxy_webhook_cache(target_channel)
+                    webhook = await get_or_create_proxy_webhook(target_channel, bot_user.id)
+                    await retry_on_ratelimit(
+                        lambda: webhook.edit_message(**edit_kwargs),
+                        context="proxy.edit_modal_retry",
+                    )
+                old_content, edited_at = self.cog.bot.storage.update_proxy_message_content(
+                    self.target_message.id, processed_content
                 )
-            old_content, edited_at = self.cog.bot.storage.update_proxy_message_content(
-                self.target_message.id, processed_content
-            )
             await send_audit_log(
                 self.cog.bot,
                 guild.id,
@@ -1227,6 +1235,10 @@ class ProxyCog(commands.Cog):
         self._user_cooldowns: dict[int, float] = {}
         # プロキシが一度でも使われたチャンネルID（再起動後フォールバックの限定用）
         self._active_proxy_channels: set[int] = set(self._latest_launcher_ids.keys())
+        # 1GB RAM 環境向けに /media の同時中継数を制限（OOM 防止）
+        self._media_semaphore: asyncio.Semaphore = asyncio.Semaphore(2)
+        # 一括削除処理タスクの参照保持（GC 防止・終了時キャンセル用）
+        self._bulk_delete_tasks: set[asyncio.Task[None]] = set()
 
         self.reply_ctx_menu = app_commands.ContextMenu(
             name="返信先にセット",
@@ -1308,10 +1320,14 @@ class ProxyCog(commands.Cog):
         self.bot.tree.remove_command(self.reply_ctx_menu.name, type=self.reply_ctx_menu.type)
         self.bot.tree.remove_command(self.delete_ctx_menu.name, type=self.delete_ctx_menu.type)
         self.bot.tree.remove_command(self.edit_ctx_menu.name, type=self.edit_ctx_menu.type)
-        # 進行中のスロットリングタスクをすべてキャンセル
+        # 進行中のスロットリング・一括削除タスクをすべてキャンセル
         for task in self._pending_throttle_tasks.values():
             if not task.done():
                 task.cancel()
+        for task in list(self._bulk_delete_tasks):
+            if not task.done():
+                task.cancel()
+        self._bulk_delete_tasks.clear()
 
     async def _repost_launcher_now(
         self,
@@ -1505,10 +1521,12 @@ class ProxyCog(commands.Cog):
                 if idx + 1 < len(message_ids):
                     await asyncio.sleep(0)
 
-        asyncio.create_task(
+        task = asyncio.create_task(
             _process_bulk(),
             name=f"proxy-bulk-delete-{payload.channel_id}",
         )
+        self._bulk_delete_tasks.add(task)
+        task.add_done_callback(self._bulk_delete_tasks.discard)
 
     async def _context_menu_toggle_reply(
         self, interaction: discord.Interaction, message: discord.Message
@@ -2244,95 +2262,96 @@ class ProxyCog(commands.Cog):
         downloaded_bytes = 0
         sent_ok = False
         try:
-            try:
-                data = await file.read()
-            except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as exc:
-                logger.warning("添付ファイルのダウンロードに失敗しました: %s", exc)
-                if pending_key and pending_data is not None and pending_key not in self._pending_replies:
-                    self.set_pending_reply(pending_key, pending_data)
-                await interaction.followup.send(
-                    "ファイルの読み込みに失敗したゾ。もう一度試してくれよな～",
-                    ephemeral=True,
-                )
-                return
-
-            downloaded_bytes = len(data)
-            if len(data) > MAX_MEDIA_SIZE_BYTES:
-                if pending_key and pending_data is not None and pending_key not in self._pending_replies:
-                    self.set_pending_reply(pending_key, pending_data)
-                await interaction.followup.send(
-                    "ファイルサイズが大きすぎるゾ（最大 10MB までだゾ）。",
-                    ephemeral=True,
-                )
-                return
-
-            actual_traffic = len(data) * 2
-            if actual_traffic > reserved_traffic:
-                extra_ok, _ = self.bot.storage.try_reserve_daily_media_traffic(
-                    actual_traffic - reserved_traffic,
-                    DAILY_MEDIA_QUOTA_BYTES,
-                    date_jst=reserve_date,
-                )
-                if not extra_ok:
+            async with self._media_semaphore:
+                try:
+                    data = await file.read()
+                except (discord.HTTPException, aiohttp.ClientError, TimeoutError) as exc:
+                    logger.warning("添付ファイルのダウンロードに失敗しました: %s", exc)
                     if pending_key and pending_data is not None and pending_key not in self._pending_replies:
                         self.set_pending_reply(pending_key, pending_data)
                     await interaction.followup.send(
-                        "本日のメディア送信通信量クォーター上限に達したため、今日はもう添付できないゾ。",
+                        "ファイルの読み込みに失敗したゾ。もう一度試してくれよな～",
                         ephemeral=True,
                     )
                     return
-                reserved_traffic = actual_traffic
-            elif actual_traffic < reserved_traffic:
-                self.bot.storage.adjust_daily_media_traffic(
-                    actual_traffic - reserved_traffic,
-                    date_jst=reserve_date,
-                )
-                reserved_traffic = actual_traffic
 
-            discord_file = discord.File(
-                io.BytesIO(data),
-                filename=file.filename,
-                spoiler=file.is_spoiler(),
-            )
-
-            try:
-                should_repost = channel.id in self._latest_launcher_ids
-                await self.send_proxy_message(
-                    interaction=interaction,
-                    content=message or "",
-                    clicked_launcher=None,
-                    repost_launcher=should_repost,
-                    reply_message=reply_message,
-                    reply_content_override=reply_content_override,
-                    mention_author=mention,
-                    file=discord_file,
-                    cooldown_reserved=True,
-                )
-                sent_ok = True
-            except ProxyError as exc:
-                if pending_key and pending_data is not None and pending_key not in self._pending_replies:
-                    self.set_pending_reply(pending_key, pending_data)
-                await interaction.followup.send(str(exc), ephemeral=True)
-            except Exception as exc:
-                if is_ratelimited_error(exc):
-                    if pending_key and pending_data is not None and pending_key not in self._pending_replies:
-                        self.set_pending_reply(pending_key, pending_data)
-                    await interaction.followup.send(format_ratelimit_message(exc), ephemeral=True)
-                elif isinstance(exc, discord.HTTPException):
-                    logger.warning("メディア代替送信に失敗しました: %s", exc)
+                downloaded_bytes = len(data)
+                if len(data) > MAX_MEDIA_SIZE_BYTES:
                     if pending_key and pending_data is not None and pending_key not in self._pending_replies:
                         self.set_pending_reply(pending_key, pending_data)
                     await interaction.followup.send(
-                        "送信ダメみたいですね（失敗）ちょっと待ってから送りなおしてくれよな～頼むよ～",
+                        "ファイルサイズが大きすぎるゾ（最大 10MB までだゾ）。",
                         ephemeral=True,
                     )
-                else:
-                    raise exc
-            else:
+                    return
+
+                actual_traffic = len(data) * 2
+                if actual_traffic > reserved_traffic:
+                    extra_ok, _ = self.bot.storage.try_reserve_daily_media_traffic(
+                        actual_traffic - reserved_traffic,
+                        DAILY_MEDIA_QUOTA_BYTES,
+                        date_jst=reserve_date,
+                    )
+                    if not extra_ok:
+                        if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                            self.set_pending_reply(pending_key, pending_data)
+                        await interaction.followup.send(
+                            "本日のメディア送信通信量クォーター上限に達したため、今日はもう添付できないゾ。",
+                            ephemeral=True,
+                        )
+                        return
+                    reserved_traffic = actual_traffic
+                elif actual_traffic < reserved_traffic:
+                    self.bot.storage.adjust_daily_media_traffic(
+                        actual_traffic - reserved_traffic,
+                        date_jst=reserve_date,
+                    )
+                    reserved_traffic = actual_traffic
+
+                discord_file = discord.File(
+                    io.BytesIO(data),
+                    filename=file.filename,
+                    spoiler=file.is_spoiler(),
+                )
+
                 try:
-                    await interaction.delete_original_response()
-                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-                    pass
+                    should_repost = channel.id in self._latest_launcher_ids
+                    await self.send_proxy_message(
+                        interaction=interaction,
+                        content=message or "",
+                        clicked_launcher=None,
+                        repost_launcher=should_repost,
+                        reply_message=reply_message,
+                        reply_content_override=reply_content_override,
+                        mention_author=mention,
+                        file=discord_file,
+                        cooldown_reserved=True,
+                    )
+                    sent_ok = True
+                except ProxyError as exc:
+                    if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                        self.set_pending_reply(pending_key, pending_data)
+                    await interaction.followup.send(str(exc), ephemeral=True)
+                except Exception as exc:
+                    if is_ratelimited_error(exc):
+                        if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                            self.set_pending_reply(pending_key, pending_data)
+                        await interaction.followup.send(format_ratelimit_message(exc), ephemeral=True)
+                    elif isinstance(exc, discord.HTTPException):
+                        logger.warning("メディア代替送信に失敗しました: %s", exc)
+                        if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                            self.set_pending_reply(pending_key, pending_data)
+                        await interaction.followup.send(
+                            "送信ダメみたいですね（失敗）ちょっと待ってから送りなおしてくれよな～頼むよ～",
+                            ephemeral=True,
+                        )
+                    else:
+                        raise exc
+                else:
+                    try:
+                        await interaction.delete_original_response()
+                    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                        pass
         finally:
             if not sent_ok:
                 self._restore_user_cooldown(interaction.user.id, prev_cooldown)

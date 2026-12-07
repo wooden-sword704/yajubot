@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
-from typing import Any
+import weakref
 
 import discord
 from discord import app_commands
@@ -22,6 +23,17 @@ from yajubot.storage import (
 )
 
 logger = logging.getLogger(__name__)
+_ADMIN_GUILD_LOCKS: weakref.WeakValueDictionary[int, asyncio.Lock] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def _get_admin_guild_lock(guild_id: int) -> asyncio.Lock:
+    lock = _ADMIN_GUILD_LOCKS.get(guild_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _ADMIN_GUILD_LOCKS[guild_id] = lock
+    return lock
 
 MESSAGE_LINK_OR_ID_PATTERN = re.compile(
     r"^(?:https?://(?:ptb\.|canary\.)?discord(?:app)?\.com/channels/\d+/\d+/)?(?P<id>\d+)/?$"
@@ -466,7 +478,40 @@ class LookupMessageModal(discord.ui.Modal, title="メッセージIDから送信�
         )
 
 
-class DeletedLogsView(discord.ui.View):
+class _AdminBaseView(discord.ui.View):
+    """管理パネル系 View 共通のエラーハンドリングを提供する基底クラス。"""
+
+    async def on_error(
+        self,
+        interaction: discord.Interaction,
+        error: Exception,
+        item: discord.ui.Item,
+    ) -> None:
+        if isinstance(error, discord.NotFound) and getattr(error, "code", None) == 10062:
+            logger.debug("管理パネル操作の応答期限が切れました (10062)。")
+            return
+        if isinstance(error, discord.RateLimited) or (
+            isinstance(error, discord.HTTPException) and getattr(error, "status", None) == 429
+        ):
+            logger.warning("管理パネル操作がレート制限されました: %s", error)
+            msg = "レート制限冷えてるか～？ちょっと待ってからやり直してくれよな～頼むよ～"
+        else:
+            logger.exception(
+                "管理パネル View (%s) の処理中にエラーが発生しました。",
+                type(self).__name__,
+                exc_info=error,
+            )
+            msg = "設定画面の処理中にエラーが発生したゾ。時間をおいて再度試してくれよな～"
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+        except (discord.NotFound, discord.HTTPException, discord.RateLimited):
+            pass
+
+
+class DeletedLogsView(_AdminBaseView):
     """削除済みログをページ切り替えしながら閲覧する View。"""
 
     def __init__(self, bot: YajuBot, guild_id: int, *, page: int = 0) -> None:
@@ -532,7 +577,7 @@ class DeletedLogsView(discord.ui.View):
         )
 
 
-class RoleSettingView(discord.ui.View):
+class RoleSettingView(_AdminBaseView):
     """ロール設定用の個別サブ画面 View。"""
 
     def __init__(self, bot: YajuBot, guild_id: int, *, mode: str) -> None:
@@ -554,9 +599,14 @@ class RoleSettingView(discord.ui.View):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        role_ids = [int(v) for v in interaction.data["values"]]  # type: ignore[index]
+        raw_values = interaction.data.get("values", []) if interaction.data else []
+        role_ids = [int(v) for v in raw_values]
         guild = interaction.guild
         if not self.remove_selected and guild is not None:
+            current_settings = self.bot.storage.get_guild_settings(self.guild_id)
+            user_assignable_ids = set(current_settings.self_assignable_role_ids) | set(
+                self.bot.storage.get_sub_role_plans(self.guild_id).keys()
+            )
             blocked: list[str] = []
             for rid in role_ids:
                 role = guild.get_role(rid)
@@ -567,6 +617,10 @@ class RoleSettingView(discord.ui.View):
                 elif role.managed:
                     blocked.append(
                         f"• {role.mention}: Bot・連携等で自動管理されているロールは設定できないゾ。"
+                    )
+                elif rid in user_assignable_ids:
+                    blocked.append(
+                        f"• {role.mention}: 付け外し可能ロールまたはサブスクロールに登録済みのため権限ロールには設定できないゾ。"
                     )
             if blocked:
                 await interaction.response.send_message(
@@ -581,14 +635,15 @@ class RoleSettingView(discord.ui.View):
             setter = self.bot.storage.set_admin_roles
         else:
             setter = self.bot.storage.set_stage_mod_roles
-        current_ids = getattr(
-            self.bot.storage.get_guild_settings(self.guild_id),
-            ROLE_SETTING_CONFIG[self.mode]["attr"],
-        )
-        merged_ids = _merge_selected_ids(
-            current_ids, role_ids, remove=self.remove_selected
-        )
-        settings = setter(self.guild_id, merged_ids)
+        async with _get_admin_guild_lock(self.guild_id):
+            current_ids = getattr(
+                self.bot.storage.get_guild_settings(self.guild_id),
+                ROLE_SETTING_CONFIG[self.mode]["attr"],
+            )
+            merged_ids = _merge_selected_ids(
+                current_ids, role_ids, remove=self.remove_selected
+            )
+            settings = setter(self.guild_id, merged_ids)
         await interaction.response.edit_message(
             embed=build_role_setting_embed(settings, self.mode), view=self
         )
@@ -642,7 +697,7 @@ class RoleSettingView(discord.ui.View):
         )
 
 
-class LogChannelSettingView(discord.ui.View):
+class LogChannelSettingView(_AdminBaseView):
     """編集・削除ログチャンネル設定用の個別サブ画面 View。"""
 
     def __init__(self, bot: YajuBot, guild_id: int) -> None:
@@ -689,7 +744,7 @@ class LogChannelSettingView(discord.ui.View):
         )
 
 
-class SelfRoleConfirmView(discord.ui.View):
+class SelfRoleConfirmView(_AdminBaseView):
     """権限付きロールを付け外し対象に設定する際の警告確認 View。"""
 
     def __init__(
@@ -711,10 +766,22 @@ class SelfRoleConfirmView(discord.ui.View):
             return
         guild = interaction.guild
         if guild is not None:
+            cur_settings = self.bot.storage.get_guild_settings(self.guild_id)
+            privileged_ids = (
+                set(cur_settings.admin_role_ids)
+                | set(cur_settings.stage_mod_role_ids)
+                | set(cur_settings.proxy_role_ids)
+            )
             for rid in self.pending_role_ids:
                 role = guild.get_role(rid)
                 if role is None:
                     continue
+                if rid in privileged_ids:
+                    await interaction.response.send_message(
+                        f"{role.mention} は Bot 管理・モデレーター・発信許可ロールに指定されているため設定できないゾ。",
+                        ephemeral=True,
+                    )
+                    return
                 if inspect_self_role(role).is_blocked:
                     await interaction.response.send_message(
                         f"{role.mention} は高度な権限または管理対象外のため設定できないゾ。",
@@ -729,9 +796,18 @@ class SelfRoleConfirmView(discord.ui.View):
                     return
 
         self.stop()
-        settings = self.bot.storage.set_self_assignable_roles(
-            self.guild_id, self.pending_role_ids
-        )
+        async with _get_admin_guild_lock(self.guild_id):
+            latest_ids = self.bot.storage.get_guild_settings(
+                self.guild_id
+            ).self_assignable_role_ids
+            merged_ids = _merge_selected_ids(
+                latest_ids, self.pending_role_ids, remove=False
+            )
+            settings = await asyncio.to_thread(
+                self.bot.storage.set_self_assignable_roles,
+                self.guild_id,
+                merged_ids,
+            )
         await interaction.response.edit_message(
             embed=build_self_role_setting_embed(settings),
             view=SelfRoleSettingView(self.bot, self.guild_id),
@@ -754,7 +830,7 @@ class SelfRoleConfirmView(discord.ui.View):
         )
 
 
-class SelfRoleSettingView(discord.ui.View):
+class SelfRoleSettingView(_AdminBaseView):
     """ロール付け外し許可設定用の個別サブ画面 View。"""
 
     def __init__(self, bot: YajuBot, guild_id: int) -> None:
@@ -785,10 +861,21 @@ class SelfRoleSettingView(discord.ui.View):
                 if role is not None:
                     selected_roles.append(role)
 
+        cur_settings = self.bot.storage.get_guild_settings(self.guild_id)
+        privileged_ids = (
+            set(cur_settings.admin_role_ids)
+            | set(cur_settings.stage_mod_role_ids)
+            | set(cur_settings.proxy_role_ids)
+        )
         blocked_messages: list[str] = []
         warning_roles: list[tuple[discord.Role, list[str]]] = []
         if not self.remove_selected:
             for role in selected_roles:
+                if role.id in privileged_ids:
+                    blocked_messages.append(
+                        f"• {role.mention}: Bot 管理・モデレーター・発信許可ロールに設定されているため対象にできないゾ。"
+                    )
+                    continue
                 inspection = inspect_self_role(role)
                 if inspection.is_blocked:
                     blocked_messages.append(
@@ -811,32 +898,34 @@ class SelfRoleSettingView(discord.ui.View):
             )
             return
 
-        current_ids = self.bot.storage.get_guild_settings(
-            self.guild_id
-        ).self_assignable_role_ids
-        role_ids = _merge_selected_ids(
-            current_ids,
-            [role.id for role in selected_roles],
-            remove=self.remove_selected,
-        )
-        if self.remove_selected:
-            settings = self.bot.storage.set_self_assignable_roles(
-                self.guild_id, role_ids
+        selected_ids = [role.id for role in selected_roles]
+        if warning_roles and not self.remove_selected:
+            self.stop()
+            await interaction.response.edit_message(
+                embed=build_self_role_warning_embed(warning_roles),
+                view=SelfRoleConfirmView(self.bot, self.guild_id, selected_ids),
             )
+            return
+
+        async with _get_admin_guild_lock(self.guild_id):
+            current_ids = self.bot.storage.get_guild_settings(
+                self.guild_id
+            ).self_assignable_role_ids
+            role_ids = _merge_selected_ids(
+                current_ids,
+                selected_ids,
+                remove=self.remove_selected,
+            )
+            settings = await asyncio.to_thread(
+                self.bot.storage.set_self_assignable_roles,
+                self.guild_id,
+                role_ids,
+            )
+        if self.remove_selected:
             await interaction.response.edit_message(
                 embed=build_self_role_setting_embed(settings), view=self
             )
             return
-
-        if warning_roles:
-            self.stop()
-            await interaction.response.edit_message(
-                embed=build_self_role_warning_embed(warning_roles),
-                view=SelfRoleConfirmView(self.bot, self.guild_id, role_ids),
-            )
-            return
-
-        settings = self.bot.storage.set_self_assignable_roles(self.guild_id, role_ids)
         await interaction.response.edit_message(
             embed=build_self_role_setting_embed(settings),
             view=self,
@@ -853,8 +942,8 @@ class SelfRoleSettingView(discord.ui.View):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        restored_guilds, restored_entries = (
-            self.bot.storage.restore_role_toggle_backup(self.guild_id)
+        restored_guilds, restored_entries = await asyncio.to_thread(
+            self.bot.storage.restore_role_toggle_backup, self.guild_id
         )
         settings = self.bot.storage.get_guild_settings(self.guild_id)
         await interaction.response.edit_message(
@@ -889,9 +978,29 @@ class SelfRoleSettingView(discord.ui.View):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        settings = self.bot.storage.set_self_assignable_roles(self.guild_id, [])
+        settings = await asyncio.to_thread(
+            self.bot.storage.set_self_assignable_roles, self.guild_id, []
+        )
         await interaction.response.edit_message(
             embed=build_self_role_setting_embed(settings), view=self
+        )
+
+    @discord.ui.button(
+        label="🧹 ユーザー履歴クリア",
+        style=discord.ButtonStyle.secondary,
+        row=2,
+    )
+    async def clear_user_history_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        self.stop()
+        view = SelfRoleUserHistoryClearView(self.bot, self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_self_role_user_history_clear_embed(),
+            view=view,
         )
 
     @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=1)
@@ -909,7 +1018,127 @@ class SelfRoleSettingView(discord.ui.View):
         )
 
 
-class TadocoinExcludedChannelView(discord.ui.View):
+def build_self_role_user_history_clear_embed(
+    *,
+    selected_user_id: int | None = None,
+    recorded_role_ids: set[int] | None = None,
+    status_note: str | None = None,
+) -> discord.Embed:
+    """特定ユーザーの /role 付け外し履歴クリア画面用 Embed を生成する。"""
+    embed = discord.Embed(
+        title="🧹 ユーザー別ロール付け外し履歴クリア",
+        description=(
+            "指定ユーザーが `/role` で過去に外したロールの再付与履歴を DB とバックアップから消去するゾ。\n"
+            "対象ユーザーを選択し、「履歴をクリアする」を押してくれよな～"
+        ),
+        color=discord.Color.orange(),
+    )
+    if selected_user_id is not None:
+        role_ids = sorted(recorded_role_ids or ())
+        embed.add_field(
+            name="選択中のユーザー",
+            value=f"<@{selected_user_id}> (`{selected_user_id}`)",
+            inline=False,
+        )
+        embed.add_field(
+            name=f"記録されている履歴ロール（{len(role_ids)}件）",
+            value=_format_roles(role_ids, "履歴なし"),
+            inline=False,
+        )
+    if status_note:
+        embed.add_field(name="処理結果", value=status_note, inline=False)
+    return embed
+
+
+class SelfRoleUserHistoryClearView(_AdminBaseView):
+    """特定ユーザーの /role 付け外し履歴を全消去する View。"""
+
+    def __init__(self, bot: YajuBot, guild_id: int) -> None:
+        super().__init__(timeout=300)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.selected_user_id: int | None = None
+        self.confirm_clear_button.disabled = True
+
+    @discord.ui.select(
+        cls=discord.ui.UserSelect,
+        placeholder="履歴をクリアする対象ユーザーを選択",
+        min_values=1,
+        max_values=1,
+        row=0,
+    )
+    async def user_select(
+        self, interaction: discord.Interaction, select: discord.ui.UserSelect
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        target = select.values[0]
+        self.selected_user_id = target.id
+        recorded = self.bot.storage.get_user_toggleable_roles(self.guild_id, target.id)
+        self.confirm_clear_button.disabled = False
+        await interaction.response.edit_message(
+            embed=build_self_role_user_history_clear_embed(
+                selected_user_id=target.id,
+                recorded_role_ids=recorded,
+            ),
+            view=self,
+        )
+
+    @discord.ui.button(
+        label="履歴をクリアする",
+        emoji="🗑️",
+        style=discord.ButtonStyle.danger,
+        row=1,
+    )
+    async def confirm_clear_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        if self.selected_user_id is None:
+            await interaction.response.send_message(
+                "先に対象ユーザーを選択してくれよな～", ephemeral=True
+            )
+            return
+        target_id = self.selected_user_id
+        deleted = await asyncio.to_thread(
+            self.bot.storage.clear_user_toggleable_roles,
+            self.guild_id,
+            target_id,
+        )
+        await interaction.response.edit_message(
+            embed=build_self_role_user_history_clear_embed(
+                selected_user_id=target_id,
+                recorded_role_ids=set(),
+                status_note=(
+                    f"<@{target_id}> のロール付け外し履歴（DB {deleted} 件およびバックアップ）をクリアしたゾ。"
+                ),
+            ),
+            view=self,
+        )
+
+    @discord.ui.button(
+        label="◀ ロール付け外し設定に戻る",
+        style=discord.ButtonStyle.primary,
+        row=1,
+    )
+    async def back_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        self.stop()
+        settings = self.bot.storage.get_guild_settings(self.guild_id)
+        await interaction.response.edit_message(
+            embed=build_self_role_setting_embed(settings),
+            view=SelfRoleSettingView(self.bot, self.guild_id),
+        )
+
+
+class TadocoinExcludedChannelView(_AdminBaseView):
     """タドコイン獲得例外チャンネル設定 View。"""
 
     def __init__(self, bot: YajuBot, guild_id: int) -> None:
@@ -936,17 +1165,18 @@ class TadocoinExcludedChannelView(discord.ui.View):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        current_ids = self.bot.storage.get_guild_settings(
-            self.guild_id
-        ).tadocoin_excluded_channel_ids
-        channel_ids = _merge_selected_ids(
-            current_ids,
-            [channel.id for channel in select.values],
-            remove=self.remove_selected,
-        )
-        settings = self.bot.storage.set_tadocoin_excluded_channels(
-            self.guild_id, channel_ids
-        )
+        async with _get_admin_guild_lock(self.guild_id):
+            current_ids = self.bot.storage.get_guild_settings(
+                self.guild_id
+            ).tadocoin_excluded_channel_ids
+            channel_ids = _merge_selected_ids(
+                current_ids,
+                [channel.id for channel in select.values],
+                remove=self.remove_selected,
+            )
+            settings = self.bot.storage.set_tadocoin_excluded_channels(
+                self.guild_id, channel_ids
+            )
         await interaction.response.edit_message(
             content=None, embed=build_tadocoin_excluded_embed(settings), view=self
         )
@@ -1080,7 +1310,7 @@ class TadocoinOverrideModal(discord.ui.Modal, title="タドコイン所持数の
         )
 
 
-class TadocoinOverrideView(discord.ui.View):
+class TadocoinOverrideView(_AdminBaseView):
     """対象ユーザーを選んでタドコイン所持数を上書きする View。"""
 
     def __init__(self, bot: YajuBot, guild_id: int) -> None:
@@ -1164,6 +1394,18 @@ class SubRoleCostModal(discord.ui.Modal, title="サブスクロール週額の�
 
         guild = interaction.guild
         if cost > 0:
+            cur_settings = self.bot.storage.get_guild_settings(self.guild_id)
+            privileged_ids = (
+                set(cur_settings.admin_role_ids)
+                | set(cur_settings.stage_mod_role_ids)
+                | set(cur_settings.proxy_role_ids)
+            )
+            if self.role.id in privileged_ids:
+                await interaction.response.send_message(
+                    f"{self.role.mention} は Bot 管理・モデレーター・発信許可ロールに指定されているためサブスクロールに設定できないゾ。",
+                    ephemeral=True,
+                )
+                return
             inspection = inspect_self_role(self.role)
             if inspection.is_blocked:
                 await interaction.response.send_message(
@@ -1189,7 +1431,7 @@ class SubRoleCostModal(discord.ui.Modal, title="サブスクロール週額の�
         )
 
 
-class SubRolePlanView(discord.ui.View):
+class SubRolePlanView(_AdminBaseView):
     """サブスクロールのロール・週額設定 View。"""
 
     def __init__(self, bot: YajuBot, guild_id: int) -> None:
@@ -1211,18 +1453,33 @@ class SubRolePlanView(discord.ui.View):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
         role = select.values[0]
-        inspection = inspect_self_role(role)
-        if inspection.is_blocked:
-            await interaction.response.send_message(
-                f"{role.mention} は設定できないゾ: {' / '.join(inspection.blocked_reasons)}",
-                ephemeral=True,
+        existing_plans = self.bot.storage.get_sub_role_plans(self.guild_id)
+        is_existing_plan = role.id in existing_plans
+        if not is_existing_plan:
+            cur_settings = self.bot.storage.get_guild_settings(self.guild_id)
+            privileged_ids = (
+                set(cur_settings.admin_role_ids)
+                | set(cur_settings.stage_mod_role_ids)
+                | set(cur_settings.proxy_role_ids)
             )
-            return
-        if interaction.guild is not None:
-            hierarchy_err = _check_role_hierarchy(interaction.guild, interaction.user, role)
-            if hierarchy_err is not None:
-                await interaction.response.send_message(hierarchy_err, ephemeral=True)
+            if role.id in privileged_ids:
+                await interaction.response.send_message(
+                    f"{role.mention} は Bot 管理・モデレーター・発信許可ロールに指定されているためサブスクロールに設定できないゾ。",
+                    ephemeral=True,
+                )
                 return
+            inspection = inspect_self_role(role)
+            if inspection.is_blocked:
+                await interaction.response.send_message(
+                    f"{role.mention} は設定できないゾ: {' / '.join(inspection.blocked_reasons)}",
+                    ephemeral=True,
+                )
+                return
+            if interaction.guild is not None:
+                hierarchy_err = _check_role_hierarchy(interaction.guild, interaction.user, role)
+                if hierarchy_err is not None:
+                    await interaction.response.send_message(hierarchy_err, ephemeral=True)
+                    return
         await interaction.response.send_modal(
             SubRoleCostModal(self.bot, self.guild_id, role, self)
         )
@@ -1242,7 +1499,7 @@ class SubRolePlanView(discord.ui.View):
         )
 
 
-class AdminPanelView(discord.ui.View):
+class AdminPanelView(_AdminBaseView):
     """管理設定パネル（プルダウンから各設定・管理画面へ遷移）の View。"""
 
     def __init__(self, bot: YajuBot, guild_id: int) -> None:
@@ -1250,9 +1507,11 @@ class AdminPanelView(discord.ui.View):
         self.bot = bot
         self.guild_id = guild_id
         settings = self.bot.storage.get_guild_settings(guild_id)
+        self._displayed_allow_general = settings.allow_general_users
         self._sync_toggle_button(settings.allow_general_users)
 
     def _sync_toggle_button(self, allow_general_users: bool) -> None:
+        self._displayed_allow_general = allow_general_users
         if allow_general_users:
             self.toggle_general_users.label = "一般ユーザー使用: 許可（クリックで制限）"
             self.toggle_general_users.style = discord.ButtonStyle.success
@@ -1271,9 +1530,10 @@ class AdminPanelView(discord.ui.View):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        current = self.bot.storage.get_guild_settings(self.guild_id)
+        # 複数管理者が同時に「制限」を押してもトグル打ち消しにならないよう表示状態基準で遷移先を決定する
+        target_allow = not self._displayed_allow_general
         updated = self.bot.storage.set_allow_general_users(
-            self.guild_id, not current.allow_general_users
+            self.guild_id, target_allow
         )
         self._sync_toggle_button(updated.allow_general_users)
         await interaction.response.edit_message(
@@ -1652,7 +1912,7 @@ class BumpDicoallDcafeModal(discord.ui.Modal, title="Dicoall・Dcafe 設定"):
         )
 
 
-class BumpNotifySettingView(discord.ui.View):
+class BumpNotifySettingView(_AdminBaseView):
     """Bump/Up 通知の全設定用サブ画面 View。"""
 
     def __init__(self, bot: YajuBot, guild_id: int) -> None:
@@ -1916,7 +2176,7 @@ class BinjouProbabilityModal(discord.ui.Modal, title="便乗発動確率の設�
         )
 
 
-class BinjouSettingsView(discord.ui.View):
+class BinjouSettingsView(_AdminBaseView):
     """便乗機能のチャンネル・確率設定 View。"""
 
     def __init__(self, bot: YajuBot, guild_id: int) -> None:
@@ -1943,15 +2203,16 @@ class BinjouSettingsView(discord.ui.View):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        current_ids = self.bot.storage.get_guild_settings(
-            self.guild_id
-        ).binjou_channel_ids
-        channel_ids = _merge_selected_ids(
-            current_ids,
-            [channel.id for channel in select.values],
-            remove=self.remove_selected,
-        )
-        settings = self.bot.storage.set_binjou_channels(self.guild_id, channel_ids)
+        async with _get_admin_guild_lock(self.guild_id):
+            current_ids = self.bot.storage.get_guild_settings(
+                self.guild_id
+            ).binjou_channel_ids
+            channel_ids = _merge_selected_ids(
+                current_ids,
+                [channel.id for channel in select.values],
+                remove=self.remove_selected,
+            )
+            settings = self.bot.storage.set_binjou_channels(self.guild_id, channel_ids)
         await interaction.response.edit_message(
             content=None, embed=build_binjou_settings_embed(settings), view=self
         )
