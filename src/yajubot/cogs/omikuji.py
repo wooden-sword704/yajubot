@@ -200,7 +200,6 @@ class OmikujiCog(commands.Cog):
         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             return
 
-        today_jst = get_today_jst_str()
         lock_key = (guild.id, interaction.user.id)
         lock = self._draw_locks.get(lock_key)
         if lock is None:
@@ -208,6 +207,20 @@ class OmikujiCog(commands.Cog):
             self._draw_locks[lock_key] = lock
 
         async with lock:
+            if getattr(self.bot.storage, "is_closed", False):
+                try:
+                    await interaction.delete_original_response()
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                    pass
+                try:
+                    await interaction.followup.send(
+                        "現在データ保存領域が停止中のためおみくじを引けないゾ。",
+                        ephemeral=True,
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                    pass
+                return
+            today_jst = get_today_jst_str()
             if not self.DEBUG_NO_COOLDOWN:
                 existing = self.bot.storage.get_omikuji_today(
                     guild.id, interaction.user.id, today_jst
@@ -216,7 +229,7 @@ class OmikujiCog(commands.Cog):
                     result_name, drawn_at = existing
                     try:
                         await interaction.delete_original_response()
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                         pass
                     try:
                         await interaction.followup.send(
@@ -224,7 +237,7 @@ class OmikujiCog(commands.Cog):
                             "また明日（0:00 JST 以降）に引いてくれよな～頼むよ～",
                             ephemeral=True,
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                         pass
                     return
 
@@ -239,6 +252,8 @@ class OmikujiCog(commands.Cog):
                     guild.id, interaction.user.id, today_jst, result.tier.name, delta
                 )
                 if not ok_draw:
+                    if forced_tier is not None:
+                        self.bot.debug_next_omikuji_tier = forced_tier
                     try:
                         await interaction.delete_original_response()
                     except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):

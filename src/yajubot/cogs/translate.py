@@ -48,6 +48,7 @@ class TranslateCog(commands.Cog):
         self.bot = bot
         self._session: aiohttp.ClientSession | None = None
         self._unloaded: bool = False
+        self._translate_semaphore = asyncio.Semaphore(4)
         self._webhook_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
@@ -114,7 +115,7 @@ class TranslateCog(commands.Cog):
                     content_text = "埋め込み"
                 else:
                     content_text = "メッセージ"
-            content_text = content_text.replace("[", r"\[").replace("]", r"\]")
+            content_text = content_text.replace("\\", "\\\\").replace("[", r"\[").replace("]", r"\]")
             return f"{REPLY1_EMOJI}{REPLY2_EMOJI}{executor_mention} :[{content_text}]({source_message.jump_url})"
 
         single_line = " ".join(raw_text.split())
@@ -175,12 +176,22 @@ class TranslateCog(commands.Cog):
         await interaction.response.defer()
 
         try:
-            translated = await gabagaba_translate(
-                cleaned,
-                self._translator,
-            )
-        except TranslationError as exc:
+            async with self._translate_semaphore:
+                translated = await gabagaba_translate(
+                    cleaned,
+                    self._translator,
+                )
+        except (TranslationError, RuntimeError) as exc:
             logger.warning("ガバガバ翻訳に失敗しました: %s", exc)
+            try:
+                await interaction.delete_original_response()
+            except (
+                discord.HTTPException,
+                discord.RateLimited,
+                aiohttp.ClientError,
+                TimeoutError,
+            ):
+                pass
             await safe_discord_call(
                 lambda: interaction.followup.send(
                     "翻訳に失敗しちゃっ...たぁ！ちょ、ちょ、ちょっと待って下さい！待って！助けて！待って下さい！お願いします！ｱｱｱｱｱｱｱｱ！",
@@ -211,34 +222,33 @@ class TranslateCog(commands.Cog):
 
         if bot_user is not None and webhook_channel is not None:
             try:
-                async with self._get_webhook_lock(webhook_channel.id):
+                webhook = await _get_or_create_binjou_webhook(
+                    webhook_channel, bot_user.id
+                )
+                try:
+                    await retry_on_ratelimit(
+                        lambda: webhook.send(
+                            content=output,
+                            thread=thread,
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        ),
+                        context="translate.webhook_send",
+                        retry_network_errors=False,
+                    )
+                except discord.NotFound:
+                    _BINJOU_WEBHOOK_CACHE.pop(webhook_channel.id, None)
                     webhook = await _get_or_create_binjou_webhook(
                         webhook_channel, bot_user.id
                     )
-                    try:
-                        await retry_on_ratelimit(
-                            lambda: webhook.send(
-                                content=output,
-                                thread=thread,
-                                allowed_mentions=discord.AllowedMentions.none(),
-                            ),
-                            context="translate.webhook_send",
-                            retry_network_errors=False,
-                        )
-                    except discord.NotFound:
-                        _BINJOU_WEBHOOK_CACHE.pop(webhook_channel.id, None)
-                        webhook = await _get_or_create_binjou_webhook(
-                            webhook_channel, bot_user.id
-                        )
-                        await retry_on_ratelimit(
-                            lambda: webhook.send(
-                                content=output,
-                                thread=thread,
-                                allowed_mentions=discord.AllowedMentions.none(),
-                            ),
-                            context="translate.webhook_send_retry",
-                            retry_network_errors=False,
-                        )
+                    await retry_on_ratelimit(
+                        lambda: webhook.send(
+                            content=output,
+                            thread=thread,
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        ),
+                        context="translate.webhook_send_retry",
+                        retry_network_errors=False,
+                    )
                 try:
                     await interaction.delete_original_response()
                 except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
@@ -262,6 +272,7 @@ class TranslateCog(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             ),
             context="translate.followup_send",
+            retry_network_errors=False,
         )
 
     async def gabagaba_context_menu(

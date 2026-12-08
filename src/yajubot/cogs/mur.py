@@ -203,7 +203,8 @@ async def _fetch_or_create_mur_webhook_unlocked(
     webhooks = await channel.webhooks()
     for wh in webhooks:
         if (
-            wh.user is not None
+            wh.token is not None
+            and wh.user is not None
             and wh.user.id == bot.user.id
             and wh.name == MUR_WEBHOOK_NAME
         ):
@@ -367,6 +368,7 @@ class MurCog(commands.Cog):
                 allowed_mentions=discord.AllowedMentions.none(),
             ),
             context="mur.followup_send",
+            retry_network_errors=False,
         )
 
 

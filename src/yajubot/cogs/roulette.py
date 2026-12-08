@@ -22,6 +22,13 @@ from yajubot.storage import RouletteCandidateRecord, RouletteRecord, is_user_all
 
 logger = logging.getLogger(__name__)
 
+_ROULETTE_MESSAGEABLE_CHANNEL_TYPES = (
+    discord.TextChannel,
+    discord.Thread,
+    discord.VoiceChannel,
+    discord.StageChannel,
+)
+
 _DURATION_RE = re.compile(
     r"^\s*(?:(\d+)\s*(?:w|週|週間))?\s*(?:(\d+)\s*(?:d|日))?\s*(?:(\d+)\s*(?:h|時間))?\s*(?:(\d+)\s*(?:m|分))?\s*$",
     re.IGNORECASE,
@@ -191,6 +198,14 @@ class RouletteCreateModal(discord.ui.Modal, title="ルーレット開設設定")
         self.cog = cog
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         try:
             max_per_user = int(self.max_per_user_input.value.strip())
             max_length = int(self.max_length_input.value.strip())
@@ -335,6 +350,8 @@ class RoulettePublishConfirmView(discord.ui.View):
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError):
                 pass
             return
+        finally:
+            view.stop()
 
         self.cog.bot.storage.set_roulette_message_id(roulette.id, msg.id)
         try:
@@ -447,7 +464,26 @@ class RouletteSelectToAddView(discord.ui.View):
         select.callback = self._on_select
         self.add_item(select)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
     async def _on_select(self, interaction: discord.Interaction) -> None:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         values = interaction.data.get("values", []) if interaction.data else []
         if not values:
             await interaction.response.defer()
@@ -558,6 +594,17 @@ class RouletteManageView(discord.ui.View):
             close_btn.callback = self._on_close
             self.add_item(close_btn)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
     def _is_owner_or_admin(
         self, interaction: discord.Interaction, roulette: RouletteRecord
     ) -> bool:
@@ -601,7 +648,7 @@ class RouletteManageView(discord.ui.View):
                 except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                     pass
                 return
-            if roulette.status != "open":
+            if roulette.status != "open" or int(time.time()) >= roulette.deadline_ts:
                 try:
                     await interaction.edit_original_response(
                         content="募集終了後または選抜中のため候補を削除できないゾ。", view=None
@@ -641,6 +688,14 @@ class RouletteManageView(discord.ui.View):
             pass
 
     async def _on_start(self, interaction: discord.Interaction) -> None:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         roulette = self.cog.bot.storage.get_roulette(self.roulette_id)
         if roulette is None or not self._is_owner_or_admin(interaction, roulette):
             await interaction.response.send_message(
@@ -650,6 +705,14 @@ class RouletteManageView(discord.ui.View):
         await self.cog.prompt_start_mode(interaction, self.roulette_id)
 
     async def _on_close(self, interaction: discord.Interaction) -> None:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         roulette = self.cog.bot.storage.get_roulette(self.roulette_id)
         if roulette is None or not self._is_owner_or_admin(interaction, roulette):
             await interaction.response.send_message(
@@ -727,10 +790,29 @@ class RouletteModeSelectView(discord.ui.View):
         self.lock = asyncio.Lock()
         self._chosen = False
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
     @discord.ui.button(label="一発選抜", emoji="🎯", style=discord.ButtonStyle.primary)
     async def one_shot(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         async with self.lock:
             if self._chosen:
                 await interaction.response.defer()
@@ -773,11 +855,7 @@ class RouletteModeSelectView(discord.ui.View):
                     pass
                 return
             roulette = fresh_roulette
-            rollback_status = (
-                "waiting_start"
-                if int(time.time()) >= roulette.deadline_ts
-                else roulette.status
-            )
+            rollback_status = roulette.status
             claimed = self.cog.bot.storage.try_claim_roulette_status(
                 self.roulette_id, ("open", "waiting_start"), "closed"
             )
@@ -814,7 +892,7 @@ class RouletteModeSelectView(discord.ui.View):
             )
             export_view = RouletteExportView(roulette, candidates, winner, "一発選抜")
             channel = await self.cog._resolve_channel(roulette.channel_id)
-            if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            if not isinstance(channel, _ROULETTE_MESSAGEABLE_CHANNEL_TYPES):
                 export_view.stop()
                 self.cog.bot.storage.set_roulette_status(
                     self.roulette_id, rollback_status
@@ -855,6 +933,14 @@ class RouletteModeSelectView(discord.ui.View):
     async def elimination(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         async with self.lock:
             if self._chosen:
                 await interaction.response.defer()
@@ -902,7 +988,26 @@ class RouletteEliminationCountView(discord.ui.View):
         select.callback = self._on_select
         self.add_item(select)
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return False
+        return True
+
     async def _on_select(self, interaction: discord.Interaction) -> None:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         values = interaction.data.get("values", []) if interaction.data else []
         if not values:
             await interaction.response.defer()
@@ -953,11 +1058,7 @@ class RouletteEliminationCountView(discord.ui.View):
                     pass
                 return
             roulette = fresh_roulette
-            rollback_status = (
-                "waiting_start"
-                if int(time.time()) >= roulette.deadline_ts
-                else roulette.status
-            )
+            rollback_status = roulette.status
             claimed = self.cog.bot.storage.try_claim_roulette_status(
                 self.roulette_id, ("open", "waiting_start"), "running_elimination"
             )
@@ -991,7 +1092,7 @@ class RouletteEliminationCountView(discord.ui.View):
                 self.cog, roulette, candidates, step_count=step_count
             )
             channel = await self.cog._resolve_channel(roulette.channel_id)
-            if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            if not isinstance(channel, _ROULETTE_MESSAGEABLE_CHANNEL_TYPES):
                 view.stop()
                 self.cog.bot.storage.set_roulette_status(
                     self.roulette_id, rollback_status
@@ -1043,16 +1144,29 @@ class RouletteEliminationStepView(discord.ui.View):
         candidates: list[RouletteCandidateRecord],
         *,
         step_count: int,
+        all_candidates: list[RouletteCandidateRecord] | None = None,
+        elimination_log: list[str] | None = None,
+        step_lock: asyncio.Lock | None = None,
     ) -> None:
         super().__init__(timeout=600)
         self.cog = cog
         self.roulette = roulette
-        self.all_candidates = list(candidates)
+        self.all_candidates = list(all_candidates) if all_candidates is not None else list(candidates)
         self.remaining = list(candidates)
         self.step_count = step_count
-        self.elimination_log: list[str] = []
-        self._step_lock = asyncio.Lock()
+        self.elimination_log: list[str] = list(elimination_log) if elimination_log is not None else []
+        self._step_lock = step_lock if step_lock is not None else asyncio.Lock()
         self._message: discord.Message | None = None
+        self._closed: bool = False
+        active_views = getattr(cog, "_active_elim_views", None)
+        if isinstance(active_views, set):
+            active_views.add(self)
+
+    def stop(self) -> None:
+        active_views = getattr(self.cog, "_active_elim_views", None)
+        if isinstance(active_views, set):
+            active_views.discard(self)
+        super().stop()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.guild_id is not None and not is_user_allowed_in_guild(
@@ -1067,15 +1181,22 @@ class RouletteEliminationStepView(discord.ui.View):
 
     async def on_timeout(self) -> None:
         async with self._step_lock:
-            if len(self.remaining) <= 1:
-                return
-            self.stop()
-            if self._message is not None:
-                try:
-                    await self._message.edit(view=None)
-                except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
-                    pass
-        await self.cog.close_and_delete_roulette(self.roulette.id)
+            async with self.cog._get_roulette_lock(self.roulette.id):
+                if self._closed or len(self.remaining) <= 1:
+                    return
+                self._closed = True
+                self.stop()
+                if self._message is not None:
+                    try:
+                        await self._message.edit(view=None)
+                    except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                        pass
+                storage = getattr(getattr(self.cog, "bot", None), "storage", None)
+                if storage is not None:
+                    current = storage.get_roulette(self.roulette.id)
+                    if current is None or current.status != "running_elimination":
+                        return
+                await self.cog._close_and_delete_roulette_locked(self.roulette.id)
 
     def build_status_embed(self, latest_eliminated: list[RouletteCandidateRecord] | None = None) -> discord.Embed:
         embed = discord.Embed(
@@ -1151,12 +1272,20 @@ class RouletteEliminationStepView(discord.ui.View):
             return
 
         async with self._step_lock:
-            if interaction.message is not None:
+          async with self.cog._get_roulette_lock(self.roulette.id):
+            if (
+                self._message is not None
+                and interaction.message is not None
+                and interaction.message.id != self._message.id
+            ):
+                return
+            if self._message is None and interaction.message is not None:
                 self._message = interaction.message
-            if len(self.remaining) <= 1:
+            if self._closed or self.is_finished() or len(self.remaining) <= 1:
                 return
             current_roulette = self.cog.bot.storage.get_roulette(self.roulette.id)
             if current_roulette is None or current_roulette.status != "running_elimination":
+                self._closed = True
                 self.stop()
                 try:
                     await interaction.edit_original_response(view=None)
@@ -1197,6 +1326,7 @@ class RouletteEliminationStepView(discord.ui.View):
                 try:
                     await interaction.followup.send(embed=embed, view=export_view)
                 except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                    export_view.stop()
                     self.remaining = prev_remaining
                     del self.elimination_log[prev_log_len:]
                     try:
@@ -1211,17 +1341,29 @@ class RouletteEliminationStepView(discord.ui.View):
                     await interaction.edit_original_response(view=None)
                 except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                     pass
+                self._closed = True
                 self.stop()
-                await self.cog.close_and_delete_roulette(self.roulette.id)
+                await self.cog._close_and_delete_roulette_locked(self.roulette.id)
             else:
+                next_view = RouletteEliminationStepView(
+                    self.cog,
+                    self.roulette,
+                    self.remaining,
+                    step_count=self.step_count,
+                    all_candidates=self.all_candidates,
+                    elimination_log=self.elimination_log,
+                    step_lock=self._step_lock,
+                )
                 try:
                     new_msg = await interaction.followup.send(
-                        embed=self.build_status_embed(eliminated),
-                        view=self,
+                        embed=next_view.build_status_embed(eliminated),
+                        view=next_view,
                         wait=True,
                     )
                 except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                     # 新規メッセージ送信に失敗した場合は状態を戻し、旧メッセージのボタンを残して再試行可能にする
+                    next_view._closed = True
+                    next_view.stop()
                     self.remaining = prev_remaining
                     del self.elimination_log[prev_log_len:]
                     try:
@@ -1232,7 +1374,9 @@ class RouletteEliminationStepView(discord.ui.View):
                     except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                         pass
                     return
-                self._message = new_msg
+                next_view._message = new_msg
+                self._closed = True
+                self.stop()
                 try:
                     await interaction.edit_original_response(view=None)
                 except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
@@ -1294,6 +1438,7 @@ class RouletteCog(commands.Cog):
         self._roulette_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
+        self._active_elim_views: set[RouletteEliminationStepView] = set()
 
     def _get_roulette_lock(self, roulette_id: int) -> asyncio.Lock:
         lock = self._roulette_locks.get(roulette_id)
@@ -1325,6 +1470,10 @@ class RouletteCog(commands.Cog):
     async def cog_unload(self) -> None:
         if self._deadline_watcher.is_running():
             self._deadline_watcher.cancel()
+        for view in list(self._active_elim_views):
+            view._closed = True
+            view.stop()
+        self._active_elim_views.clear()
 
     async def refresh_roulette_message(self, roulette_id: int) -> None:
         async with self._get_roulette_lock(roulette_id):
@@ -1332,26 +1481,33 @@ class RouletteCog(commands.Cog):
             if roulette is None or roulette.message_id == 0:
                 return
             channel = await self._resolve_channel(roulette.channel_id)
-            if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            if not isinstance(channel, _ROULETTE_MESSAGEABLE_CHANNEL_TYPES):
                 return
             candidates = self.bot.storage.list_roulette_candidates(roulette_id)
             partial_msg = channel.get_partial_message(roulette.message_id)
-            await safe_discord_call(
-                lambda: partial_msg.edit(
-                    embed=build_roulette_embed(roulette, candidates),
-                    view=build_roulette_public_view(
-                        roulette.id, is_open=(roulette.status == "open")
-                    ),
-                ),
-                context="roulette.refresh_edit",
+            pub_view = build_roulette_public_view(
+                roulette.id, is_open=(roulette.status == "open")
             )
+            try:
+                await safe_discord_call(
+                    lambda: partial_msg.edit(
+                        embed=build_roulette_embed(roulette, candidates),
+                        view=pub_view,
+                    ),
+                    context="roulette.refresh_edit",
+                )
+            finally:
+                pub_view.stop()
 
     async def close_and_delete_roulette(self, roulette_id: int) -> None:
         async with self._get_roulette_lock(roulette_id):
+            await self._close_and_delete_roulette_locked(roulette_id)
+
+    async def _close_and_delete_roulette_locked(self, roulette_id: int) -> None:
             roulette = self.bot.storage.get_roulette(roulette_id)
             if roulette is not None and roulette.message_id != 0:
                 channel = await self._resolve_channel(roulette.channel_id)
-                if isinstance(channel, (discord.TextChannel, discord.Thread)):
+                if isinstance(channel, _ROULETTE_MESSAGEABLE_CHANNEL_TYPES):
                     candidates = self.bot.storage.list_roulette_candidates(roulette_id)
                     closed_roulette = RouletteRecord(
                         id=roulette.id,
@@ -1417,7 +1573,7 @@ class RouletteCog(commands.Cog):
                 if current is None or current.status != "waiting_start":
                     continue
                 channel = await self._resolve_channel(current.channel_id)
-                if isinstance(channel, (discord.TextChannel, discord.Thread)):
+                if isinstance(channel, _ROULETTE_MESSAGEABLE_CHANNEL_TYPES):
                     view = discord.ui.View(timeout=None)
                     view.add_item(
                         discord.ui.Button(
@@ -1427,13 +1583,17 @@ class RouletteCog(commands.Cog):
                             custom_id=f"roulette:start:{current.id}",
                         )
                     )
-                    await safe_discord_call(
-                        lambda: channel.send(
-                            content=f"<@{current.owner_id}> ルーレット #{current.id} の募集時間が終了しました！開始ボタンを押してルーレットを回してくれよな～頼むよ～",
-                            view=view,
-                        ),
-                        context="roulette.deadline_send",
-                    )
+                    try:
+                        await safe_discord_call(
+                            lambda: channel.send(
+                                content=f"<@{current.owner_id}> ルーレット #{current.id} の募集時間が終了しました！開始ボタンを押してルーレットを回してくれよな～頼むよ～",
+                                view=view,
+                            ),
+                            context="roulette.deadline_send",
+                            retry_network_errors=False,
+                        )
+                    finally:
+                        view.stop()
         except Exception:
             logger.exception("ルーレット締切監視ループでエラーが発生しました。")
 
@@ -1452,10 +1612,13 @@ class RouletteCog(commands.Cog):
         if interaction.guild_id is not None and not is_user_allowed_in_guild(
             interaction.user, self.bot.storage, interaction.guild_id
         ):
-            await interaction.response.send_message(
-                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
-                ephemeral=True,
-            )
+            try:
+                await interaction.response.send_message(
+                    "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                    ephemeral=True,
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                pass
             return
 
         parts = custom_id.split(":")
@@ -1468,23 +1631,33 @@ class RouletteCog(commands.Cog):
             return
 
         roulette = self.bot.storage.get_roulette(roulette_id)
+        _resp_errs = (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError)
         if roulette is None or (
             interaction.guild_id is not None and roulette.guild_id != interaction.guild_id
         ):
-            await interaction.response.send_message(
-                "このルーレットはすでに終了または削除されています。", ephemeral=True
-            )
+            try:
+                await interaction.response.send_message(
+                    "このルーレットはすでに終了または削除されています。", ephemeral=True
+                )
+            except _resp_errs:
+                pass
             return
 
         if action == "add":
             if roulette.status != "open":
-                await interaction.response.send_message(
-                    "このルーレットの候補募集は終了しています。", ephemeral=True
-                )
+                try:
+                    await interaction.response.send_message(
+                        "このルーレットの候補募集は終了しています。", ephemeral=True
+                    )
+                except _resp_errs:
+                    pass
                 return
-            await interaction.response.send_modal(
-                RouletteAddCandidateModal(self, roulette_id)
-            )
+            try:
+                await interaction.response.send_modal(
+                    RouletteAddCandidateModal(self, roulette_id)
+                )
+            except _resp_errs:
+                pass
         elif action == "manage":
             is_privileged = interaction.user.id == roulette.owner_id or (
                 interaction.guild is not None
@@ -1497,28 +1670,37 @@ class RouletteCog(commands.Cog):
                 view = RouletteManageView(
                     self, roulette, candidates, is_privileged=True
                 )
-                await interaction.response.send_message(
-                    f"ルーレット #{roulette.id} の管理パネル",
-                    view=view,
-                    ephemeral=True,
-                )
+                try:
+                    await interaction.response.send_message(
+                        f"ルーレット #{roulette.id} の管理パネル",
+                        view=view,
+                        ephemeral=True,
+                    )
+                except _resp_errs:
+                    view.stop()
             else:
                 own_candidates = self.bot.storage.list_roulette_candidates(
                     roulette_id, user_id=interaction.user.id
                 )
                 if not own_candidates:
-                    await interaction.response.send_message(
-                        "ホモの兄ちゃんが追加した候補はありません。", ephemeral=True
-                    )
+                    try:
+                        await interaction.response.send_message(
+                            "ホモの兄ちゃんが追加した候補はありません。", ephemeral=True
+                        )
+                    except _resp_errs:
+                        pass
                     return
                 view = RouletteManageView(
                     self, roulette, own_candidates, is_privileged=False
                 )
-                await interaction.response.send_message(
-                    f"ルーレット #{roulette.id} のあなたの候補管理",
-                    view=view,
-                    ephemeral=True,
-                )
+                try:
+                    await interaction.response.send_message(
+                        f"ルーレット #{roulette.id} のあなたの候補管理",
+                        view=view,
+                        ephemeral=True,
+                    )
+                except _resp_errs:
+                    view.stop()
         elif action == "start":
             is_privileged = interaction.user.id == roulette.owner_id or (
                 interaction.guild is not None
@@ -1527,12 +1709,18 @@ class RouletteCog(commands.Cog):
                 )
             )
             if not is_privileged:
-                await interaction.response.send_message(
-                    "このボタンはルーレットオーナーまたは管理者のみ使用できます。",
-                    ephemeral=True,
-                )
+                try:
+                    await interaction.response.send_message(
+                        "このボタンはルーレットオーナーまたは管理者のみ使用できます。",
+                        ephemeral=True,
+                    )
+                except _resp_errs:
+                    pass
                 return
-            await self.prompt_start_mode(interaction, roulette_id)
+            try:
+                await self.prompt_start_mode(interaction, roulette_id)
+            except _resp_errs:
+                pass
 
     @app_commands.command(
         name="roulette",

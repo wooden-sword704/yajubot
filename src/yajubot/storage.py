@@ -40,10 +40,19 @@ def _resolve_owner_user_id() -> int:
 
 
 OWNER_USER_ID: int = _resolve_owner_user_id()
+_CONFIGURED_OWNER_USER_ID: int | None = None
+
+
+def set_configured_owner_user_id(owner_user_id: int | None) -> None:
+    """BotConfig 等から明示指定されたオーナーユーザー ID を登録する。"""
+    global _CONFIGURED_OWNER_USER_ID
+    _CONFIGURED_OWNER_USER_ID = (
+        int(owner_user_id) if owner_user_id is not None and int(owner_user_id) > 0 else None
+    )
 
 
 def get_owner_user_id() -> int:
-    """現在の BOT_OWNER_USER_ID 環境変数（未設定時は OWNER_USER_ID）を返す。"""
+    """現在の BOT_OWNER_USER_ID 環境変数（未設定時は BotConfig 指定値 → OWNER_USER_ID）を返す。"""
     raw = os.environ.get("BOT_OWNER_USER_ID", "").strip()
     if raw:
         try:
@@ -52,6 +61,8 @@ def get_owner_user_id() -> int:
                 return val
         except ValueError:
             pass
+    if _CONFIGURED_OWNER_USER_ID is not None:
+        return _CONFIGURED_OWNER_USER_ID
     return OWNER_USER_ID
 
 DEFAULT_DB_PATH = Path("data/yajubot.db")
@@ -356,6 +367,7 @@ class ProxyStorage:
         self._guild_settings_cache: dict[int, GuildSettings] = {}
         self._bump_settings_cache: dict[int, BumpNotifySettings] = {}
         self._lock = threading.Lock()
+        self._backup_io_lock = threading.Lock()
         self._closed = False
         self._conn = sqlite3.connect(self._db_path_str, check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
@@ -915,6 +927,8 @@ class ProxyStorage:
 
     def get_guild_settings(self, guild_id: int) -> GuildSettings:
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             return self._get_guild_settings_locked(guild_id)
 
     def _get_guild_settings_locked(self, guild_id: int) -> GuildSettings:
@@ -1078,12 +1092,21 @@ class ProxyStorage:
         Returns:
             (success, granted_tadocoin, new_balance)
         """
-        pts = int(tatsu_points)
+        pts = min(_SQLITE_INT64_MAX, int(tatsu_points))
         if pts <= 0 or multiplier <= 0:
-            return (False, 0, self.get_tadocoin_balance(guild_id, user_id))
-        granted = pts * int(multiplier)
+            with self._lock:
+                if self._closed:
+                    return (False, 0, 0)
+                row = self._conn.execute(
+                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                return (False, 0, int(row["balance"]) if row is not None else 0)
+        granted = min(_SQLITE_INT64_MAX, pts * int(multiplier))
         now_str = _now_jst_str()
         with self._lock:
+            if self._closed:
+                return (False, 0, 0)
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
                     """
@@ -1199,6 +1222,8 @@ class ProxyStorage:
         normalized_ids = sorted(set(int(r) for r in role_ids))
         serialized = json.dumps(normalized_ids)
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             try:
                 with self._immediate_tx_locked():
                     self._conn.execute(
@@ -1231,6 +1256,8 @@ class ProxyStorage:
 
     def get_user_toggleable_roles(self, guild_id: int, user_id: int) -> set[int]:
         with self._lock:
+            if self._closed:
+                return set()
             rows = self._conn.execute(
                 "SELECT role_id FROM user_toggleable_roles WHERE guild_id = ? AND user_id = ?",
                 (guild_id, user_id),
@@ -1243,6 +1270,8 @@ class ProxyStorage:
         if not role_ids:
             return
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 cur = self._conn.executemany(
                     """
@@ -1262,6 +1291,8 @@ class ProxyStorage:
         if not target_ids:
             return
         with self._lock:
+            if self._closed:
+                return
             placeholders = ",".join("?" for _ in target_ids)
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
@@ -1280,6 +1311,8 @@ class ProxyStorage:
     def clear_user_toggleable_roles(self, guild_id: int, user_id: int) -> int:
         """指定ユーザーのロール付け外し履歴を DB と非暗号化バックアップから全消去する。"""
         with self._lock:
+            if self._closed:
+                return 0
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
                     """
@@ -1311,6 +1344,9 @@ class ProxyStorage:
         tmp_path = backup_dir / f"role_toggle_backup_{target_date}.json.tmp"
 
         with self._lock:
+            if self._closed:
+                return None
+        with self._backup_io_lock:
             if self._closed or not self._role_backup_path.exists():
                 return None
             try:
@@ -1368,6 +1404,8 @@ class ProxyStorage:
     ) -> None:
         """付け外し可能ロールの非所持時買い切り購入価格を設定（0以下で解除）する。"""
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 if price <= 0:
                     self._conn.execute(
@@ -1390,6 +1428,8 @@ class ProxyStorage:
     def get_self_role_purchase_prices(self, guild_id: int) -> dict[int, int]:
         """サーバーに設定された買い切りロールの価格一覧 {role_id: price} を返す。"""
         with self._lock:
+            if self._closed:
+                return {}
             rows = self._conn.execute(
                 "SELECT role_id, price FROM self_role_purchase_prices WHERE guild_id = ? ORDER BY price ASC, role_id ASC",
                 (guild_id,),
@@ -1399,6 +1439,8 @@ class ProxyStorage:
     def get_user_purchased_roles(self, guild_id: int, user_id: int) -> set[int]:
         """ユーザーが買い切り購入したロール ID 集合を返す。"""
         with self._lock:
+            if self._closed:
+                return set()
             rows = self._conn.execute(
                 "SELECT role_id FROM user_purchased_roles WHERE guild_id = ? AND user_id = ?",
                 (guild_id, user_id),
@@ -1411,6 +1453,8 @@ class ProxyStorage:
         """ユーザーの買い切りロール購入履歴を記録する。"""
         now_str = _now_jst_str()
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
                     """
@@ -1422,6 +1466,70 @@ class ProxyStorage:
                 inserted = cur.rowcount or 0
             if inserted > 0:
                 self._sync_role_toggle_backup_locked()
+
+    def complete_one_time_role_purchase(
+        self,
+        guild_id: int,
+        user_id: int,
+        role_id: int,
+        *,
+        price_paid: int = 0,
+        unsubscribe_sub: bool = False,
+        escrow_id: str | None = None,
+    ) -> None:
+        """買い切りロール購入の確定（購入履歴記録・旧サブスク解除・エスクロー削除）を単一トランザクションで原子的に実行する。"""
+        now_str = _now_jst_str()
+        with self._lock:
+            if self._closed:
+                return
+            with self._immediate_tx_locked():
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO user_purchased_roles (guild_id, user_id, role_id, price_paid, purchased_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (guild_id, user_id, int(role_id), int(price_paid), now_str),
+                )
+                inserted = cur.rowcount or 0
+                if unsubscribe_sub:
+                    self._conn.execute(
+                        "DELETE FROM user_role_subscriptions WHERE guild_id = ? AND user_id = ? AND role_id = ?",
+                        (guild_id, user_id, int(role_id)),
+                    )
+                if escrow_id:
+                    self._conn.execute(
+                        "DELETE FROM game_escrows WHERE escrow_id = ?",
+                        (escrow_id,),
+                    )
+            if inserted > 0:
+                self._sync_role_toggle_backup_locked()
+
+    def get_role_backup_guild_role_ids(self, guild_id: int) -> set[int]:
+        """非暗号化ロールバックアップから指定サーバーで参照されている全ロールIDをスレッド安全に取得する。"""
+        role_ids: set[int] = set()
+        with self._backup_io_lock:
+            raw_backup = self._load_role_backup_raw()
+        g_entry = raw_backup.get("guilds", {}).get(str(guild_id), {})
+        if not isinstance(g_entry, dict):
+            return role_ids
+        raw_self_list = g_entry.get("self_assignable_role_ids", [])
+        for raw_id in raw_self_list if isinstance(raw_self_list, list) else ():
+            try:
+                role_ids.add(int(raw_id))
+            except (ValueError, TypeError):
+                continue
+        for section in ("users", "purchased_users"):
+            sec_map = g_entry.get(section)
+            if not isinstance(sec_map, dict):
+                continue
+            for raw_rids in sec_map.values():
+                if isinstance(raw_rids, list):
+                    for raw_id in raw_rids:
+                        try:
+                            role_ids.add(int(raw_id))
+                        except (ValueError, TypeError):
+                            continue
+        return role_ids
 
     def _load_role_backup_raw(self) -> dict[str, dict]:
         if self._role_backup_path is None or not self._role_backup_path.exists():
@@ -1442,6 +1550,22 @@ class ProxyStorage:
         overwrite_purchase_prices_guild_id: int | None = None,
     ) -> None:
         """ロール付け外し設定・買い切り価格設定・ユーザー履歴を非暗号化 JSON に同期する。"""
+        if self._role_backup_path is None:
+            return
+        with self._backup_io_lock:
+            self._sync_role_toggle_backup_io_locked(
+                overwrite_guild_settings_id=overwrite_guild_settings_id,
+                overwrite_user_key=overwrite_user_key,
+                overwrite_purchase_prices_guild_id=overwrite_purchase_prices_guild_id,
+            )
+
+    def _sync_role_toggle_backup_io_locked(
+        self,
+        *,
+        overwrite_guild_settings_id: int | None = None,
+        overwrite_user_key: tuple[int, int] | None = None,
+        overwrite_purchase_prices_guild_id: int | None = None,
+    ) -> None:
         if self._role_backup_path is None:
             return
         backup = self._load_role_backup_raw()
@@ -1614,142 +1738,146 @@ class ProxyStorage:
         with self._lock:
             if self._closed or not self._role_backup_path.exists():
                 return (0, 0)
-            backup = self._load_role_backup_raw()
+            with self._backup_io_lock:
+                backup = self._load_role_backup_raw()
             guilds_map = backup.get("guilds", {})
             if not isinstance(guilds_map, dict) or not guilds_map:
                 return (0, 0)
-            with self._immediate_tx_locked():
-                for gid_key, gdata in guilds_map.items():
-                    try:
-                        gid = int(gid_key)
-                    except (ValueError, TypeError):
-                        continue
-                    if guild_id is not None and gid != guild_id:
-                        continue
-                    if not isinstance(gdata, dict):
-                        continue
+            try:
+                with self._immediate_tx_locked():
+                    for gid_key, gdata in guilds_map.items():
+                        try:
+                            gid = int(gid_key)
+                        except (ValueError, TypeError):
+                            continue
+                        if guild_id is not None and gid != guild_id:
+                            continue
+                        if not isinstance(gdata, dict):
+                            continue
 
-                    cur_gs = self._get_guild_settings_locked(gid)
-                    sub_plan_rows = self._conn.execute(
-                        "SELECT role_id FROM sub_role_plans WHERE guild_id = ?",
-                        (gid,),
-                    ).fetchall()
-                    sub_plan_ids = {int(r["role_id"]) for r in sub_plan_rows}
-                    privileged_or_excluded = (
-                        set(cur_gs.admin_role_ids)
-                        | set(cur_gs.stage_mod_role_ids)
-                        | set(cur_gs.proxy_role_ids)
-                        | extra_excluded
-                    )
-                    blocked_rids = privileged_or_excluded | sub_plan_ids
-
-                    raw_self_roles = gdata.get("self_assignable_role_ids", [])
-                    if isinstance(raw_self_roles, list) and raw_self_roles:
-                        current_roles = list(cur_gs.self_assignable_role_ids)
-                        if not current_roles:
-                            parsed_roles: set[int] = set()
-                            for r in raw_self_roles:
-                                try:
-                                    rid_int = int(r)
-                                except (ValueError, TypeError):
-                                    continue
-                                if rid_int not in blocked_rids:
-                                    parsed_roles.add(rid_int)
-                            if parsed_roles:
-                                serialized = json.dumps(sorted(parsed_roles))
-                                self._conn.execute(
-                                    """
-                                    INSERT INTO guild_settings (guild_id, self_assignable_role_ids)
-                                    VALUES (?, ?)
-                                    ON CONFLICT(guild_id) DO UPDATE SET self_assignable_role_ids = excluded.self_assignable_role_ids
-                                    """,
-                                    (gid, serialized),
-                                )
-                                restored_guilds += 1
-
-                    users_map = gdata.get("users", {})
-                    if isinstance(users_map, dict):
-                        for uid_key, rids in users_map.items():
-                            try:
-                                uid = int(uid_key)
-                            except (ValueError, TypeError):
-                                continue
-                            if not isinstance(rids, list):
-                                continue
-                            for rid in rids:
-                                try:
-                                    rid_int = int(rid)
-                                except (ValueError, TypeError):
-                                    continue
-                                if rid_int in blocked_rids:
-                                    continue
-                                cur = self._conn.execute(
-                                    """
-                                    INSERT OR IGNORE INTO user_toggleable_roles (guild_id, user_id, role_id)
-                                    VALUES (?, ?, ?)
-                                    """,
-                                    (gid, uid, rid_int),
-                                )
-                                if cur.rowcount and cur.rowcount > 0:
-                                    restored_entries += 1
-
-                    raw_prices = gdata.get("purchase_prices", {})
-                    if isinstance(raw_prices, dict) and raw_prices:
-                        has_prices = self._conn.execute(
-                            "SELECT 1 FROM self_role_purchase_prices WHERE guild_id = ? LIMIT 1",
+                        cur_gs = self._get_guild_settings_locked(gid)
+                        sub_plan_rows = self._conn.execute(
+                            "SELECT role_id FROM sub_role_plans WHERE guild_id = ?",
                             (gid,),
-                        ).fetchone()
-                        if has_prices is None:
-                            active_self_roles = set(
-                                self._get_guild_settings_locked(gid).self_assignable_role_ids
-                            )
-                            for rid_key, raw_price in raw_prices.items():
-                                try:
-                                    rid_int = int(rid_key)
-                                    price_int = int(raw_price)
-                                except (ValueError, TypeError):
-                                    continue
-                                if (
-                                    price_int <= 0
-                                    or rid_int in blocked_rids
-                                    or rid_int not in active_self_roles
-                                ):
-                                    continue
-                                self._conn.execute(
-                                    """
-                                    INSERT OR IGNORE INTO self_role_purchase_prices (guild_id, role_id, price)
-                                    VALUES (?, ?, ?)
-                                    """,
-                                    (gid, rid_int, price_int),
-                                )
+                        ).fetchall()
+                        sub_plan_ids = {int(r["role_id"]) for r in sub_plan_rows}
+                        privileged_or_excluded = (
+                            set(cur_gs.admin_role_ids)
+                            | set(cur_gs.stage_mod_role_ids)
+                            | set(cur_gs.proxy_role_ids)
+                            | extra_excluded
+                        )
+                        blocked_rids = privileged_or_excluded | sub_plan_ids
 
-                    purchased_map = gdata.get("purchased_users", {})
-                    if isinstance(purchased_map, dict):
-                        now_str = _now_jst_str()
-                        for uid_key, rids in purchased_map.items():
-                            try:
-                                uid = int(uid_key)
-                            except (ValueError, TypeError):
-                                continue
-                            if not isinstance(rids, list):
-                                continue
-                            for rid in rids:
+                        raw_self_roles = gdata.get("self_assignable_role_ids", [])
+                        if isinstance(raw_self_roles, list) and raw_self_roles:
+                            current_roles = list(cur_gs.self_assignable_role_ids)
+                            if not current_roles:
+                                parsed_roles: set[int] = set()
+                                for r in raw_self_roles:
+                                    try:
+                                        rid_int = int(r)
+                                    except (ValueError, TypeError):
+                                        continue
+                                    if rid_int not in blocked_rids:
+                                        parsed_roles.add(rid_int)
+                                if parsed_roles:
+                                    serialized = json.dumps(sorted(parsed_roles))
+                                    self._conn.execute(
+                                        """
+                                        INSERT INTO guild_settings (guild_id, self_assignable_role_ids)
+                                        VALUES (?, ?)
+                                        ON CONFLICT(guild_id) DO UPDATE SET self_assignable_role_ids = excluded.self_assignable_role_ids
+                                        """,
+                                        (gid, serialized),
+                                    )
+                                    self._invalidate_guild_settings_locked(gid)
+                                    restored_guilds += 1
+
+                        users_map = gdata.get("users", {})
+                        if isinstance(users_map, dict):
+                            for uid_key, rids in users_map.items():
                                 try:
-                                    rid_int = int(rid)
+                                    uid = int(uid_key)
                                 except (ValueError, TypeError):
                                     continue
-                                if rid_int in privileged_or_excluded:
+                                if not isinstance(rids, list):
                                     continue
-                                cur = self._conn.execute(
-                                    """
-                                    INSERT OR IGNORE INTO user_purchased_roles (guild_id, user_id, role_id, price_paid, purchased_at)
-                                    VALUES (?, ?, ?, 0, ?)
-                                    """,
-                                    (gid, uid, rid_int, now_str),
+                                for rid in rids:
+                                    try:
+                                        rid_int = int(rid)
+                                    except (ValueError, TypeError):
+                                        continue
+                                    if rid_int in blocked_rids:
+                                        continue
+                                    cur = self._conn.execute(
+                                        """
+                                        INSERT OR IGNORE INTO user_toggleable_roles (guild_id, user_id, role_id)
+                                        VALUES (?, ?, ?)
+                                        """,
+                                        (gid, uid, rid_int),
+                                    )
+                                    if cur.rowcount and cur.rowcount > 0:
+                                        restored_entries += 1
+
+                        raw_prices = gdata.get("purchase_prices", {})
+                        if isinstance(raw_prices, dict) and raw_prices:
+                            has_prices = self._conn.execute(
+                                "SELECT 1 FROM self_role_purchase_prices WHERE guild_id = ? LIMIT 1",
+                                (gid,),
+                            ).fetchone()
+                            if has_prices is None:
+                                active_self_roles = set(
+                                    self._get_guild_settings_locked(gid).self_assignable_role_ids
                                 )
-                                if cur.rowcount and cur.rowcount > 0:
-                                    restored_entries += 1
-            self._guild_settings_cache.clear()
+                                for rid_key, raw_price in raw_prices.items():
+                                    try:
+                                        rid_int = int(rid_key)
+                                        price_int = int(raw_price)
+                                    except (ValueError, TypeError):
+                                        continue
+                                    if (
+                                        price_int <= 0
+                                        or rid_int in blocked_rids
+                                        or rid_int not in active_self_roles
+                                    ):
+                                        continue
+                                    self._conn.execute(
+                                        """
+                                        INSERT OR IGNORE INTO self_role_purchase_prices (guild_id, role_id, price)
+                                        VALUES (?, ?, ?)
+                                        """,
+                                        (gid, rid_int, price_int),
+                                    )
+
+                        purchased_map = gdata.get("purchased_users", {})
+                        if isinstance(purchased_map, dict):
+                            now_str = _now_jst_str()
+                            for uid_key, rids in purchased_map.items():
+                                try:
+                                    uid = int(uid_key)
+                                except (ValueError, TypeError):
+                                    continue
+                                if not isinstance(rids, list):
+                                    continue
+                                for rid in rids:
+                                    try:
+                                        rid_int = int(rid)
+                                    except (ValueError, TypeError):
+                                        continue
+                                    if rid_int in privileged_or_excluded:
+                                        continue
+                                    cur = self._conn.execute(
+                                        """
+                                        INSERT OR IGNORE INTO user_purchased_roles (guild_id, user_id, role_id, price_paid, purchased_at)
+                                        VALUES (?, ?, ?, 0, ?)
+                                        """,
+                                        (gid, uid, rid_int, now_str),
+                                    )
+                                    if cur.rowcount and cur.rowcount > 0:
+                                        restored_entries += 1
+            finally:
+                self._guild_settings_cache.clear()
         return (restored_guilds, restored_entries)
 
     def set_tadocoin_excluded_channels(
@@ -1773,6 +1901,8 @@ class ProxyStorage:
 
     def get_tadocoin_balance(self, guild_id: int, user_id: int) -> int:
         with self._lock:
+            if self._closed:
+                return 0
             row = self._conn.execute(
                 "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
                 (guild_id, user_id),
@@ -1781,6 +1911,8 @@ class ProxyStorage:
 
     def add_tadocoin(self, guild_id: int, user_id: int, delta: int) -> int:
         with self._lock:
+            if self._closed:
+                return 0
             with self._immediate_tx_locked():
                 row = self._conn.execute(
                     "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
@@ -1817,8 +1949,17 @@ class ProxyStorage:
     ) -> tuple[bool, int]:
         cost = int(amount)
         if cost <= 0:
-            return False, self.get_tadocoin_balance(guild_id, user_id)
+            with self._lock:
+                if self._closed:
+                    return False, 0
+                row = self._conn.execute(
+                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                return False, int(row["balance"]) if row is not None else 0
         with self._lock:
+            if self._closed:
+                return False, 0
             with self._immediate_tx_locked():
                 row = self._conn.execute(
                     "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
@@ -1882,6 +2023,8 @@ class ProxyStorage:
                 )
 
     def delete_game_escrows_by_prefix(self, prefix: str) -> None:
+        if not prefix:
+            raise ValueError("escrow prefix must not be empty")
         escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         with self._lock:
             if self._closed:
@@ -1902,8 +2045,6 @@ class ProxyStorage:
     ) -> tuple[bool, int]:
         """残高減算とゲーム賭け金エスクロー登録を単一トランザクションで原子的に実行する。"""
         cost = int(amount)
-        if cost <= 0:
-            return False, self.get_tadocoin_balance(guild_id, user_id)
         now_str = _now_jst_str()
         with self._lock:
             if self._closed:
@@ -1914,7 +2055,14 @@ class ProxyStorage:
                     (guild_id, user_id),
                 ).fetchone()
                 current = int(row["balance"]) if row is not None else 0
-                if current < cost:
+                if cost <= 0 or current < cost:
+                    return False, current
+                existing_escrow = self._conn.execute(
+                    "SELECT amount FROM game_escrows WHERE escrow_id = ?",
+                    (escrow_id,),
+                ).fetchone()
+                prev_escrow_amount = int(existing_escrow["amount"]) if existing_escrow is not None else 0
+                if prev_escrow_amount + cost > _SQLITE_INT64_MAX:
                     return False, current
                 new_balance = current - cost
                 self._conn.execute(
@@ -1930,10 +2078,18 @@ class ProxyStorage:
                     INSERT INTO game_escrows (escrow_id, guild_id, user_id, amount, game_type, created_at)
                     VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(escrow_id) DO UPDATE SET
-                        amount = game_escrows.amount + excluded.amount,
+                        amount = ?,
                         created_at = excluded.created_at
                     """,
-                    (escrow_id, guild_id, user_id, cost, game_type, now_str),
+                    (
+                        escrow_id,
+                        guild_id,
+                        user_id,
+                        cost,
+                        game_type,
+                        now_str,
+                        prev_escrow_amount + cost,
+                    ),
                 )
                 return True, new_balance
 
@@ -1949,19 +2105,40 @@ class ProxyStorage:
         with self._lock:
             if self._closed:
                 return 0
+            if val <= 0:
+                row = self._conn.execute(
+                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                return int(row["balance"]) if row is not None else 0
             with self._immediate_tx_locked():
-                cur = self._conn.execute(
-                    "DELETE FROM game_escrows WHERE escrow_id = ?",
+                escrow_row = self._conn.execute(
+                    "SELECT amount FROM game_escrows WHERE escrow_id = ?",
                     (escrow_id,),
-                )
+                ).fetchone()
                 row = self._conn.execute(
                     "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
                     (guild_id, user_id),
                 ).fetchone()
                 current = int(row["balance"]) if row is not None else 0
-                if (cur.rowcount or 0) == 0 or val <= 0:
+                if escrow_row is None or val <= 0:
                     return current
-                new_balance = max(0, min(_SQLITE_INT64_MAX, current + val))
+                existing_amount = int(escrow_row["amount"])
+                refund_val = min(val, max(0, existing_amount))
+                remaining_amount = existing_amount - refund_val
+                if remaining_amount > 0:
+                    self._conn.execute(
+                        "UPDATE game_escrows SET amount = ? WHERE escrow_id = ?",
+                        (remaining_amount, escrow_id),
+                    )
+                else:
+                    self._conn.execute(
+                        "DELETE FROM game_escrows WHERE escrow_id = ?",
+                        (escrow_id,),
+                    )
+                if refund_val <= 0:
+                    return current
+                new_balance = max(0, min(_SQLITE_INT64_MAX, current + refund_val))
                 self._conn.execute(
                     """
                     INSERT INTO tadocoin_balances (guild_id, user_id, balance)
@@ -1978,6 +2155,8 @@ class ProxyStorage:
         entries: list[tuple[str, int, int, int, str]],
     ) -> None:
         """プレフィックス配下の全エスクローを単一トランザクションで原子的に置換する。"""
+        if not prefix:
+            raise ValueError("escrow prefix must not be empty")
         escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         now_str = _now_jst_str()
         with self._lock:
@@ -2006,6 +2185,8 @@ class ProxyStorage:
         payouts: list[tuple[int, int, int]],
     ) -> None:
         """プレフィックス配下のエスクロー全削除と複数ユーザーへの配当付与を単一トランザクションで実行する。"""
+        if not prefix:
+            raise ValueError("escrow prefix must not be empty")
         escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         with self._lock:
             if self._closed:
@@ -2036,30 +2217,55 @@ class ProxyStorage:
                         (gid, uid, new_balance),
                     )
 
-    def try_play_slot_atomic(
+    def try_play_slot_atomic_status(
         self,
         guild_id: int,
         user_id: int,
         bet: int,
         payout: int,
         cooldown_until_ts: float,
-    ) -> tuple[bool, int]:
-        """スロットの賭け金消費・配当加算・クールダウン記録を単一トランザクションで実行する。"""
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[str, int]:
+        """スロットの賭け金消費・配当加算・クールダウン記録を単一トランザクションで実行し、詳細ステータスを返す。
+
+        Returns:
+            (status, balance): status は "ok" / "cooldown" / "insufficient" / "closed"
+        """
         cost = int(bet)
-        win = max(0, int(payout))
+        win = max(0, min(_SQLITE_INT64_MAX, int(payout)))
+        check_now = time.time() if now_ts is None else float(now_ts)
+        if not math.isfinite(cooldown_until_ts) or not math.isfinite(check_now):
+            raise ValueError("timestamp must be finite")
         if cost <= 0:
-            return False, self.get_tadocoin_balance(guild_id, user_id)
+            with self._lock:
+                if self._closed:
+                    return "closed", 0
+                row = self._conn.execute(
+                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                return "insufficient", int(row["balance"]) if row is not None else 0
         with self._lock:
             if self._closed:
-                return False, 0
+                return "closed", 0
             with self._immediate_tx_locked():
                 row = self._conn.execute(
                     "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
                     (guild_id, user_id),
                 ).fetchone()
                 current = int(row["balance"]) if row is not None else 0
+                cd_row = self._conn.execute(
+                    """
+                    SELECT until_ts FROM user_cooldowns
+                    WHERE guild_id = ? AND user_id = ? AND action_key = 'slot'
+                    """,
+                    (guild_id, user_id),
+                ).fetchone()
+                if cd_row is not None and float(cd_row["until_ts"]) > check_now:
+                    return "cooldown", current
                 if current < cost:
-                    return False, current
+                    return "insufficient", current
                 new_balance = max(0, min(_SQLITE_INT64_MAX, current - cost + win))
                 self._conn.execute(
                     """
@@ -2079,7 +2285,28 @@ class ProxyStorage:
                     """,
                     (guild_id, user_id, float(cooldown_until_ts), win),
                 )
-                return True, new_balance
+                return "ok", new_balance
+
+    def try_play_slot_atomic(
+        self,
+        guild_id: int,
+        user_id: int,
+        bet: int,
+        payout: int,
+        cooldown_until_ts: float,
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[bool, int]:
+        """スロットの賭け金消費・配当加算・クールダウン記録を単一トランザクションで実行する。"""
+        status, balance = self.try_play_slot_atomic_status(
+            guild_id,
+            user_id,
+            bet,
+            payout,
+            cooldown_until_ts,
+            now_ts=now_ts,
+        )
+        return (status == "ok"), balance
 
     def try_draw_omikuji_atomic(
         self,
@@ -2100,7 +2327,7 @@ class ProxyStorage:
                     "SELECT drawn_date FROM omikuji_history WHERE guild_id = ? AND user_id = ?",
                     (guild_id, user_id),
                 ).fetchone()
-                if existing is not None and str(existing["drawn_date"]) == draw_date:
+                if existing is not None and str(existing["drawn_date"]) >= draw_date:
                     bal_row = self._conn.execute(
                         "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
                         (guild_id, user_id),
@@ -2130,25 +2357,39 @@ class ProxyStorage:
                     )
                 return True, new_balance
 
-    def try_enter_kenja_atomic(
+    def try_enter_kenja_atomic_checked(
         self,
         guild_id: int,
         user_id: int,
         action_key: str,
         reward: int,
         cooldown_until_ts: float,
-    ) -> int:
-        """賢者タイムの報酬加算とクールダウン永続化を単一トランザクションで実行する。"""
-        delta = max(0, int(reward))
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[bool, int]:
+        """賢者タイムの報酬加算とクールダウン永続化を単一トランザクションで実行し、(成功可否, 残高) を返す。"""
+        delta = max(0, min(_SQLITE_INT64_MAX, int(reward)))
+        check_now = time.time() if now_ts is None else float(now_ts)
+        if not math.isfinite(cooldown_until_ts) or not math.isfinite(check_now):
+            raise ValueError("timestamp must be finite")
         with self._lock:
             if self._closed:
-                return 0
+                return False, 0
             with self._immediate_tx_locked():
                 bal_row = self._conn.execute(
                     "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
                     (guild_id, user_id),
                 ).fetchone()
                 current = int(bal_row["balance"]) if bal_row is not None else 0
+                cd_row = self._conn.execute(
+                    """
+                    SELECT until_ts FROM user_cooldowns
+                    WHERE guild_id = ? AND user_id = ? AND action_key = ?
+                    """,
+                    (guild_id, user_id, action_key),
+                ).fetchone()
+                if cd_row is not None and float(cd_row["until_ts"]) > check_now:
+                    return False, current
                 new_balance = max(0, min(_SQLITE_INT64_MAX, current + delta))
                 if delta > 0:
                     self._conn.execute(
@@ -2169,7 +2410,28 @@ class ProxyStorage:
                     """,
                     (guild_id, user_id, action_key, float(cooldown_until_ts), delta),
                 )
-                return new_balance
+                return True, new_balance
+
+    def try_enter_kenja_atomic(
+        self,
+        guild_id: int,
+        user_id: int,
+        action_key: str,
+        reward: int,
+        cooldown_until_ts: float,
+        *,
+        now_ts: float | None = None,
+    ) -> int:
+        """賢者タイムの報酬加算とクールダウン永続化を単一トランザクションで実行する。"""
+        _, balance = self.try_enter_kenja_atomic_checked(
+            guild_id,
+            user_id,
+            action_key,
+            reward,
+            cooldown_until_ts,
+            now_ts=now_ts,
+        )
+        return balance
 
     def refund_all_game_escrows(self) -> list[tuple[int, int, int, str]]:
         """未精算のゲーム賭け金エスクローをすべてタドコイン残高へ原子的に返金する。"""
@@ -2235,6 +2497,10 @@ class ProxyStorage:
         until_ts: float,
         last_reward: int = 0,
     ) -> None:
+        until_val = float(until_ts)
+        if not math.isfinite(until_val):
+            raise ValueError("until_ts must be finite")
+        reward_val = max(0, min(_SQLITE_INT64_MAX, int(last_reward)))
         with self._lock:
             if self._closed:
                 return
@@ -2247,7 +2513,7 @@ class ProxyStorage:
                         until_ts = excluded.until_ts,
                         last_reward = excluded.last_reward
                     """,
-                    (guild_id, user_id, action_key, float(until_ts), int(last_reward)),
+                    (guild_id, user_id, action_key, until_val, reward_val),
                 )
 
     def delete_user_cooldown(
@@ -2364,8 +2630,13 @@ class ProxyStorage:
         moves: int,
     ) -> bool:
         """神経衰弱のクリアタイムを記録し、自己ベスト更新なら True を返す。"""
+        sec_val = float(elapsed_sec)
+        if not math.isfinite(sec_val) or sec_val < 0.0:
+            raise ValueError("elapsed_sec must be finite and non-negative")
         now_str = _now_jst_str()
         with self._lock:
+            if self._closed:
+                return False
             with self._immediate_tx_locked():
                 row = self._conn.execute(
                     """
@@ -2461,6 +2732,8 @@ class ProxyStorage:
 
     def get_sub_role_plans(self, guild_id: int) -> dict[int, int]:
         with self._lock:
+            if self._closed:
+                return {}
             rows = self._conn.execute(
                 "SELECT role_id, weekly_cost FROM sub_role_plans WHERE guild_id = ? ORDER BY weekly_cost ASC, role_id ASC",
                 (guild_id,),
@@ -2471,6 +2744,8 @@ class ProxyStorage:
         self, guild_id: int, user_id: int, role_id: int, next_billing_ts: int
     ) -> None:
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -2485,6 +2760,8 @@ class ProxyStorage:
         self, guild_id: int, user_id: int, role_id: int
     ) -> None:
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 self._conn.execute(
                     "DELETE FROM user_role_subscriptions WHERE guild_id = ? AND user_id = ? AND role_id = ?",
@@ -2493,6 +2770,8 @@ class ProxyStorage:
 
     def get_user_subscriptions(self, guild_id: int, user_id: int) -> dict[int, int]:
         with self._lock:
+            if self._closed:
+                return {}
             rows = self._conn.execute(
                 "SELECT role_id, next_billing_ts FROM user_role_subscriptions WHERE guild_id = ? AND user_id = ?",
                 (guild_id, user_id),
@@ -2503,6 +2782,8 @@ class ProxyStorage:
         self, now_ts: int, *, guild_id: int | None = None
     ) -> list[tuple[int, int, int, int]]:
         with self._lock:
+            if self._closed:
+                return []
             if guild_id is None:
                 rows = self._conn.execute(
                     "SELECT guild_id, user_id, role_id, next_billing_ts FROM user_role_subscriptions WHERE next_billing_ts <= ?",
@@ -2523,10 +2804,50 @@ class ProxyStorage:
             for r in rows
         ]
 
+    def get_orphaned_subscriptions(
+        self, *, guild_id: int | None = None
+    ) -> list[tuple[int, int, int, int]]:
+        """sub_role_plans から削除済みなのに残存している孤立サブスク契約を返す。"""
+        with self._lock:
+            if self._closed:
+                return []
+            if guild_id is None:
+                rows = self._conn.execute(
+                    """
+                    SELECT s.guild_id, s.user_id, s.role_id, s.next_billing_ts
+                    FROM user_role_subscriptions AS s
+                    LEFT JOIN sub_role_plans AS p
+                        ON s.guild_id = p.guild_id AND s.role_id = p.role_id
+                    WHERE p.role_id IS NULL
+                    """
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT s.guild_id, s.user_id, s.role_id, s.next_billing_ts
+                    FROM user_role_subscriptions AS s
+                    LEFT JOIN sub_role_plans AS p
+                        ON s.guild_id = p.guild_id AND s.role_id = p.role_id
+                    WHERE s.guild_id = ? AND p.role_id IS NULL
+                    """,
+                    (guild_id,),
+                ).fetchall()
+        return [
+            (
+                int(r["guild_id"]),
+                int(r["user_id"]),
+                int(r["role_id"]),
+                int(r["next_billing_ts"]),
+            )
+            for r in rows
+        ]
+
     def get_all_subscriptions(
         self, *, guild_id: int | None = None
     ) -> list[tuple[int, int, int, int]]:
         with self._lock:
+            if self._closed:
+                return []
             if guild_id is None:
                 rows = self._conn.execute(
                     "SELECT guild_id, user_id, role_id, next_billing_ts FROM user_role_subscriptions"
@@ -2550,6 +2871,8 @@ class ProxyStorage:
         self, guild_id: int, user_id: int, role_id: int, next_billing_ts: int
     ) -> None:
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -2560,38 +2883,81 @@ class ProxyStorage:
                     (int(next_billing_ts), guild_id, user_id, role_id),
                 )
 
-    def try_renew_subscription_billing(
+    def try_renew_subscription_billing_status(
         self,
         guild_id: int,
         user_id: int,
         role_id: int,
         cost: int,
         next_billing_ts: int,
-    ) -> tuple[bool, int]:
-        """タドコイン残高の減算と次回引き落とし日時の更新を単一トランザクションで実行する。"""
+        *,
+        expected_next_billing_ts: int | None = None,
+    ) -> tuple[str, int]:
+        """残高減算と次回引き落とし日時更新を原子的に実行し、詳細ステータスを返す。
+
+        Returns:
+            (status, balance): status は "ok" / "insufficient" / "conflict" / "invalid" / "closed"
+        """
         spend = int(cost)
         if spend <= 0:
-            return False, self.get_tadocoin_balance(guild_id, user_id)
+            with self._lock:
+                if self._closed:
+                    return "closed", 0
+                row = self._conn.execute(
+                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                return "invalid", int(row["balance"]) if row is not None else 0
         with self._lock:
+            if self._closed:
+                return "closed", 0
             with self._immediate_tx_locked():
+                sub_row = self._conn.execute(
+                    """
+                    SELECT next_billing_ts FROM user_role_subscriptions
+                    WHERE guild_id = ? AND user_id = ? AND role_id = ?
+                    """,
+                    (guild_id, user_id, role_id),
+                ).fetchone()
                 row = self._conn.execute(
                     "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
                     (guild_id, user_id),
                 ).fetchone()
                 current = int(row["balance"]) if row is not None else 0
+                if sub_row is None or (
+                    expected_next_billing_ts is not None
+                    and int(sub_row["next_billing_ts"]) != int(expected_next_billing_ts)
+                ):
+                    return "conflict", current
                 if current < spend:
-                    return False, current
+                    return "insufficient", current
                 new_balance = current - spend
-                cur = self._conn.execute(
-                    """
-                    UPDATE user_role_subscriptions
-                    SET next_billing_ts = ?
-                    WHERE guild_id = ? AND user_id = ? AND role_id = ?
-                    """,
-                    (int(next_billing_ts), guild_id, user_id, role_id),
-                )
+                if expected_next_billing_ts is not None:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE user_role_subscriptions
+                        SET next_billing_ts = ?
+                        WHERE guild_id = ? AND user_id = ? AND role_id = ? AND next_billing_ts = ?
+                        """,
+                        (
+                            int(next_billing_ts),
+                            guild_id,
+                            user_id,
+                            role_id,
+                            int(expected_next_billing_ts),
+                        ),
+                    )
+                else:
+                    cur = self._conn.execute(
+                        """
+                        UPDATE user_role_subscriptions
+                        SET next_billing_ts = ?
+                        WHERE guild_id = ? AND user_id = ? AND role_id = ?
+                        """,
+                        (int(next_billing_ts), guild_id, user_id, role_id),
+                    )
                 if (cur.rowcount or 0) == 0:
-                    return False, current
+                    return "conflict", current
                 self._conn.execute(
                     """
                     INSERT INTO tadocoin_balances (guild_id, user_id, balance)
@@ -2600,7 +2966,28 @@ class ProxyStorage:
                     """,
                     (guild_id, user_id, new_balance),
                 )
-                return True, new_balance
+                return "ok", new_balance
+
+    def try_renew_subscription_billing(
+        self,
+        guild_id: int,
+        user_id: int,
+        role_id: int,
+        cost: int,
+        next_billing_ts: int,
+        *,
+        expected_next_billing_ts: int | None = None,
+    ) -> tuple[bool, int]:
+        """タドコイン残高の減算と次回引き落とし日時の更新を単一トランザクションで実行する。"""
+        status, balance = self.try_renew_subscription_billing_status(
+            guild_id,
+            user_id,
+            role_id,
+            cost,
+            next_billing_ts,
+            expected_next_billing_ts=expected_next_billing_ts,
+        )
+        return (status == "ok"), balance
 
     def is_sub_notify_muted(
         self, guild_id: int, user_id: int, *, role_id: int | None = None
@@ -2657,6 +3044,8 @@ class ProxyStorage:
 
     def get_meta(self, key: str) -> str | None:
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 "SELECT value FROM bot_meta WHERE key = ?",
                 (key,),
@@ -2665,6 +3054,8 @@ class ProxyStorage:
 
     def set_meta(self, key: str, value: str) -> None:
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -2692,18 +3083,19 @@ class ProxyStorage:
             self._guild_settings_cache.clear()
             self._bump_settings_cache.clear()
             if self._role_backup_path is not None:
-                if self._role_backup_path.exists():
-                    try:
-                        self._role_backup_path.unlink()
-                    except OSError:
-                        pass
-                backup_dir = self._role_backup_path.parent / "role_toggle_backups"
-                if backup_dir.is_dir():
-                    for snap in backup_dir.glob("role_toggle_backup_*.json"):
+                with self._backup_io_lock:
+                    if self._role_backup_path.exists():
                         try:
-                            snap.unlink()
+                            self._role_backup_path.unlink()
                         except OSError:
                             pass
+                    backup_dir = self._role_backup_path.parent / "role_toggle_backups"
+                    if backup_dir.is_dir():
+                        for snap in backup_dir.glob("role_toggle_backup_*.json"):
+                            try:
+                                snap.unlink()
+                            except OSError:
+                                pass
 
     # --- プロキシメッセージ履歴＆暗号化ログ ---
 
@@ -3430,7 +3822,10 @@ class ProxyStorage:
         elapsed_seconds: float,
     ) -> tuple[bool, float]:
         """Bump RTA 記録を保存し、(自己ベスト更新か, 現在の自己ベスト秒) を返す。"""
-        elapsed = max(0.0, float(elapsed_seconds))
+        raw_elapsed = float(elapsed_seconds)
+        if not math.isfinite(raw_elapsed):
+            raise ValueError("elapsed_seconds must be finite")
+        elapsed = max(0.0, raw_elapsed)
         now_ts = time.time()
         with self._lock:
             with self._immediate_tx_locked():

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 import pkgutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,7 +17,8 @@ from discord import app_commands
 from discord.ext import commands
 
 from yajubot.config import BotConfig
-from yajubot.storage import ProxyStorage, is_user_allowed_in_guild
+from yajubot.ratelimit import extract_retry_after
+from yajubot.storage import ProxyStorage, is_user_allowed_in_guild, set_configured_owner_user_id
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +145,7 @@ class YajuBot(commands.Bot):
             chunk_guilds_at_startup=False,
         )
         self.config = config
+        set_configured_owner_user_id(config.owner_user_id)
         self.started_at: datetime = datetime.now(timezone.utc)
         self.storage: ProxyStorage = storage or ProxyStorage()
         self.debug_next_omikuji_tier: str | None = None
@@ -155,6 +158,16 @@ class YajuBot(commands.Bot):
         try:
             await super().close()
         finally:
+            try:
+                from yajubot.cogs.admin import _ADMIN_BACKGROUND_TASKS
+                pending = [t for t in list(_ADMIN_BACKGROUND_TASKS) if not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                _ADMIN_BACKGROUND_TASKS.clear()
+            except Exception:
+                pass
             try:
                 self.storage.close()
             except Exception:
@@ -228,8 +241,9 @@ class YajuBot(commands.Bot):
                     self.storage.set_meta("command_sync_hash", current_hash)
                     return synced
                 except discord.RateLimited as exc:
-                    if attempt < max_attempts:
-                        delay = min(max(float(exc.retry_after), 0.5), 10.0)
+                    ra = extract_retry_after(exc)
+                    if attempt < max_attempts and (ra is None or ra <= 15.0):
+                        delay = min(max(ra if ra is not None else 1.0, 0.25), 15.0)
                         logger.warning(
                             "コマンド同期がレート制限されました (%.2f秒後に再試行 %d/%d): %s",
                             delay,
@@ -254,12 +268,13 @@ class YajuBot(commands.Bot):
                     return []
                 except discord.HTTPException as exc:
                     status = getattr(exc, "status", None)
+                    ra = extract_retry_after(exc) if status == 429 else None
                     if (
                         attempt < max_attempts
                         and status is not None
-                        and (status == 429 or status >= 500)
+                        and ((status == 429 and (ra is None or ra <= 15.0)) or status >= 500)
                     ):
-                        delay = float(attempt)
+                        delay = min(max(ra, 0.25), 15.0) if ra is not None else float(attempt)
                         logger.warning(
                             "コマンド同期で一時的な HTTP エラー (status=%s, %.1f秒後に再試行 %d/%d): %s",
                             status,

@@ -11,6 +11,7 @@ import weakref
 from collections import deque
 from pathlib import Path
 
+import aiohttp
 import discord
 from discord.ext import commands
 
@@ -97,7 +98,7 @@ async def _fetch_or_create_binjou_webhook_unlocked(
 ) -> discord.Webhook:
     webhooks = await channel.webhooks()
     for wh in webhooks:
-        if wh.user is not None and wh.user.id == bot_user_id and wh.name == BINJOU_WEBHOOK_NAME:
+        if wh.token is not None and wh.user is not None and wh.user.id == bot_user_id and wh.name == BINJOU_WEBHOOK_NAME:
             if isinstance(ch_id, int):
                 if len(_BINJOU_WEBHOOK_CACHE) >= 500:
                     _BINJOU_WEBHOOK_CACHE.clear()
@@ -170,9 +171,12 @@ def _detect_special_binjou_text(content: str) -> str | None:
 class BinjouCog(commands.Cog):
     """設定されたチャンネルで確率に応じて便乗メッセージを送信する Cog。"""
 
+    FORBIDDEN_BACKOFF_SECONDS = 600.0
+
     def __init__(self, bot: YajuBot) -> None:
         self.bot = bot
         self._silenced_until: dict[int, float] = {}
+        self._forbidden_until: dict[int, float] = {}
         self._pending_queues: dict[int, deque[tuple[discord.TextChannel, discord.abc.Snowflake, str | None, Path | None]]] = {}
         self._active_workers: dict[int, asyncio.Task[None]] = {}
 
@@ -200,6 +204,8 @@ class BinjouCog(commands.Cog):
         content: str | None,
         image_path: Path | None,
     ) -> None:
+        if time.monotonic() < self._forbidden_until.get(webhook_channel.id, 0.0):
+            return
         try:
             webhook = await _get_or_create_binjou_webhook(webhook_channel, bot_user_id)
             if image_path is not None:
@@ -221,7 +227,19 @@ class BinjouCog(commands.Cog):
                 ch_id = getattr(webhook_channel, "id", None)
                 if isinstance(ch_id, int):
                     _BINJOU_WEBHOOK_CACHE.pop(ch_id, None)
-            elif isinstance(exc, (discord.Forbidden, discord.HTTPException)):
+            elif isinstance(exc, discord.Forbidden):
+                ch_id = getattr(webhook_channel, "id", None)
+                if isinstance(ch_id, int):
+                    self._forbidden_until[ch_id] = time.monotonic() + self.FORBIDDEN_BACKOFF_SECONDS
+                    if len(self._forbidden_until) > 500:
+                        now = time.monotonic()
+                        self._forbidden_until = {k: v for k, v in self._forbidden_until.items() if v > now}
+                logger.debug(
+                    "便乗メッセージの送信権限が不足しているため一時バックオフします (guild_id=%s, channel_id=%s)",
+                    guild_id,
+                    webhook_channel.id,
+                )
+            elif isinstance(exc, (discord.HTTPException, aiohttp.ClientError, TimeoutError)):
                 logger.debug(
                     "便乗メッセージの送信に失敗しました (guild_id=%s, channel_id=%s)",
                     guild_id,
@@ -283,10 +301,15 @@ class BinjouCog(commands.Cog):
         if settings.binjou_probability <= 0.0:
             return
         if re.search(r"南佳也にそっくりよね", message.content or ""):
-            if random.random() < NANJIA_REPLY_PROBABILITY:
+            now_mono = time.monotonic()
+            last_nanjia = getattr(self, "_last_nanjia_by_guild", {}).get(message.guild.id, 0.0)
+            if now_mono - last_nanjia >= 3.0 and random.random() < NANJIA_REPLY_PROBABILITY:
+                if not hasattr(self, "_last_nanjia_by_guild"):
+                    self._last_nanjia_by_guild: dict[int, float] = {}
+                self._last_nanjia_by_guild[message.guild.id] = now_mono
                 try:
                     await message.reply("⚠️全く似ていません⚠️")
-                except (discord.Forbidden, discord.HTTPException, discord.RateLimited) as exc:
+                except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError) as exc:
                     if is_ratelimited_error(exc):
                         self._silence_and_clear(message.guild.id, extract_retry_after(exc))
             return

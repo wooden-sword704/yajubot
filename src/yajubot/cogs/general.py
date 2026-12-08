@@ -83,7 +83,7 @@ class GeneralCog(commands.Cog):
         latency = self.bot.latency
         latency_text = (
             "ｵｫﾝ..."
-            if math.isnan(latency)
+            if not math.isfinite(latency)
             else f"{round(latency * 1000)} ms"
         )
 
@@ -163,8 +163,39 @@ class GeneralCog(commands.Cog):
         # CT が短いほど少なく(10分→100)、長いほど多く(240分→500)
         reward = round(100 + (kenja_minutes - 10) * 400 / (240 - 10))
         if guild_id is not None:
+            kenja_atomic_checked = getattr(
+                self.bot.storage, "try_enter_kenja_atomic_checked", None
+            )
             kenja_atomic = getattr(self.bot.storage, "try_enter_kenja_atomic", None)
-            if callable(kenja_atomic):
+            if getattr(self.bot.storage, "is_closed", False):
+                await interaction.response.send_message(
+                    "現在データ保存領域が停止中のため利用できないゾ。", ephemeral=True
+                )
+                return None
+            if callable(kenja_atomic_checked):
+                res = kenja_atomic_checked(
+                    guild_id,
+                    interaction.user.id,
+                    action_key,
+                    reward,
+                    now_wall + kenja_minutes * 60.0,
+                )
+                ok = res[0] if isinstance(res, tuple) else bool(res)
+                if ok is False:
+                    rem_min = 1
+                    last_reward = 0
+                    get_cd = getattr(self.bot.storage, "get_user_cooldown", None)
+                    if callable(get_cd):
+                        persisted = get_cd(guild_id, interaction.user.id, action_key)
+                        if persisted is not None and now_wall < persisted[0]:
+                            until_wall, last_reward = persisted
+                            rem_min = max(1, math.ceil((until_wall - now_wall) / 60.0))
+                    msg = random.choice(kenja_responses).format(minutes=rem_min)
+                    if last_reward > 0:
+                        msg += f"\n（前回の獲得: **{last_reward:,}** タドコイン — {reward_reason}）"
+                    await interaction.response.send_message(msg, ephemeral=True)
+                    return None
+            elif callable(kenja_atomic):
                 kenja_atomic(
                     guild_id,
                     interaction.user.id,

@@ -15,12 +15,13 @@ import discord
 from discord.ext import commands
 
 from yajubot.bot import YajuBot
-from yajubot.ratelimit import safe_discord_call
+from yajubot.ratelimit import retry_on_ratelimit, safe_discord_call
 from yajubot.storage import BumpNotifySettings, BumpReminderRecord
 
 logger = logging.getLogger(__name__)
 
 CommandType = Literal["bump", "up", "dicoall", "dcafe"]
+REMINDER_RETRY_MAX_AGE_SECONDS = 3600.0
 
 _FAILURE_PATTERN = re.compile(
     r"まだアップできません|まだ実行できません|アップに失敗|失敗しました|間隔をあけてください"
@@ -288,21 +289,35 @@ class BumpNotifyCog(commands.Cog):
         self.bot.storage.delete_bump_reminder(guild_id, command_type)
 
     def _schedule_task(
-        self, reminder: BumpReminderRecord, *, min_delay: float = 0.0
+        self,
+        reminder: BumpReminderRecord,
+        *,
+        min_delay: float = 0.0,
+        retry_deadline: float | None = None,
     ) -> None:
         key = (reminder.guild_id, reminder.command_type)
         existing = self._tasks.pop(key, None)
-        if existing is not None and not existing.done():
+        if (
+            existing is not None
+            and not existing.done()
+            and existing is not asyncio.current_task()
+        ):
             existing.cancel()
 
         task = asyncio.create_task(
-            self._run_reminder(reminder, min_delay=min_delay),
+            self._run_reminder(
+                reminder, min_delay=min_delay, retry_deadline=retry_deadline
+            ),
             name=f"bump-notify-{reminder.guild_id}-{reminder.command_type}",
         )
         self._tasks[key] = task
 
     async def _run_reminder(
-        self, reminder: BumpReminderRecord, *, min_delay: float = 0.0
+        self,
+        reminder: BumpReminderRecord,
+        *,
+        min_delay: float = 0.0,
+        retry_deadline: float | None = None,
     ) -> None:
         key = (reminder.guild_id, reminder.command_type)
         try:
@@ -356,22 +371,58 @@ class BumpNotifyCog(commands.Cog):
                 )
                 if (
                     latest_after is not None
-                    and latest_after.notify_at == reminder.notify_at
+                    and abs(latest_after.notify_at - reminder.notify_at) <= 1e-6
                 ):
-                    logger.warning(
-                        "Bump/Up リマインダー通知の送信に失敗したため60秒後に再試行します (guild=%s, type=%s)",
-                        reminder.guild_id,
-                        reminder.command_type,
+                    delay_map = {
+                        "bump": settings.bump_delay_minutes,
+                        "up": settings.up_delay_minutes,
+                        "dicoall": settings.dicoall_delay_minutes,
+                        "dcafe": settings.dcafe_delay_minutes,
+                    }
+                    delay_minutes = delay_map.get(
+                        reminder.command_type, settings.up_delay_minutes
                     )
-                    retry_reminder = self.bot.storage.upsert_bump_reminder(
-                        reminder.guild_id,
-                        reminder.command_type,
-                        effective_reminder.channel_id,
-                        effective_reminder.user_id,
-                        time.time() + 60.0,
-                        created_at=effective_reminder.created_at,
+                    if effective_reminder.created_at > 0:
+                        base_notify_at = min(
+                            effective_reminder.notify_at,
+                            effective_reminder.created_at + delay_minutes * 60,
+                        )
+                    else:
+                        base_notify_at = effective_reminder.notify_at
+                    computed_deadline = base_notify_at + REMINDER_RETRY_MAX_AGE_SECONDS
+                    effective_deadline = (
+                        min(retry_deadline, computed_deadline)
+                        if retry_deadline is not None
+                        else computed_deadline
                     )
-                    self._schedule_task(retry_reminder)
+                    if time.time() > effective_deadline:
+                        logger.warning(
+                            "Bump/Up リマインダー通知の再試行期限を超過したため打ち切ります (guild=%s, type=%s)",
+                            reminder.guild_id,
+                            reminder.command_type,
+                        )
+                        self.bot.storage.delete_bump_reminder(
+                            reminder.guild_id,
+                            reminder.command_type,
+                            expected_notify_at=reminder.notify_at,
+                        )
+                    else:
+                        logger.warning(
+                            "Bump/Up リマインダー通知の送信に失敗したため60秒後に再試行します (guild=%s, type=%s)",
+                            reminder.guild_id,
+                            reminder.command_type,
+                        )
+                        retry_reminder = self.bot.storage.upsert_bump_reminder(
+                            reminder.guild_id,
+                            reminder.command_type,
+                            effective_reminder.channel_id,
+                            effective_reminder.user_id,
+                            time.time() + 60.0,
+                            created_at=effective_reminder.created_at,
+                        )
+                        self._schedule_task(
+                            retry_reminder, retry_deadline=effective_deadline
+                        )
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -435,22 +486,46 @@ class BumpNotifyCog(commands.Cog):
             description=f"{raw_message}\n\n{experimental_note}",
             color=discord.Color.green(),
         )
-        sent_msg = await safe_discord_call(
-            lambda: channel.send(  # type: ignore[union-attr]
-                content=mention,
-                embed=embed,
-                allowed_mentions=allowed_mentions,
-            ),
-            context="bump_notify.send_notification",
-        )
-        if sent_msg is not None:
-            self.bot.storage.record_bump_notified_at(
+        try:
+            await retry_on_ratelimit(
+                lambda: channel.send(  # type: ignore[union-attr]
+                    content=mention,
+                    embed=embed,
+                    allowed_mentions=allowed_mentions,
+                ),
+                context="bump_notify.send_notification",
+                retry_network_errors=False,
+            )
+        except (discord.Forbidden, discord.NotFound) as exc:
+            logger.warning(
+                "Bump/Up リマインダー通知の送信権限不足またはチャンネル消失のため再試行を打ち切ります "
+                "(guild=%s, channel=%s, type=%s): %s",
                 reminder.guild_id,
+                reminder.channel_id,
                 reminder.command_type,
-                time.time(),
+                exc,
             )
             return True
-        return False
+        except (
+            discord.HTTPException,
+            discord.RateLimited,
+            aiohttp.ClientError,
+            TimeoutError,
+        ) as exc:
+            logger.warning(
+                "Bump/Up リマインダー通知の送信に一時失敗しました (guild=%s, type=%s): %s",
+                reminder.guild_id,
+                reminder.command_type,
+                exc,
+            )
+            return False
+
+        self.bot.storage.record_bump_notified_at(
+            reminder.guild_id,
+            reminder.command_type,
+            time.time(),
+        )
+        return True
 
     async def _handle_bot_message(self, message: discord.Message) -> None:
         if message.guild is None:
@@ -531,10 +606,23 @@ class BumpNotifyCog(commands.Cog):
         if actor is None and user_id > 0:
             try:
                 actor = await message.guild.fetch_member(user_id)
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            except (
+                discord.NotFound,
+                discord.Forbidden,
+                discord.HTTPException,
+                discord.RateLimited,
+                aiohttp.ClientError,
+                TimeoutError,
+            ):
                 try:
                     actor = await self.bot.fetch_user(user_id)
-                except (discord.NotFound, discord.HTTPException):
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    discord.RateLimited,
+                    aiohttp.ClientError,
+                    TimeoutError,
+                ):
                     actor = None
 
         user_name = actor.display_name if actor is not None else "Unknown User"
@@ -593,6 +681,7 @@ class BumpNotifyCog(commands.Cog):
                     allowed_mentions=allowed_mentions,
                 ),
                 context="bump_notify.send_thanks",
+                retry_network_errors=False,
             )
         logger.info(
             "%s 検知: guild=%s user=%s channel=%s delay=%d分",

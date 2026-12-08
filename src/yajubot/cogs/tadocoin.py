@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import random
 import time
 import weakref
@@ -19,6 +20,7 @@ from discord.ext import commands, tasks
 
 from yajubot.bot import YajuBot
 from yajubot.cogs.roles import (
+    _fetch_fresh_bot_member,
     _fetch_fresh_member,
     _get_role_user_lock,
     grant_role_safely,
@@ -44,6 +46,17 @@ TATSU_MAX_DEDUCT_PER_REQUEST = 100_000
 _TATSU_MIGRATE_LOCKS: weakref.WeakValueDictionary[tuple[int, int], asyncio.Lock] = (
     weakref.WeakValueDictionary()
 )
+_SUB_BILLING_RUN_LOCKS: weakref.WeakKeyDictionary[object, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_sub_billing_run_lock(bot: object) -> asyncio.Lock:
+    lock = _SUB_BILLING_RUN_LOCKS.get(bot)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SUB_BILLING_RUN_LOCKS[bot] = lock
+    return lock
 
 
 def _get_tatsu_migrate_lock(guild_id: int, user_id: int) -> asyncio.Lock:
@@ -129,7 +142,11 @@ async def fetch_tatsu_guild_points(
     if not isinstance(data, dict):
         raise TatsuApiError("Tatsu API の応答形式が不正だゾ。")
     raw_points = data.get("points", 0)
-    if isinstance(raw_points, bool) or not isinstance(raw_points, (int, float)):
+    if (
+        isinstance(raw_points, bool)
+        or not isinstance(raw_points, (int, float))
+        or not math.isfinite(raw_points)
+    ):
         raise TatsuApiError("Tatsu API のポイント値が不正だゾ。")
     return max(0, int(raw_points))
 
@@ -200,6 +217,7 @@ async def deduct_tatsu_guild_points(
         isinstance(data, dict)
         and not isinstance(data.get("points"), bool)
         and isinstance(data.get("points"), (int, float))
+        and math.isfinite(data["points"])
     ):
         return max(0, int(data["points"]))
     raise TatsuApiError(
@@ -608,12 +626,17 @@ class LeaderboardView(discord.ui.View):
         values = interaction.data.get("values", []) if interaction.data else []
         category = values[0] if values else "tadocoin"
         new_view = LeaderboardView(self.bot, self.guild, current_category=category)
-        await interaction.response.edit_message(
-            embed=build_leaderboard_embed(
-                self.bot, self.guild, category, user_id=interaction.user.id
-            ),
-            view=new_view,
-        )
+        try:
+            await interaction.response.edit_message(
+                embed=build_leaderboard_embed(
+                    self.bot, self.guild, category, user_id=interaction.user.id
+                ),
+                view=new_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            new_view.stop()
+        else:
+            self.stop()
 
 
 class TadocoinCog(commands.Cog):
@@ -634,7 +657,7 @@ class TadocoinCog(commands.Cog):
                     await message.channel.send(
                         "🔔 ロールの更新通知を再開したゾ。"
                     )
-                except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
+                except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                     pass
             return
         if self.bot.user is not None and self.bot.user in message.mentions:
@@ -643,13 +666,13 @@ class TadocoinCog(commands.Cog):
                     await message.author.send(
                         "🔔 ロールの更新通知を再開したゾ。"
                     )
-                except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
+                except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                     pass
 
         now = time.monotonic()
         key = (message.guild.id, message.author.id)
-        last_awarded = self._chat_cooldowns.get(key, 0.0)
-        if now - last_awarded < CHAT_REWARD_COOLDOWN_SECONDS:
+        last_awarded = self._chat_cooldowns.get(key)
+        if last_awarded is not None and now - last_awarded < CHAT_REWARD_COOLDOWN_SECONDS:
             return
 
         settings = self.bot.storage.get_guild_settings(message.guild.id)
@@ -659,8 +682,14 @@ class TadocoinCog(commands.Cog):
             return
         excluded = set(settings.tadocoin_excluded_channel_ids)
         parent_id = getattr(message.channel, "parent_id", None)
-        is_listed = message.channel.id in excluded or (
-            parent_id is not None and parent_id in excluded
+        try:
+            category_id = getattr(message.channel, "category_id", None)
+        except discord.ClientException:
+            category_id = None
+        is_listed = (
+            message.channel.id in excluded
+            or (parent_id is not None and parent_id in excluded)
+            or (category_id is not None and category_id in excluded)
         )
         is_blocked = (
             not is_listed
@@ -782,8 +811,27 @@ class TadocoinCog(commands.Cog):
             self.bot.debug_next_slot_outcome = None
         outcome = evaluate_slot_spin(symbols, bet, forced_outcome=forced_outcome)
         r1, r2, r3 = outcome.reels
+        play_atomic_status = getattr(
+            self.bot.storage, "try_play_slot_atomic_status", None
+        )
         play_atomic = getattr(self.bot.storage, "try_play_slot_atomic", None)
-        if callable(play_atomic):
+        slot_status: str | None = None
+        cooldown_until: float | None = None
+        if callable(play_atomic_status):
+            res = play_atomic_status(
+                guild.id,
+                interaction.user.id,
+                bet,
+                outcome.payout,
+                time.time() + SLOT_COOLDOWN_SECONDS,
+            )
+            if isinstance(res, tuple) and len(res) >= 3:
+                slot_status, new_balance, cooldown_until = res[0], res[1], res[2]
+            else:
+                slot_status, new_balance = res
+            ok = slot_status == "ok"
+            current_balance = new_balance
+        elif callable(play_atomic):
             ok, new_balance = play_atomic(
                 guild.id,
                 interaction.user.id,
@@ -823,9 +871,28 @@ class TadocoinCog(commands.Cog):
                 await interaction.delete_original_response()
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 pass
+            if slot_status == "cooldown":
+                rem_sec: float | None = None
+                now_check = time.time()
+                if isinstance(cooldown_until, (int, float)) and cooldown_until > now_check:
+                    rem_sec = float(cooldown_until) - now_check
+                else:
+                    get_cd_after = getattr(self.bot.storage, "get_user_cooldown", None)
+                    if callable(get_cd_after):
+                        persisted_after = get_cd_after(guild.id, interaction.user.id, "slot")
+                        if persisted_after is not None and persisted_after[0] > now_check:
+                            rem_sec = float(persisted_after[0]) - now_check
+                if rem_sec is not None:
+                    fail_msg = f"冷えてるか～？（クールダウン中） あと **{rem_sec:.1f}秒** 待ってから回してくれよな～"
+                else:
+                    fail_msg = "冷えてるか～？（クールダウン中） 少し待ってから回してくれよな～"
+            elif slot_status == "closed":
+                fail_msg = "現在データ保存領域が停止中のため利用できないゾ。"
+            else:
+                fail_msg = f"タドコインが足りないゾ！（賭け金: **{bet:,}** / 所持数: **{current_balance:,}**）"
             try:
                 await interaction.followup.send(
-                    f"タドコインが足りないゾ！（賭け金: **{bet:,}** / 所持数: **{current_balance:,}**）",
+                    fail_msg,
                     ephemeral=True,
                 )
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
@@ -1059,9 +1126,12 @@ class TadocoinCog(commands.Cog):
         except ValueError:
             return
         if interaction.user.id != user_id:
-            await interaction.response.send_message(
-                "本人のみ操作できるゾ。", ephemeral=True
-            )
+            try:
+                await interaction.response.send_message(
+                    "本人のみ操作できるゾ。", ephemeral=True
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                pass
             return
         try:
             await interaction.response.defer()
@@ -1115,6 +1185,8 @@ class TadocoinCog(commands.Cog):
             )
         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             pass
+        finally:
+            disabled_view.stop()
 
     @tasks.loop(minutes=10)
     async def sub_billing_loop(self) -> None:
@@ -1191,172 +1263,223 @@ async def process_sub_role_billing(
 
     戻り値: (更新件数, 残高不足等で剥奪・中止した件数, スキップ件数)
     """
-    now_ts = int(time.time())
-    targets = (
-        bot.storage.get_all_subscriptions(guild_id=guild_id)
-        if force
-        else bot.storage.get_due_subscriptions(now_ts, guild_id=guild_id)
-    )
-    renewed = 0
-    revoked = 0
-    skipped = 0
-
-    for gid, uid, rid, _next_ts in targets:
-        lock = _get_sub_role_lock(gid, uid)
-        async with lock:
-            subs = bot.storage.get_user_subscriptions(gid, uid)
-            if rid not in subs:
-                continue
-            current_next_ts = subs[rid]
-            if not force and current_next_ts > now_ts:
-                continue
-
-            plans = bot.storage.get_sub_role_plans(gid)
-            cost = plans.get(rid)
-            guild = bot.get_guild(gid)
-            if guild is None:
-                skipped += 1
-                continue
-            role = guild.get_role(rid)
-
-            if role is None:
-                bot.storage.unsubscribe_user_role(gid, uid, rid)
-                revoked += 1
-                continue
-
-            guild_settings = bot.storage.get_guild_settings(gid)
-            privileged_ids = (
-                set(guild_settings.admin_role_ids)
-                | set(guild_settings.stage_mod_role_ids)
-                | set(guild_settings.proxy_role_ids)
+    async with _get_sub_billing_run_lock(bot):
+        now_ts = int(time.time())
+        if force:
+            targets = bot.storage.get_all_subscriptions(guild_id=guild_id)
+        else:
+            due_targets = bot.storage.get_due_subscriptions(now_ts, guild_id=guild_id)
+            get_orphaned = getattr(bot.storage, "get_orphaned_subscriptions", None)
+            orphan_targets = (
+                get_orphaned(guild_id=guild_id) if callable(get_orphaned) else []
             )
-            is_disallowed_role = inspect_self_role(role, guild=guild).is_blocked or (
-                rid in privileged_ids
-            )
+            seen_keys: set[tuple[int, int, int]] = set()
+            targets = []
+            for item in (*due_targets, *orphan_targets):
+                tkey = (item[0], item[1], item[2])
+                if tkey not in seen_keys:
+                    seen_keys.add(tkey)
+                    targets.append(item)
+        renewed = 0
+        revoked = 0
+        skipped = 0
 
-            # 脱退済みメンバーへの継続課金や手動剥奪後の空課金を防ぐため API で最新在籍・所持を確認する
-            try:
-                member = await guild.fetch_member(uid)
-            except discord.NotFound:
-                member = None
-            except (
-                discord.HTTPException,
-                discord.RateLimited,
-                aiohttp.ClientError,
-                TimeoutError,
-            ):
-                skipped += 1
-                continue
+        for gid, uid, rid, _next_ts in targets:
+            lock = _get_sub_role_lock(gid, uid)
+            async with lock:
+                subs = bot.storage.get_user_subscriptions(gid, uid)
+                if rid not in subs:
+                    continue
+                current_next_ts = subs[rid]
+                plans = bot.storage.get_sub_role_plans(gid)
+                cost = plans.get(rid)
+                is_orphaned_plan = cost is None or cost <= 0
+                if not force and not is_orphaned_plan and current_next_ts > now_ts:
+                    continue
 
-            if member is None:
-                bot.storage.unsubscribe_user_role(gid, uid, rid)
-                revoked += 1
-                continue
+                guild = bot.get_guild(gid)
+                if guild is None:
+                    skipped += 1
+                    continue
+                role = guild.get_role(rid)
 
-            if cost is None or cost <= 0 or is_disallowed_role:
-                if any(r.id == rid for r in member.roles):
+                if role is None:
+                    bot.storage.unsubscribe_user_role(gid, uid, rid)
+                    revoked += 1
+                    continue
+
+                guild_settings = bot.storage.get_guild_settings(gid)
+                privileged_ids = (
+                    set(guild_settings.admin_role_ids)
+                    | set(guild_settings.stage_mod_role_ids)
+                    | set(guild_settings.proxy_role_ids)
+                )
+                is_disallowed_role = inspect_self_role(role, guild=guild).is_blocked or (
+                    rid in privileged_ids
+                )
+
+                # 脱退済みメンバーへの継続課金や手動剥奪後の空課金を防ぐため API で最新在籍・所持を確認する
+                try:
+                    member = await guild.fetch_member(uid)
+                except discord.NotFound:
+                    member = None
+                except (
+                    discord.HTTPException,
+                    discord.RateLimited,
+                    aiohttp.ClientError,
+                    TimeoutError,
+                ):
+                    skipped += 1
+                    continue
+
+                if member is None:
+                    bot.storage.unsubscribe_user_role(gid, uid, rid)
+                    revoked += 1
+                    continue
+
+                if is_orphaned_plan or is_disallowed_role:
+                    if any(r.id == rid for r in member.roles):
+                        try:
+                            await member.remove_roles(
+                                role,
+                                reason="危険権限または特権ロール化のため解除"
+                                if is_disallowed_role
+                                else "ロール購入終了のため解除",
+                            )
+                        except (
+                            discord.Forbidden,
+                            discord.HTTPException,
+                            discord.RateLimited,
+                            aiohttp.ClientError,
+                            TimeoutError,
+                        ):
+                            skipped += 1
+                            continue
+                    bot.storage.unsubscribe_user_role(gid, uid, rid)
+                    revoked += 1
+                    continue
+
+                if not any(r.id == rid for r in member.roles):
+                    bot.storage.unsubscribe_user_role(gid, uid, rid)
+                    revoked += 1
+                    continue
+
+                if force:
+                    new_next_ts = now_ts + SUB_ROLE_BILLING_SECONDS
+                else:
+                    missed_periods = (
+                        max(0, (now_ts - current_next_ts) // SUB_ROLE_BILLING_SECONDS)
+                        + 1
+                    )
+                    new_next_ts = current_next_ts + missed_periods * SUB_ROLE_BILLING_SECONDS
+                renew_status_fn = getattr(
+                    bot.storage, "try_renew_subscription_billing_status", None
+                )
+                if callable(renew_status_fn):
+                    renew_status, new_bal = renew_status_fn(
+                        gid,
+                        uid,
+                        rid,
+                        cost,
+                        new_next_ts,
+                        expected_next_billing_ts=current_next_ts,
+                    )
+                else:
+                    ok_legacy, new_bal = bot.storage.try_renew_subscription_billing(
+                        gid,
+                        uid,
+                        rid,
+                        cost,
+                        new_next_ts,
+                        expected_next_billing_ts=current_next_ts,
+                    )
+                    renew_status = "ok" if ok_legacy else "insufficient"
+
+                if renew_status == "ok":
+                    renewed += 1
+                    if not bot.storage.is_sub_notify_muted(gid, uid, role_id=rid):
+                        guild_name = guild.name
+                        role_name = role.name
+                        dm_embed = discord.Embed(
+                            title="ロール更新通知",
+                            description=(
+                                f"**{guild_name}** のロール **{role_name}** を更新したゾ\n"
+                                f"引き落とし: **-{cost:,}** <:tadocoin:1575197619569958942> / 残高: **{new_bal:,}** <:tadocoin:1575197619569958942>\n"
+                                f"次回更新: <t:{new_next_ts}:R>"
+                            ),
+                            color=discord.Color.gold(),
+                        )
+                        mute_view = SubNotifyMuteView(bot, gid, uid, rid)
+                        try:
+                            await _send_sub_dm(
+                                bot,
+                                guild,
+                                uid,
+                                embed=dm_embed,
+                                view=mute_view,
+                            )
+                        finally:
+                            mute_view.stop()
+                    continue
+                if renew_status == "closed":
+                    skipped += 1
+                    break
+                if renew_status != "insufficient":
+                    # 更新競合（別処理で更新/解約済み等）や不正コスト時は誤剥奪せずスキップする
+                    skipped += 1
+                    continue
+
+                # 残高不足 -> ロール剥奪後に引き落とし中止（一時エラー・剥奪失敗時は孤立ロール防止のため契約を残して次回再試行）
+                if member is not None:
                     try:
                         await member.remove_roles(
-                            role,
-                            reason="危険権限または特権ロール化のため解除"
-                            if is_disallowed_role
-                            else "ロール購入終了のため解除",
+                            role, reason="タドコイン残高不足"
                         )
-                    except (
-                        discord.Forbidden,
-                        discord.HTTPException,
-                        discord.RateLimited,
-                        aiohttp.ClientError,
-                        TimeoutError,
-                    ):
+                    except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                         skipped += 1
                         continue
                 bot.storage.unsubscribe_user_role(gid, uid, rid)
-                revoked += 1
-                continue
-
-            if not any(r.id == rid for r in member.roles):
-                bot.storage.unsubscribe_user_role(gid, uid, rid)
-                revoked += 1
-                continue
-
-            if force:
-                new_next_ts = now_ts + SUB_ROLE_BILLING_SECONDS
-            else:
-                missed_periods = (
-                    max(0, (now_ts - current_next_ts) // SUB_ROLE_BILLING_SECONDS)
-                    + 1
+                guild_name = guild.name
+                role_name = role.name
+                revoke_embed = discord.Embed(
+                    title="⚠️ ロール更新止まっちゃっ...たぁ！",
+                    description=(
+                        f"**{guild_name}** のロール **{role_name}** は、タドコイン残高不足（必要: **{cost:,}** / 残高: **{new_bal:,}**）のため剥奪し、以降の引き落としを中止したゾ。\n"
+                        f"しかし、修行やってます。いつの日か世界を救うと信じて。"
+                    ),
+                    color=discord.Color.red(),
                 )
-                new_next_ts = current_next_ts + missed_periods * SUB_ROLE_BILLING_SECONDS
-            ok, new_bal = bot.storage.try_renew_subscription_billing(
-                gid, uid, rid, cost, new_next_ts
-            )
-            if ok:
-                renewed += 1
-                if not bot.storage.is_sub_notify_muted(gid, uid, role_id=rid):
-                    guild_name = guild.name
-                    role_name = role.name
-                    dm_embed = discord.Embed(
-                        title="ロール更新通知",
-                        description=(
-                            f"**{guild_name}** のロール **{role_name}** を更新したゾ\n"
-                            f"引き落とし: **-{cost:,}** <:tadocoin:1575197619569958942> / 残高: **{new_bal:,}** <:tadocoin:1575197619569958942>\n"
-                            f"次回更新: <t:{new_next_ts}:R>"
-                        ),
-                        color=discord.Color.gold(),
-                    )
-                    await _send_sub_dm(
-                        bot,
-                        guild,
-                        uid,
-                        embed=dm_embed,
-                        view=SubNotifyMuteView(bot, gid, uid, rid),
-                    )
-                continue
+                await _send_sub_dm(bot, guild, uid, embed=revoke_embed)
+                revoked += 1
 
-            # 残高不足 -> ロール剥奪後に引き落とし中止（一時エラー・剥奪失敗時は孤立ロール防止のため契約を残して次回再試行）
-            if member is not None:
-                try:
-                    await member.remove_roles(
-                        role, reason="タドコイン残高不足"
-                    )
-                except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
-                    skipped += 1
-                    continue
-            bot.storage.unsubscribe_user_role(gid, uid, rid)
-            guild_name = guild.name
-            role_name = role.name
-            revoke_embed = discord.Embed(
-                title="⚠️ ロール更新止まっちゃっ...たぁ！",
-                description=(
-                    f"**{guild_name}** のロール **{role_name}** は、タドコイン残高不足（必要: **{cost:,}** / 残高: **{new_bal:,}**）のため剥奪し、以降の引き落としを中止したゾ。\n"
-                    f"しかし、修行やってます。いつの日か世界を救うと信じて。"
-                ),
-                color=discord.Color.red(),
-            )
-            await _send_sub_dm(bot, guild, uid, embed=revoke_embed)
-            revoked += 1
-
-    return (renewed, revoked, skipped)
+        return (renewed, revoked, skipped)
 
 
 async def revoke_deleted_sub_role(
     bot: YajuBot, guild_id: int, role_id: int
 ) -> None:
     """プラン削除時に該当ロールの既存サブスク契約とロール付与を解除する。"""
+    if getattr(bot.storage, "is_closed", False):
+        return
     guild = bot.get_guild(guild_id)
     role = guild.get_role(role_id) if guild is not None else None
     for gid, uid, rid, _next_ts in bot.storage.get_all_subscriptions(guild_id=guild_id):
         if rid != role_id:
             continue
+        if getattr(bot.storage, "is_closed", False):
+            return
         lock = _get_sub_role_lock(gid, uid)
         async with lock:
+            if getattr(bot.storage, "is_closed", False):
+                return
             if role_id in bot.storage.get_sub_role_plans(gid):
                 return
             subs = bot.storage.get_user_subscriptions(gid, uid)
             if rid not in subs:
                 continue
-            if guild is None or role is None:
+            if guild is None:
+                continue
+            if role is None:
                 bot.storage.unsubscribe_user_role(gid, uid, rid)
                 continue
             try:
@@ -1371,6 +1494,8 @@ async def revoke_deleted_sub_role(
                 TimeoutError,
             ):
                 continue
+            if role_id in bot.storage.get_sub_role_plans(gid):
+                return
             if any(r.id == rid for r in member.roles):
                 try:
                     await member.remove_roles(role, reason="サブスクロールプラン削除のため解除")
@@ -1472,7 +1597,7 @@ class SubRoleView(discord.ui.View):
                 discord.SelectOption(
                     label=f"{'解約: ' if is_sub else '加入: '}{role.name}"[:100],
                     description=f"週額 {cost:,} タドコイン",
-                    value=f"{'leave' if is_sub else 'join'}:{rid}",
+                    value=f"{'leave' if is_sub else 'join'}:{rid}:{cost}",
                 )
             )
         if options:
@@ -1629,6 +1754,18 @@ class SubRoleView(discord.ui.View):
             if lock.locked() or self.is_finished():
                 await interaction.response.defer()
                 return
+            async with lock:
+                if self.is_finished():
+                    try:
+                        await interaction.response.defer()
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                        pass
+                    return
+                if self.on_back is not None:
+                    await self.on_back(interaction)
+                    if interaction.response.is_done():
+                        self.stop()
+            return
         if self.on_back is not None:
             await self.on_back(interaction)
             if interaction.response.is_done():
@@ -1663,11 +1800,17 @@ class SubRoleView(discord.ui.View):
             return
         raw_val = str(values[0])
         intended_action: str | None = None
+        expected_cost: int | None = None
         if ":" in raw_val:
-            act, rid_str = raw_val.split(":", 1)
-            if act in ("join", "leave"):
-                intended_action = act
-                raw_val = rid_str
+            parts = raw_val.split(":")
+            if parts[0] in ("join", "leave") and len(parts) >= 2:
+                intended_action = parts[0]
+                raw_val = parts[1]
+                if len(parts) >= 3:
+                    try:
+                        expected_cost = int(parts[2])
+                    except (ValueError, TypeError):
+                        expected_cost = None
         try:
             rid = int(raw_val)
         except (ValueError, TypeError):
@@ -1704,7 +1847,7 @@ class SubRoleView(discord.ui.View):
                     await interaction.followup.send(
                         "そのロールは現在利用できないゾ。", ephemeral=True
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                     pass
                 return
             if cost is None and not is_currently_sub:
@@ -1712,7 +1855,7 @@ class SubRoleView(discord.ui.View):
                     await interaction.followup.send(
                         "そのロールは現在利用できないゾ。", ephemeral=True
                     )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                     pass
                 return
             if intended_action == "join" and is_currently_sub:
@@ -1739,13 +1882,18 @@ class SubRoleView(discord.ui.View):
                             "ロールの消去に失敗したゾ（Bot権限・順位を確認してくれよな～）。",
                             ephemeral=True,
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                         pass
                     return
                 self.bot.storage.unsubscribe_user_role(
                     interaction.guild.id, member.id, rid
                 )
                 note = f"{role.mention} の購入を解約したゾ。"
+            elif expected_cost is not None and cost != expected_cost:
+                note = (
+                    f"{role.mention} の週額が変更されたため最新画面を更新したゾ"
+                    f"（表示時: **{expected_cost:,}** → 現在: **{cost:,}** タドコイン/週）。"
+                )
             else:
                 # すでに買い切り購入済み・無料所持済みのロールへの二重課金を防止
                 if rid in self.bot.storage.get_user_purchased_roles(
@@ -1784,45 +1932,93 @@ class SubRoleView(discord.ui.View):
                             f"{role.mention} は高度な権限または Bot 管理ロールに指定されているため購入できないゾ。",
                             ephemeral=True,
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                        pass
+                    return
+                fresh_bot_member = await _fetch_fresh_bot_member(interaction.guild)
+                # 非同期 REST 呼び出しの間にプラン削除・週額変更・特権化が起きた場合に備え再検証
+                latest_plans = self.bot.storage.get_sub_role_plans(interaction.guild.id)
+                latest_cost = latest_plans.get(rid)
+                guild_settings = self.bot.storage.get_guild_settings(interaction.guild.id)
+                privileged_role_ids = (
+                    set(guild_settings.admin_role_ids)
+                    | set(guild_settings.stage_mod_role_ids)
+                    | set(guild_settings.proxy_role_ids)
+                )
+                inspection = inspect_self_role(role, guild=interaction.guild)
+                if (
+                    latest_cost is None
+                    or latest_cost <= 0
+                    or latest_cost != cost
+                    or inspection.is_blocked
+                    or role.id in privileged_role_ids
+                ):
+                    try:
+                        await interaction.followup.send(
+                            f"{role.mention} のサブスク設定または週額が更新されたため購入を中断したゾ。もう一度メニューを開き直してくれよな～",
+                            ephemeral=True,
+                        )
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                         pass
                     return
                 if (
-                    interaction.guild.me is not None
-                    and role >= interaction.guild.me.top_role
+                    fresh_bot_member is not None
+                    and role >= fresh_bot_member.top_role
                 ):
                     try:
                         await interaction.followup.send(
                             f"{role.mention} は Bot のロール順位より高いため付与できないゾ。",
                             ephemeral=True,
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                         pass
                     return
-                # 加入（初回分を即時引き落とし）
-                ok, current = self.bot.storage.try_spend_tadocoin(
-                    interaction.guild.id, member.id, cost
-                )
+                # 加入（初回分をエスクロー付きで即時引き落とし）
+                escrow_id = f"subbuy:{interaction.guild.id}:{member.id}:{rid}"
+                spend_escrow = getattr(self.bot.storage, "try_spend_and_upsert_escrow", None)
+                use_escrow = callable(spend_escrow)
+                if use_escrow:
+                    ok, current = spend_escrow(
+                        interaction.guild.id, member.id, cost, escrow_id, "sub_purchase"
+                    )
+                else:
+                    ok, current = self.bot.storage.try_spend_tadocoin(
+                        interaction.guild.id, member.id, cost
+                    )
                 if not ok:
                     try:
                         await interaction.followup.send(
                             f"タドコインが足りないゾ！（必要: **{cost:,}** / 所持: **{current:,}**）",
                             ephemeral=True,
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                         pass
                     return
                 already_had_role = any(r.id == rid for r in member.roles)
-                grant_status, member = await grant_role_safely(
-                    interaction.guild,
-                    member,
-                    role,
-                    reason="ロール加入",
-                    already_had_role=already_had_role,
-                )
+                try:
+                    grant_status, member = await grant_role_safely(
+                        interaction.guild,
+                        member,
+                        role,
+                        reason="ロール加入",
+                        already_had_role=already_had_role,
+                    )
+                except BaseException:
+                    if use_escrow:
+                        self.bot.storage.refund_single_game_escrow(
+                            escrow_id, interaction.guild.id, member.id, cost
+                        )
+                    else:
+                        self.bot.storage.add_tadocoin(interaction.guild.id, member.id, cost)
+                    raise
                 if grant_status == "not_granted":
                     # 未付与またはロールバック成功を確認できた場合のみ返金
-                    self.bot.storage.add_tadocoin(interaction.guild.id, member.id, cost)
+                    if use_escrow:
+                        self.bot.storage.refund_single_game_escrow(
+                            escrow_id, interaction.guild.id, member.id, cost
+                        )
+                    else:
+                        self.bot.storage.add_tadocoin(interaction.guild.id, member.id, cost)
                     try:
                         await interaction.followup.send(
                             "ロールの付与に失敗したため返金したゾ（Bot権限・順位を確認してくれよな～）。",
@@ -1831,20 +2027,79 @@ class SubRoleView(discord.ui.View):
                     except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                         pass
                     return
-                next_ts = int(time.time()) + SUB_ROLE_BILLING_SECONDS
+                # grant_role_safely 待機中にプラン削除・特権化が起きた場合は即巻き戻して返金する
+                post_plans = self.bot.storage.get_sub_role_plans(interaction.guild.id)
+                post_settings = self.bot.storage.get_guild_settings(interaction.guild.id)
+                post_priv = (
+                    set(post_settings.admin_role_ids)
+                    | set(post_settings.stage_mod_role_ids)
+                    | set(post_settings.proxy_role_ids)
+                )
+                post_invalid = (
+                    rid not in post_plans
+                    or rid in post_priv
+                    or inspect_self_role(role, guild=interaction.guild).is_blocked
+                )
+                if post_invalid:
+                    rolled_back = False
+                    if not already_had_role:
+                        try:
+                            await member.remove_roles(
+                                role, reason="サブスク加入中のプラン削除・特権化による自動巻き戻し"
+                            )
+                            rolled_back = True
+                        except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                            rolled_back = False
+                    else:
+                        rolled_back = True
+                    if rolled_back:
+                        if use_escrow:
+                            self.bot.storage.refund_single_game_escrow(
+                                escrow_id, interaction.guild.id, member.id, cost
+                            )
+                        else:
+                            self.bot.storage.add_tadocoin(interaction.guild.id, member.id, cost)
+                        try:
+                            await interaction.followup.send(
+                                f"{role.mention} のサブスク設定が加入処理中に変更されたため、ロールを解除して返金したゾ。",
+                                ephemeral=True,
+                            )
+                        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                            pass
+                        return
+                next_ts = (
+                    int(time.time())
+                    if post_invalid
+                    else int(time.time()) + SUB_ROLE_BILLING_SECONDS
+                )
                 self.bot.storage.subscribe_user_role(
                     interaction.guild.id, member.id, rid, next_ts
                 )
-                if grant_status == "uncertain":
-                    # 通信断継続で付与成否が不明な場合は無償永続保持を防ぐため契約を記録し次回定期チェックで整合させる
+                if post_invalid:
+                    if use_escrow:
+                        self.bot.storage.refund_single_game_escrow(
+                            escrow_id, interaction.guild.id, member.id, cost
+                        )
+                    else:
+                        self.bot.storage.add_tadocoin(interaction.guild.id, member.id, cost)
                     note = (
-                        f"通信エラーにより {role.mention} の付与完了を確認できなかったゾ"
-                        f"（初回 **{cost:,}** タドコイン引き落とし済み・契約記録済み）。"
-                        "ロールが付与されていない場合は一旦解約するか管理者へ連絡してくれよな～"
+                        f"{role.mention} の設定が加入処理中に変更されたため初回引き落とし分を返金したゾ。"
+                        "ロール解除は一時失敗したが、まもなく自動チェックで再解除されるゾ。"
                     )
                 else:
-                    note = f"{role.mention} 工事完了です...（初回 **{cost:,}** タドコイン引き落とし）"
+                    if use_escrow:
+                        self.bot.storage.delete_game_escrow(escrow_id)
+                    if grant_status == "uncertain":
+                        # 通信断継続で付与成否が不明な場合は無償永続保持を防ぐため契約を記録し次回定期チェックで整合させる
+                        note = (
+                            f"通信エラーにより {role.mention} の付与完了を確認できなかったゾ"
+                            f"（初回 **{cost:,}** タドコイン引き落とし済み・契約記録済み）。"
+                            "ロールが付与されていない場合は一旦解約するか管理者へ連絡してくれよな～"
+                        )
+                    else:
+                        note = f"{role.mention} 工事完了です...（初回 **{cost:,}** タドコイン引き落とし）"
 
+            plans = self.bot.storage.get_sub_role_plans(interaction.guild.id)
             new_subs = self.bot.storage.get_user_subscriptions(
                 interaction.guild.id, member.id
             )
@@ -1901,7 +2156,7 @@ class TatsuMigrateConfirmView(discord.ui.View):
                 await interaction.response.send_message(
                     "移行処理中にエラーが発生したゾ。", ephemeral=True
                 )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             pass
 
     @discord.ui.button(
@@ -1988,41 +2243,103 @@ class TatsuMigrateConfirmView(discord.ui.View):
                 current_before = latest_points
                 remaining = latest_points
                 last_error: TatsuApiError | None = None
+                uncertain_transport = False
                 max_chunks = min(500, max(50, (latest_points + TATSU_MAX_DEDUCT_PER_REQUEST - 1) // TATSU_MAX_DEDUCT_PER_REQUEST + 2))
-                for _ in range(max_chunks):
+                try:
+                  for _ in range(max_chunks):
                     if remaining <= 0 or current_before <= 0:
                         break
                     chunk = min(remaining, TATSU_MAX_DEDUCT_PER_REQUEST)
-                    try:
-                        after_points = await deduct_tatsu_guild_points(
-                            api_key, guild.id, self.user_id, chunk
-                        )
-                    except TatsuApiError as exc:
-                        last_error = exc
-                        if exc.is_transport_error:
-                            try:
-                                checked_points = await fetch_tatsu_guild_points(
-                                    api_key, guild.id, self.user_id
-                                )
-                                recovered = max(
-                                    0, min(chunk, current_before - checked_points)
-                                )
-                                if recovered > 0:
-                                    total_deducted += recovered
-                                    current_before = checked_points
-                            except TatsuApiError:
-                                pass
+                    after_points: int | None = None
+                    recovered_transport = False
+                    retry_delays = (1.5, 3.0)
+                    for attempt in range(len(retry_delays) + 1):
+                        try:
+                            after_points = await deduct_tatsu_guild_points(
+                                api_key, guild.id, self.user_id, chunk
+                            )
+                            break
+                        except TatsuApiError as exc:
+                            if exc.status_code == 429 and attempt < len(retry_delays):
+                                await asyncio.sleep(retry_delays[attempt])
+                                continue
+                            last_error = exc
+                            if exc.is_transport_error:
+                                try:
+                                    checked_points = await fetch_tatsu_guild_points(
+                                        api_key, guild.id, self.user_id
+                                    )
+                                    recovered = max(
+                                        0, min(chunk, current_before - checked_points)
+                                    )
+                                    if recovered > 0:
+                                        total_deducted += recovered
+                                        current_before = checked_points
+                                        remaining = max(0, remaining - recovered)
+                                        recovered_transport = True
+                                except TatsuApiError:
+                                    uncertain_transport = True
+                                    logger.error(
+                                        "Tatsu ポイント移行の減算後に通信断が継続し実減算量を確認できませんでした "
+                                        "(guild=%s, user=%s, before=%s, chunk=%s, total_deducted=%s)",
+                                        guild.id,
+                                        self.user_id,
+                                        current_before,
+                                        chunk,
+                                        total_deducted,
+                                    )
+                            break
+                    if recovered_transport:
+                        if current_before <= 0:
+                            break
+                        continue
+                    if after_points is None:
                         break
 
+                    expected_min_after = max(0, current_before - chunk)
+                    if after_points < expected_min_after:
+                        logger.warning(
+                            "Tatsu ポイント移行中に外部要因による残高減少を検知しました "
+                            "(guild=%s, user=%s, before=%s, chunk=%s, after=%s)",
+                            guild.id,
+                            self.user_id,
+                            current_before,
+                            chunk,
+                            after_points,
+                        )
                     actual_delta = max(0, min(chunk, current_before - after_points))
                     total_deducted += actual_delta
                     current_before = after_points
-                    remaining -= chunk
+                    remaining = max(0, remaining - actual_delta)
                     if actual_delta == 0 or after_points <= 0:
                         break
+                except BaseException:
+                    if total_deducted > 0:
+                        ok_abort, granted_abort, _ = self.bot.storage.try_complete_tatsu_migration(
+                            guild.id,
+                            self.user_id,
+                            total_deducted,
+                            multiplier=TATSU_MIGRATE_MULTIPLIER,
+                        )
+                        logger.error(
+                            "Tatsu ポイント移行が途中で中断されたため減算済み分を確定記録しました "
+                            "(guild=%s, user=%s, total_deducted=%s, ok=%s, granted=%s)",
+                            guild.id,
+                            self.user_id,
+                            total_deducted,
+                            ok_abort,
+                            granted_abort,
+                        )
+                    raise
 
                 if total_deducted <= 0:
-                    if last_error is not None:
+                    if uncertain_transport:
+                        await interaction.followup.send(
+                            "Tatsu API との通信エラーが継続したため、Tatsu 側でポイントが減算されたか確認できなかったゾ。"
+                            "重複や消失を防ぐため、Tatsu 側の残高を確認のうえ必要なら管理者へ連絡してくれよな～",
+                            ephemeral=True,
+                        )
+                    elif last_error is not None:
                         await interaction.followup.send(
                             last_error.message, ephemeral=True
                         )
@@ -2042,15 +2359,38 @@ class TatsuMigrateConfirmView(discord.ui.View):
                 )
                 self.stop()
                 if not ok:
-                    await interaction.edit_original_response(
-                        content="すでに移行済みのため処理を中断したゾ。",
-                        embed=None,
-                        view=None,
+                    is_closed = getattr(self.bot.storage, "is_closed", False)
+                    logger.error(
+                        "Tatsu ポイント減算後に移行確定記録へ失敗しました "
+                        "(guild=%s, user=%s, total_deducted=%s, storage_closed=%s)",
+                        guild.id,
+                        self.user_id,
+                        total_deducted,
+                        is_closed,
                     )
+                    err_msg = (
+                        f"Tatsu ポイント **{total_deducted:,}** pt を減算した直後にデータ保存領域が停止したため、"
+                        "タドコイン付与を記録できなかったゾ。管理者に連絡してくれよな～"
+                        if is_closed
+                        else "すでに移行済みのため処理を中断したゾ。"
+                    )
+                    try:
+                        await interaction.edit_original_response(
+                            content=err_msg,
+                            embed=None,
+                            view=None,
+                        )
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                        pass
                     return
 
                 partial_note = ""
-                if remaining > 0 and current_before > 0:
+                if uncertain_transport:
+                    partial_note = (
+                        "\n⚠️ 途中のチャンクで Tatsu API との通信エラーが継続したため、未移行分の残高状態を確認できなかったゾ。"
+                        "Tatsu 側の残高を確認のうえ必要なら管理者へ連絡してくれよな～"
+                    )
+                elif remaining > 0 and current_before > 0:
                     partial_note = (
                         f"\n⚠️ 通信エラーまたは上限により未移行残高が約 **{current_before:,}** pt 残っているゾ。"
                         "必要に応じて管理者へ連絡してくれよな～"

@@ -75,3 +75,4 @@ def main() -> None:
         except ConfigError as exc:
             logger.error("再起動時の設定読み込みに失敗しました: %s", exc)
             sys.exit(1)
+        setup_logging(config.log_level)

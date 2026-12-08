@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import aiohttp
 import discord
@@ -17,8 +18,11 @@ logger = logging.getLogger(__name__)
 class VcCameraGuardCog(commands.Cog):
     """VC のカメラオンを検知して即座に VC から切断する Cog。"""
 
+    WARNING_COOLDOWN_SECONDS = 30.0
+
     def __init__(self, bot: YajuBot) -> None:
         self.bot = bot
+        self._warn_cooldowns: dict[tuple[int, int], float] = {}
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -37,12 +41,23 @@ class VcCameraGuardCog(commands.Cog):
         if before.self_video and before.channel == after.channel:
             return
 
+        disconnected = False
+
+        async def _disconnect_if_still_video() -> None:
+            nonlocal disconnected
+            cur_voice = member.voice
+            if cur_voice is None or not cur_voice.self_video:
+                return
+            await member.move_to(
+                None, reason="VCでカメラがオンになったため自動切断"
+            )
+            disconnected = True
+
         try:
             await retry_on_ratelimit(
-                lambda: member.move_to(
-                    None, reason="VCでカメラがオンになったため自動切断"
-                ),
+                _disconnect_if_still_video,
                 context="vc_camera_guard.move_to",
+                retry_network_errors=False,
             )
         except discord.Forbidden:
             logger.warning(
@@ -55,11 +70,23 @@ class VcCameraGuardCog(commands.Cog):
             logger.warning("VC からの切断に失敗しました: %s", exc)
             return
 
+        if not disconnected:
+            return
+        now = time.monotonic()
+        key = (member.guild.id, member.id)
+        last_warn = self._warn_cooldowns.get(key)
+        if last_warn is not None and (now - last_warn) < self.WARNING_COOLDOWN_SECONDS:
+            return
+        self._warn_cooldowns[key] = now
+        if len(self._warn_cooldowns) > 500:
+            cutoff = now - self.WARNING_COOLDOWN_SECONDS
+            self._warn_cooldowns = {k: v for k, v in self._warn_cooldowns.items() if v >= cutoff}
         await safe_discord_call(
             lambda: vc.send(
                 f"{member.mention} カメラをオンにしたため、VCから切断したゾ！（カメラはオフにしてから入り直してくれよな～）"
             ),
             context="vc_camera_guard.vc_send",
+            retry_network_errors=False,
         )
 
 

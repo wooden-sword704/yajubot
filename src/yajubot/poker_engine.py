@@ -315,14 +315,14 @@ class PokerTable:
             if self.current_bet == 0
             else self.current_bet + self.min_raise_increment
         )
-        can_bet_or_raise = cp.chips > to_call and max_total >= min_raise_to
+        can_bet_or_raise = not cp.acted_this_street and cp.chips > to_call and max_total >= min_raise_to
         return LegalActions(
             can_check=can_check,
             to_call=min(to_call, cp.chips),
             min_raise_to=min(min_raise_to, max_total),
             max_raise_to=max_total,
             can_bet_or_raise=can_bet_or_raise,
-            can_all_in=cp.chips > 0,
+            can_all_in=cp.chips > 0 and (not cp.acted_this_street or cp.chips <= to_call),
         )
 
     def apply_action(
@@ -392,6 +392,8 @@ class PokerTable:
         elif action == "all_in":
             paid = cp.chips
             new_total = cp.street_bet + paid
+            if cp.acted_this_street and new_total > self.current_bet:
+                raise ValueError("このストリートではすでにアクション済みのためレイズできません")
             cp.chips = 0
             cp.street_bet = new_total
             cp.total_bet += paid

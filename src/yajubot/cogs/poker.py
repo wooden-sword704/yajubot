@@ -363,6 +363,7 @@ class PokerTableView(discord.ui.View):
         for p in self.table.players:
             refund = p.chips + (p.total_bet if in_active_hand else 0)
             if in_active_hand:
+                p.chips = refund
                 p.total_bet = 0
                 p.street_bet = 0
             if p.user_id not in self._cashed_out_ids:

@@ -10,9 +10,10 @@ import signal
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
+import aiohttp
 import discord
 
 from yajubot.bot import YajuBot
@@ -102,12 +103,18 @@ def _read_key(stop_event: threading.Event) -> str | None:
                 r2, _, _ = select.select([fd], [], [], 0.1)
                 if not r2:
                     return "ESC"
-                ch2 = os.read(fd, 1).decode("utf-8", errors="ignore")
+                raw_b2 = os.read(fd, 1)
+                if not raw_b2:
+                    return None
+                ch2 = raw_b2.decode("utf-8", errors="ignore")
                 if ch2 in ("[", "O"):
                     r3, _, _ = select.select([fd], [], [], 0.05)
                     if not r3:
                         return "ESC"
-                    ch3 = os.read(fd, 1).decode("utf-8", errors="ignore")
+                    raw_b3 = os.read(fd, 1)
+                    if not raw_b3:
+                        return None
+                    ch3 = raw_b3.decode("utf-8", errors="ignore")
                     return {
                         "A": "UP",
                         "B": "DOWN",
@@ -153,7 +160,11 @@ class DebugConsoleController:
         if loop is None or not loop.is_running():
             coro.close()
             raise RuntimeError("Bot のイベントループがまだ起動していません。")
-        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        except BaseException:
+            coro.close()
+            raise
         try:
             return fut.result(timeout=timeout)
         except TimeoutError as exc:
@@ -233,18 +244,22 @@ class DebugConsoleController:
                             msg = random.choice(BINJOU_MESSAGES)
                             try:
                                 await ch.send(msg)
-                            except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
+                            except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                                 continue
                             return f"ギルド「{guild.name}」の <#{ch.id}> に便乗イベントを発火しました。"
                 elif settings.binjou_channel_ids:
                     for ch_id in settings.binjou_channel_ids:
                         ch = self.bot.get_channel(ch_id)
-                        if ch is not None and hasattr(ch, "send"):
+                        if (
+                            ch is not None
+                            and hasattr(ch, "send")
+                            and getattr(getattr(ch, "guild", None), "id", None) == guild.id
+                        ):
                             attempted = True
                             msg = random.choice(BINJOU_MESSAGES)
                             try:
                                 await ch.send(msg)
-                            except (discord.Forbidden, discord.HTTPException, discord.RateLimited):
+                            except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                                 continue
                             return f"ギルド「{guild.name}」の <#{ch_id}> に便乗イベントを発火しました。"
             if attempted:
@@ -260,9 +275,14 @@ class DebugConsoleController:
     def _action_show_status(self) -> str:
         if getattr(self.bot.storage, "is_closed", False):
             return "ストレージは既にクローズされています。"
+
+        async def _collect_counts() -> tuple[int, int]:
+            return len(self.bot.guilds), len(self.bot.users)
+
+        guild_count, user_count = self._run_coro(_collect_counts(), timeout=5.0)
         subs = self.bot.storage.get_all_subscriptions()
         return (
-            f"ギルド数: {len(self.bot.guilds)} / キャッシュユーザー数: {len(self.bot.users)} / "
+            f"ギルド数: {guild_count} / キャッシュユーザー数: {user_count} / "
             f"有効サブスク契約数: {len(subs)}"
         )
 
@@ -297,13 +317,185 @@ class DebugConsoleController:
         self._safe_close_bot()
         return "Bot の再起動処理を開始しました..."
 
+    def _clear_loaded_cog_states(self) -> None:
+        """ロード済み Cog のインメモリ状態・予定タスクを安全にクリアする。"""
+        cogs = getattr(self.bot, "cogs", None)
+        if not isinstance(cogs, Mapping):
+            return
+
+        proxy_cog = cogs.get("ProxyCog")
+        if proxy_cog is not None:
+            for attr in (
+                "_latest_launcher_ids",
+                "_active_proxy_channels",
+                "_pending_replies",
+                "_last_launcher_repost_time",
+                "_has_pending_throttle_request",
+                "_pending_clicked_launchers",
+                "_user_cooldowns",
+            ):
+                container = getattr(proxy_cog, attr, None)
+                if isinstance(container, (dict, set)):
+                    container.clear()
+            throttle_tasks = getattr(proxy_cog, "_pending_throttle_tasks", None)
+            if isinstance(throttle_tasks, dict):
+                for task in list(throttle_tasks.values()):
+                    if isinstance(task, asyncio.Task) and not task.done():
+                        task.cancel()
+                throttle_tasks.clear()
+            bulk_tasks = getattr(proxy_cog, "_bulk_delete_tasks", None)
+            if isinstance(bulk_tasks, set):
+                for task in list(bulk_tasks):
+                    if isinstance(task, asyncio.Task) and not task.done():
+                        task.cancel()
+                bulk_tasks.clear()
+
+        bump_cog = cogs.get("BumpNotifyCog")
+        if bump_cog is not None:
+            bump_tasks = getattr(bump_cog, "_tasks", None)
+            if isinstance(bump_tasks, dict):
+                for task in list(bump_tasks.values()):
+                    if isinstance(task, asyncio.Task) and not task.done():
+                        task.cancel()
+                bump_tasks.clear()
+            processed_ids = getattr(bump_cog, "_processed_message_ids", None)
+            if processed_ids is not None and hasattr(processed_ids, "clear"):
+                processed_ids.clear()
+            cmd_ids = getattr(bump_cog, "_command_ids", None)
+            if isinstance(cmd_ids, dict):
+                cmd_ids.clear()
+
+        stage_cog = cogs.get("StageRequestCog")
+        if stage_cog is not None:
+            pending_reqs = getattr(stage_cog, "_pending_requests", None)
+            if isinstance(pending_reqs, dict):
+                for view in list(pending_reqs.values()):
+                    if view is not None and hasattr(view, "stop"):
+                        try:
+                            view.stop()
+                        except Exception:
+                            pass
+                pending_reqs.clear()
+            for attr in ("_request_timeouts", "_hand_raise_cooldowns"):
+                container = getattr(stage_cog, attr, None)
+                if isinstance(container, dict):
+                    container.clear()
+
+        tadocoin_cog = cogs.get("TadocoinCog")
+        if tadocoin_cog is not None:
+            for attr in ("_chat_cooldowns", "_slot_cooldowns"):
+                container = getattr(tadocoin_cog, attr, None)
+                if isinstance(container, dict):
+                    container.clear()
+
+        general_cog = cogs.get("GeneralCog")
+        if general_cog is not None:
+            for attr in ("_kenja_until", "_ikisugi_until"):
+                container = getattr(general_cog, attr, None)
+                if isinstance(container, dict):
+                    container.clear()
+
+        binjou_cog = cogs.get("BinjouCog")
+        if binjou_cog is not None:
+            for attr in ("_pending_queues", "_silenced_until"):
+                container = getattr(binjou_cog, attr, None)
+                if isinstance(container, dict):
+                    container.clear()
+            workers = getattr(binjou_cog, "_active_workers", None)
+            if isinstance(workers, dict):
+                for task in list(workers.values()):
+                    if isinstance(task, asyncio.Task) and not task.done():
+                        task.cancel()
+                workers.clear()
+
+        try:
+            from yajubot.cogs.poker import _ACTIVE_POKER_LOBBIES, _ACTIVE_POKER_TABLES
+            for lobby in list(_ACTIVE_POKER_LOBBIES):
+                if lobby.bot is self.bot and not lobby.is_closed:
+                    lobby.is_closed = True
+                    lobby.players.clear()
+                    lobby.stop()
+            for table_view in list(_ACTIVE_POKER_TABLES):
+                if table_view.bot is self.bot and not table_view.is_closed:
+                    table_view.is_closed = True
+                    table_view.stop()
+        except Exception:
+            pass
+
+        try:
+            from yajubot.cogs.othello import _ACTIVE_OTHELLO_BOARDS, _ACTIVE_OTHELLO_LOBBIES
+            for lobby in list(_ACTIVE_OTHELLO_LOBBIES):
+                if lobby.bot is self.bot and not lobby.is_closed:
+                    lobby.is_closed = True
+                    lobby.players.clear()
+                    lobby.stop()
+            for board in list(_ACTIVE_OTHELLO_BOARDS):
+                if board.bot is self.bot and not board.game.is_aborted:
+                    board.game.is_aborted = True
+                    board._payout_done = True
+                    board.stop()
+        except Exception:
+            pass
+
+        for flag_attr in (
+            "debug_next_omikuji_tier",
+            "debug_next_slot_outcome",
+            "debug_next_shinkei_result",
+        ):
+            if hasattr(self.bot, flag_attr):
+                setattr(self.bot, flag_attr, None)
+
+        if proxy_cog is not None:
+            app_emojis = getattr(proxy_cog, "_app_emojis_cache", None)
+            if isinstance(app_emojis, dict):
+                app_emojis.clear()
+        try:
+            from yajubot.cogs.tadocoin import _SLOT_SYMBOLS_CACHE
+            _SLOT_SYMBOLS_CACHE.clear()
+        except Exception:
+            pass
+        cancelled_tasks: list[asyncio.Task] = []
+        try:
+            from yajubot.cogs.admin import _ADMIN_BACKGROUND_TASKS
+            for task in list(_ADMIN_BACKGROUND_TASKS):
+                if isinstance(task, asyncio.Task) and not task.done():
+                    task.cancel()
+                    cancelled_tasks.append(task)
+            _ADMIN_BACKGROUND_TASKS.clear()
+        except Exception:
+            pass
+        try:
+            from yajubot import _clear_module_webhook_caches
+            _clear_module_webhook_caches()
+        except Exception:
+            pass
+        return cancelled_tasks
+
     def _action_reset_all_data(self) -> str:
         if self.bot.is_closed() or getattr(self.bot.storage, "is_closed", False):
             return "Bot またはストレージが既にクローズされているため実行できません。"
-        self.bot.storage.reset_all_data()
-        self.menu_stack = ["root"]
-        self.cursor_stack = [0]
-        return "💥 全データを完全に初期化しました（DB・設定・タドコイン・ログ等）。"
+        if not self._billing_lock.acquire(blocking=False):
+            return "サブスク引き落とし処理が実行中のため、完了を待ってから再実行してください。"
+        try:
+            loop = getattr(self.bot, "loop", None)
+            if loop is not None and loop.is_running():
+                if threading.get_ident() == getattr(loop, "_thread_id", None):
+                    self._clear_loaded_cog_states()
+                else:
+                    async def _clear_on_loop() -> None:
+                        tasks = self._clear_loaded_cog_states()
+                        if tasks:
+                            await asyncio.gather(*tasks, return_exceptions=True)
+
+                    self._run_coro(_clear_on_loop(), timeout=5.0)
+            else:
+                self._clear_loaded_cog_states()
+            self.bot.storage.reset_all_data()
+            self.menu_stack = ["root"]
+            self.cursor_stack = [0]
+            return "💥 全データを完全に初期化しました（DB・設定・タドコイン・ログ等）。"
+        finally:
+            self._billing_lock.release()
 
     def _action_cancel_reset(self) -> str:
         self.menu_stack = ["root"]
@@ -588,21 +780,24 @@ def start_debug_console_thread(bot: YajuBot) -> tuple[threading.Thread, threadin
     controller = DebugConsoleController(bot)
 
     def _worker() -> None:
-        # Bot の起動ログが少し落ち着いてから初回描画
-        time.sleep(1.0)
-        while not stop_event.is_set() and not controller.should_exit:
-            output = "\x1b[2J\x1b[H" + controller.render() + "\n"
-            with STDOUT_LOCK:
-                sys.stdout.write(output)
-                sys.stdout.flush()
-            key = _read_key(stop_event)
-            if key is None:
-                break
-            if key == "CTRL_C":
-                controller._action_shutdown()
-                break
-            if key:
-                controller.handle_key(key)
+        try:
+            # Bot の起動ログが少し落ち着いてから初回描画
+            time.sleep(1.0)
+            while not stop_event.is_set() and not controller.should_exit:
+                output = "\x1b[2J\x1b[H" + controller.render() + "\n"
+                with STDOUT_LOCK:
+                    sys.stdout.write(output)
+                    sys.stdout.flush()
+                key = _read_key(stop_event)
+                if key is None:
+                    break
+                if key == "CTRL_C":
+                    controller._action_shutdown()
+                    break
+                if key:
+                    controller.handle_key(key)
+        except Exception as exc:
+            logger.warning("デバッグコンソールスレッドが終了しました: %s", exc)
 
     thread = threading.Thread(
         target=_worker, name="yajubot-debug-console", daemon=True

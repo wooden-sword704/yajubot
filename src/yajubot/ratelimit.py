@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 from collections.abc import Awaitable, Callable
 from typing import TypeVar
 
@@ -33,7 +34,13 @@ def extract_retry_after(error: BaseException) -> float | None:
     """レート制限例外から待機秒数（retry_after）を抽出する。"""
     if isinstance(error, (discord.RateLimited, app_commands.CommandOnCooldown)):
         val = getattr(error, "retry_after", None)
-        return float(val) if val is not None else None
+        if val is not None:
+            try:
+                fval = float(val)
+                return fval if math.isfinite(fval) else None
+            except (ValueError, TypeError):
+                return None
+        return None
     if isinstance(error, discord.HTTPException) and getattr(error, "status", None) == 429:
         response = getattr(error, "response", None)
         headers = getattr(response, "headers", None) if response is not None else None
@@ -41,8 +48,9 @@ def extract_retry_after(error: BaseException) -> float | None:
             raw = headers.get("Retry-After") or headers.get("X-RateLimit-Reset-After")
             if raw is not None:
                 try:
-                    return float(raw)
-                except ValueError:
+                    fval = float(raw)
+                    return fval if math.isfinite(fval) else None
+                except (ValueError, TypeError):
                     pass
     return None
 
@@ -54,7 +62,7 @@ def format_ratelimit_message(
     """レート制限時のユーザー向け通知メッセージを生成する。"""
     if retry_after is None and error is not None:
         retry_after = extract_retry_after(error)
-    if retry_after is not None and retry_after > 0:
+    if retry_after is not None and math.isfinite(retry_after) and retry_after > 0:
         return f"レート制限冷えてるか～？あと {retry_after:.1f} 秒待ってからやり直してくれよな～頼むよ～"
     return "レート制限冷えてるか～？ちょっと待ってからやり直してくれよな～頼むよ～"
 
@@ -63,13 +71,17 @@ def _is_retryable_discord_error(
     error: BaseException,
     *,
     retry_network_errors: bool = True,
+    max_wait: float = MAX_WAITABLE_RETRY_AFTER,
 ) -> tuple[bool, float]:
     """リトライ可能なレート制限・5xx一時エラーか判定し、(可否, 待機秒数) を返す。"""
+    if not math.isfinite(max_wait) or max_wait <= 0:
+        return False, 0.0
     if is_ratelimited_error(error):
         ra = extract_retry_after(error)
-        if ra is not None and ra > MAX_WAITABLE_RETRY_AFTER:
+        effective_max = min(MAX_WAITABLE_RETRY_AFTER, max_wait)
+        if ra is not None and ra > effective_max:
             return False, ra
-        delay = min(max(float(ra if ra is not None else 1.0), 0.25), MAX_WAITABLE_RETRY_AFTER)
+        delay = min(max(float(ra if ra is not None else 1.0), 0.25), effective_max)
         return True, delay
     if not retry_network_errors:
         return False, 0.0
@@ -102,7 +114,9 @@ async def retry_on_ratelimit(
             TimeoutError,
         ) as exc:
             retryable, delay = _is_retryable_discord_error(
-                exc, retry_network_errors=retry_network_errors
+                exc,
+                retry_network_errors=retry_network_errors,
+                max_wait=max_wait,
             )
             if not retryable or attempt >= attempts:
                 raise
@@ -126,6 +140,7 @@ async def safe_discord_call(
     max_wait: float = DEFAULT_MAX_RETRY_WAIT,
     default: T | None = None,
     context: str = "",
+    retry_network_errors: bool = True,
 ) -> T | None:
     """`retry_on_ratelimit` 付きで実行し、回復不能な Discord/通信エラーを安全に吸収する。"""
     try:
@@ -134,6 +149,7 @@ async def safe_discord_call(
             max_attempts=max_attempts,
             max_wait=max_wait,
             context=context,
+            retry_network_errors=retry_network_errors,
         )
     except (
         discord.NotFound,
