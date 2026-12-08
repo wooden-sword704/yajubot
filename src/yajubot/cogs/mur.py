@@ -260,6 +260,33 @@ class MurCog(commands.Cog):
         interaction: discord.Interaction,
         topic: str,
     ) -> None:
+        if (
+            interaction.channel is not None
+            and isinstance(interaction.user, discord.Member)
+            and hasattr(interaction.channel, "permissions_for")
+        ):
+            perms = interaction.channel.permissions_for(interaction.user)
+            if isinstance(perms, discord.Permissions):
+                is_locked_thread = (
+                    isinstance(interaction.channel, discord.Thread)
+                    and getattr(interaction.channel, "locked", False)
+                    and not perms.manage_threads
+                )
+                can_send = (
+                    perms.view_channel
+                    and not is_locked_thread
+                    and (
+                        perms.send_messages_in_threads
+                        if isinstance(interaction.channel, discord.Thread)
+                        else perms.send_messages
+                    )
+                )
+                if not can_send:
+                    await interaction.response.send_message(
+                        "このチャンネルでメッセージを送信する権限がないゾ。",
+                        ephemeral=True,
+                    )
+                    return
         cleaned = strip_invisible_meta(topic).strip()
         if not cleaned:
             await interaction.response.send_message(
@@ -319,7 +346,7 @@ class MurCog(commands.Cog):
                     )
                 try:
                     await interaction.delete_original_response()
-                except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError):
+                except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                     pass
                 return
             except (

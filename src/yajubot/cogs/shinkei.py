@@ -370,7 +370,12 @@ class ShinkeiBoardView(discord.ui.View):
         return True
 
     def stop(self) -> None:
-        if self._deadline_task is not None and not self._deadline_task.done():
+        current = asyncio.current_task()
+        if (
+            self._deadline_task is not None
+            and not self._deadline_task.done()
+            and self._deadline_task is not current
+        ):
             self._deadline_task.cancel()
         super().stop()
 
@@ -410,6 +415,7 @@ class ShinkeiBoardView(discord.ui.View):
                     discord.RateLimited,
                     discord.HTTPException,
                     aiohttp.ClientError,
+                    TimeoutError,
                 ):
                     pass
             if self._board_message is not None:
@@ -750,6 +756,9 @@ class ShinkeiBoardView(discord.ui.View):
                             self.game.first_pick = None
                             self.game.second_pick = None
                             self.game.is_busy = False
+                            if self.game.is_multiplayer and self.game.turn_epoch == expected_epoch:
+                                self.game.advance_turn()
+                            self._render_seq += 1
                             self._rebuild_buttons()
                         busy_cleared = True
                     return
@@ -816,6 +825,13 @@ class ShinkeiBoardView(discord.ui.View):
                             self.game.first_pick = None
                             self.game.second_pick = None
                             self.game.is_busy = False
+                            if (
+                                not self.game.is_aborted
+                                and not self.game.is_finished
+                                and self.game.is_multiplayer
+                                and self.game.turn_epoch == expected_epoch
+                            ):
+                                self.game.advance_turn()
                             self._rebuild_buttons()
                             self._render_seq += 1
                             recover_seq = self._render_seq
@@ -935,9 +951,19 @@ class ShinkeiLobbyLeaveConfirmView(discord.ui.View):
     async def confirm_leave(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user,
+            getattr(interaction.client, "storage", None),
+            interaction.guild_id,
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             return
 
         lv = self.lobby_view
@@ -1093,7 +1119,7 @@ class ShinkeiLobbyView(discord.ui.View):
                 button.disabled = True
             try:
                 await interaction.response.edit_message(embed=self.build_embed(), view=self)
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 if interaction.user.id in self.players:
                     self.players.remove(interaction.user.id)
                 button.disabled = len(self.players) >= MAX_MULTIPLAYER_PLAYERS
@@ -1126,14 +1152,15 @@ class ShinkeiLobbyView(discord.ui.View):
                 board_message=interaction.message,
                 bot=interaction.client if isinstance(interaction.client, YajuBot) else None,
             )
-            self.is_closed = True
-            self.stop()
             try:
                 await interaction.response.edit_message(
                     content=None, embed=board.build_embed(), view=board
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 board.stop()
+            else:
+                self.is_closed = True
+                self.stop()
 
     @discord.ui.button(label="退出 / 閉廷", emoji="🚪", style=discord.ButtonStyle.danger)
     async def leave_button(
@@ -1218,7 +1245,7 @@ class ShinkeiModeSelectView(discord.ui.View):
             await interaction.response.edit_message(
                 content=None, embed=board.build_embed(), view=board
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             board.stop()
 
     @discord.ui.button(

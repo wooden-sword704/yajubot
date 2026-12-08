@@ -7,6 +7,7 @@ import json
 import logging
 import random
 import re
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Protocol
 
@@ -43,6 +44,7 @@ MYMEMORY_MAX_QUERY_CHARS: int = 500
 MAX_RESPONSE_BYTES: int = 512 * 1024  # 512 KiB 上限
 
 _KAKASI = pykakasi.kakasi()
+_KAKASI_LOCK = threading.Lock()
 _PUNCTUATION_RE = re.compile(
     r"[、。，．,.!！?？…・「」『』（）()［］\[\]【】｛｝{}〈〉《》〜~]+"
 )
@@ -50,7 +52,8 @@ _PUNCTUATION_RE = re.compile(
 
 def preprocess_for_gabagaba(text: str) -> str:
     """日本語テキストをローカルでひらがな化し、句読点を削除して誤訳を誘発する。"""
-    converted = "".join(item["hira"] for item in _KAKASI.convert(text))
+    with _KAKASI_LOCK:
+        converted = "".join(item["hira"] for item in _KAKASI.convert(text))
     stripped = _PUNCTUATION_RE.sub("", converted)
     normalized = re.sub(r"\s+", " ", stripped).strip()
     return normalized or text.strip()
@@ -89,11 +92,16 @@ async def _read_json_limited(
 
     content = getattr(resp, "content", None)
     if isinstance(content, aiohttp.StreamReader):
-        raw = await content.read(max_bytes + 1)
-        if len(raw) > max_bytes:
-            raise TranslationError(f"{label} の応答サイズが上限を超えました。")
+        buf = bytearray()
+        while True:
+            chunk = await content.readany()
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > max_bytes:
+                raise TranslationError(f"{label} の応答サイズが上限を超えました。")
         try:
-            return json.loads(raw.decode("utf-8"))
+            return json.loads(bytes(buf).decode("utf-8"))
         except (UnicodeDecodeError, ValueError) as exc:
             raise ValueError(f"JSON 変換失敗: {exc}") from exc
 
@@ -149,6 +157,9 @@ class MyMemoryTranslator:
             raise TranslationError("MyMemory API がタイムアウトしました。") from exc
         except ValueError as exc:
             raise TranslationError(f"MyMemory API 応答の JSON 解析に失敗しました: {exc}") from exc
+
+        if not isinstance(payload, dict):
+            raise TranslationError("MyMemory API の応答形式が不正です。")
 
         if payload.get("quotaFinished"):
             raise TranslationError("MyMemory API の無料枠上限に達しました。")

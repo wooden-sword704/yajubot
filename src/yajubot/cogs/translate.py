@@ -47,6 +47,7 @@ class TranslateCog(commands.Cog):
     ) -> None:
         self.bot = bot
         self._session: aiohttp.ClientSession | None = None
+        self._unloaded: bool = False
         self._webhook_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
@@ -63,6 +64,8 @@ class TranslateCog(commands.Cog):
         )
 
     def _get_session(self) -> aiohttp.ClientSession:
+        if self._unloaded:
+            raise TranslationError("翻訳機能は現在停止中です。")
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
         return self._session
@@ -78,6 +81,7 @@ class TranslateCog(commands.Cog):
         self.bot.tree.add_command(self._context_menu)
 
     async def cog_unload(self) -> None:
+        self._unloaded = True
         self.bot.tree.remove_command(
             self._context_menu.name, type=self._context_menu.type
         )
@@ -126,6 +130,33 @@ class TranslateCog(commands.Cog):
         *,
         source_message: discord.Message | None = None,
     ) -> None:
+        if (
+            interaction.channel is not None
+            and isinstance(interaction.user, discord.Member)
+            and hasattr(interaction.channel, "permissions_for")
+        ):
+            perms = interaction.channel.permissions_for(interaction.user)
+            if isinstance(perms, discord.Permissions):
+                is_locked_thread = (
+                    isinstance(interaction.channel, discord.Thread)
+                    and getattr(interaction.channel, "locked", False)
+                    and not perms.manage_threads
+                )
+                can_send = (
+                    perms.view_channel
+                    and not is_locked_thread
+                    and (
+                        perms.send_messages_in_threads
+                        if isinstance(interaction.channel, discord.Thread)
+                        else perms.send_messages
+                    )
+                )
+                if not can_send:
+                    await interaction.response.send_message(
+                        "このチャンネルでメッセージを送信する権限がないゾ。",
+                        ephemeral=True,
+                    )
+                    return
         cleaned = strip_invisible_meta(strip_reply_header(raw_text)).strip()
         if not cleaned:
             await interaction.response.send_message(
@@ -210,7 +241,7 @@ class TranslateCog(commands.Cog):
                         )
                 try:
                     await interaction.delete_original_response()
-                except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError):
+                except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                     pass
                 return
             except (

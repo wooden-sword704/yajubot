@@ -65,6 +65,7 @@ def load_config(
     environ: Mapping[str, str] | None = None,
     *,
     env_file: Path | str | None = ".env",
+    override: bool = False,
 ) -> BotConfig:
     """環境変数（および `.env` ファイル）を読み込み、検証済み `BotConfig` を返す。
 
@@ -77,7 +78,7 @@ def load_config(
     """
     if environ is None:
         if env_file is not None:
-            load_dotenv(dotenv_path=env_file, override=False)
+            load_dotenv(dotenv_path=env_file, override=override)
         source: Mapping[str, str] = os.environ
     else:
         source = environ

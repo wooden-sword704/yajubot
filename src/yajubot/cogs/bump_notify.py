@@ -10,6 +10,7 @@ from collections import deque
 from datetime import datetime, timezone
 from typing import Literal
 
+import aiohttp
 import discord
 from discord.ext import commands
 
@@ -342,12 +343,35 @@ class BumpNotifyCog(commands.Cog):
                 )
             )
 
-            await self._send_notification(effective_reminder)
-            self.bot.storage.delete_bump_reminder(
-                reminder.guild_id,
-                reminder.command_type,
-                expected_notify_at=reminder.notify_at,
-            )
+            sent_ok = await self._send_notification(effective_reminder)
+            if sent_ok:
+                self.bot.storage.delete_bump_reminder(
+                    reminder.guild_id,
+                    reminder.command_type,
+                    expected_notify_at=reminder.notify_at,
+                )
+            else:
+                latest_after = self.bot.storage.get_bump_reminder(
+                    reminder.guild_id, reminder.command_type
+                )
+                if (
+                    latest_after is not None
+                    and latest_after.notify_at == reminder.notify_at
+                ):
+                    logger.warning(
+                        "Bump/Up リマインダー通知の送信に失敗したため60秒後に再試行します (guild=%s, type=%s)",
+                        reminder.guild_id,
+                        reminder.command_type,
+                    )
+                    retry_reminder = self.bot.storage.upsert_bump_reminder(
+                        reminder.guild_id,
+                        reminder.command_type,
+                        effective_reminder.channel_id,
+                        effective_reminder.user_id,
+                        time.time() + 60.0,
+                        created_at=effective_reminder.created_at,
+                    )
+                    self._schedule_task(retry_reminder)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -360,18 +384,18 @@ class BumpNotifyCog(commands.Cog):
             if self._tasks.get(key) is asyncio.current_task():
                 self._tasks.pop(key, None)
 
-    async def _send_notification(self, reminder: BumpReminderRecord) -> None:
+    async def _send_notification(self, reminder: BumpReminderRecord) -> bool:
         channel = self.bot.get_channel(reminder.channel_id)
         if channel is None:
-            channel = await safe_discord_call(
-                lambda: self.bot.fetch_channel(reminder.channel_id),
-                context="bump_notify.fetch_channel",
-            )
-            if channel is None:
-                return
+            try:
+                channel = await self.bot.fetch_channel(reminder.channel_id)
+            except (discord.NotFound, discord.Forbidden):
+                return True
+            except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                return False
 
         if not hasattr(channel, "send"):
-            return
+            return True
 
         settings = self.bot.storage.get_bump_notify_settings(reminder.guild_id)
         label = _COMMAND_LABELS.get(
@@ -421,6 +445,8 @@ class BumpNotifyCog(commands.Cog):
                 reminder.command_type,
                 time.time(),
             )
+            return True
+        return False
 
     async def _handle_bot_message(self, message: discord.Message) -> None:
         if message.guild is None:

@@ -138,6 +138,7 @@ class DebugConsoleController:
         self.cursor_stack: list[int] = [0]
         self.last_status: str = "待機中（矢印キーで選択、Enterで実行、Escで戻る）"
         self.should_exit: bool = False
+        self._billing_lock = threading.Lock()
 
     @property
     def current_menu_id(self) -> str:
@@ -147,26 +148,56 @@ class DebugConsoleController:
     def current_cursor(self) -> int:
         return self.cursor_stack[-1]
 
-    def _run_coro(self, coro, *, timeout: float = 15.0):
+    def _run_coro(self, coro, *, timeout: float = 15.0, cancel_on_timeout: bool = True):
         loop = getattr(self.bot, "loop", None)
         if loop is None or not loop.is_running():
             coro.close()
             raise RuntimeError("Bot のイベントループがまだ起動していません。")
         fut = asyncio.run_coroutine_threadsafe(coro, loop)
-        return fut.result(timeout=timeout)
+        try:
+            return fut.result(timeout=timeout)
+        except TimeoutError as exc:
+            if cancel_on_timeout:
+                fut.cancel()
+            raise TimeoutError(f"処理が {timeout:.0f} 秒以内に完了しませんでした。") from exc
+
+    def _run_billing_locked(self, *, force: bool, timeout: float = 60.0) -> tuple[int, int, int]:
+        if not self._billing_lock.acquire(blocking=False):
+            raise RuntimeError("すでに引き落とし処理を実行中です。完了を待ってから再実行してください。")
+        loop = getattr(self.bot, "loop", None)
+        if loop is None or not loop.is_running():
+            self._billing_lock.release()
+            raise RuntimeError("Bot のイベントループがまだ起動していません。")
+        coro = process_sub_role_billing(self.bot, force=force)
+        try:
+            fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        except BaseException:
+            coro.close()
+            self._billing_lock.release()
+            raise
+        fut.add_done_callback(lambda _f: self._billing_lock.release())
+        try:
+            return fut.result(timeout=timeout)
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"処理が {timeout:.0f} 秒以内に完了しませんでした（二重課金防止のため完了まで再実行はロックされます）。"
+            ) from exc
 
     def _action_force_billing(self) -> str:
-        renewed, revoked, skipped = self._run_coro(
-            process_sub_role_billing(self.bot, force=True)
-        )
+        renewed, revoked, skipped = self._run_billing_locked(force=True, timeout=60.0)
+        self.menu_stack = ["root"]
+        self.cursor_stack = [0]
         return (
             f"強制引き落とし完了: 更新 {renewed}件 / 残高不足等で剥奪・中止 {revoked}件 / スキップ {skipped}件"
         )
 
+    def _action_cancel_force_billing(self) -> str:
+        self.menu_stack = ["root"]
+        self.cursor_stack = [0]
+        return "サブスクロール強制引き落としをキャンセルしました。"
+
     def _action_due_billing(self) -> str:
-        renewed, revoked, skipped = self._run_coro(
-            process_sub_role_billing(self.bot, force=False)
-        )
+        renewed, revoked, skipped = self._run_billing_locked(force=False, timeout=60.0)
         return (
             f"期限到来分チェック完了: 更新 {renewed}件 / 剥奪・中止 {revoked}件 / スキップ {skipped}件"
         )
@@ -284,8 +315,8 @@ class DebugConsoleController:
         if menu_id == "root":
             return [
                 MenuItem(
-                    "💳 サブスクロール強制引き落とし実行",
-                    action=self._action_force_billing,
+                    "📊 Bot ステータス表示",
+                    action=self._action_show_status,
                 ),
                 MenuItem(
                     "🎴 次回おみくじ（ガチャ）ティア指定",
@@ -298,6 +329,10 @@ class DebugConsoleController:
                 MenuItem(
                     "⚡ 強制イベント発火・管理操作",
                     submenu_id="events",
+                ),
+                MenuItem(
+                    "💳 サブスクロール強制引き落とし実行（要確認）",
+                    submenu_id="force_billing_confirm",
                 ),
                 MenuItem(
                     "💥 全データリセット（危険）",
@@ -318,6 +353,18 @@ class DebugConsoleController:
                 MenuItem(
                     "🛑 Bot を安全に終了",
                     action=self._action_shutdown,
+                ),
+            ]
+
+        if menu_id == "force_billing_confirm":
+            return [
+                MenuItem(
+                    "いいえ（キャンセルしてメインへ戻る）",
+                    action=self._action_cancel_force_billing,
+                ),
+                MenuItem(
+                    "はい（全サーバーのサブスクロールを即時強制引き落とし）",
+                    action=self._action_force_billing,
                 ),
             ]
 
@@ -485,7 +532,8 @@ class DebugConsoleController:
                 try:
                     self.last_status = item.action()
                 except Exception as exc:
-                    self.last_status = f"エラー: {exc}"
+                    detail = str(exc) or type(exc).__name__
+                    self.last_status = f"エラー: {detail}"
 
     def render(self) -> str:
         menu_titles = {
@@ -494,6 +542,7 @@ class DebugConsoleController:
             "slot": "次回スロット出目指定",
             "shinkei": "次回神経衰弱の結果すり替え指定",
             "events": "強制イベント発火・管理操作",
+            "force_billing_confirm": "⚠️ サブスクロール強制引き落とし 確認",
             "reset_confirm_1": "⚠️ 全データリセット 確認 1/3",
             "reset_confirm_2": "⚠️ 全データリセット 確認 2/3",
             "reset_confirm_3": "💥 全データリセット 最終確認 3/3",

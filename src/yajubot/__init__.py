@@ -7,10 +7,21 @@ import sys
 
 import discord
 
-from yajubot.bot import YajuBot
 from yajubot.config import ConfigError, load_config
-from yajubot.debug_console import start_debug_console_thread
 from yajubot.logging_setup import STDOUT_LOCK, setup_logging
+
+
+def _clear_module_webhook_caches() -> None:
+    """インプロセス再起動時に旧セッションの Webhook キャッシュを破棄する。"""
+    for mod_name, attr_name in (
+        ("yajubot.cogs.proxy", "_PROXY_WEBHOOK_CACHE"),
+        ("yajubot.cogs.binjou", "_BINJOU_WEBHOOK_CACHE"),
+        ("yajubot.cogs.mur", "_MUR_WEBHOOK_CACHE"),
+    ):
+        mod = sys.modules.get(mod_name)
+        cache = getattr(mod, attr_name, None) if mod is not None else None
+        if isinstance(cache, dict):
+            cache.clear()
 
 
 def main() -> None:
@@ -20,6 +31,9 @@ def main() -> None:
     except ConfigError as exc:
         print(f"設定エラー: {exc}", file=sys.stderr)
         sys.exit(1)
+
+    from yajubot.bot import YajuBot
+    from yajubot.debug_console import start_debug_console_thread
 
     setup_logging(config.log_level)
     logger = logging.getLogger(__name__)
@@ -55,8 +69,9 @@ def main() -> None:
         logger.info("デバッグコンソールからの指示により Bot を再起動します...")
         with STDOUT_LOCK:
             print("\n🔄 Bot を再起動しています...", flush=True)
+        _clear_module_webhook_caches()
         try:
-            config = load_config()
+            config = load_config(override=True)
         except ConfigError as exc:
             logger.error("再起動時の設定読み込みに失敗しました: %s", exc)
             sys.exit(1)

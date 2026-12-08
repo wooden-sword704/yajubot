@@ -163,16 +163,26 @@ class GeneralCog(commands.Cog):
         # CT が短いほど少なく(10分→100)、長いほど多く(240分→500)
         reward = round(100 + (kenja_minutes - 10) * 400 / (240 - 10))
         if guild_id is not None:
-            self.bot.storage.add_tadocoin(guild_id, interaction.user.id, reward)
-            set_cd = getattr(self.bot.storage, "set_user_cooldown", None)
-            if callable(set_cd):
-                set_cd(
+            kenja_atomic = getattr(self.bot.storage, "try_enter_kenja_atomic", None)
+            if callable(kenja_atomic):
+                kenja_atomic(
                     guild_id,
                     interaction.user.id,
                     action_key,
+                    reward,
                     now_wall + kenja_minutes * 60.0,
-                    last_reward=reward,
                 )
+            else:
+                self.bot.storage.add_tadocoin(guild_id, interaction.user.id, reward)
+                set_cd = getattr(self.bot.storage, "set_user_cooldown", None)
+                if callable(set_cd):
+                    set_cd(
+                        guild_id,
+                        interaction.user.id,
+                        action_key,
+                        now_wall + kenja_minutes * 60.0,
+                        last_reward=reward,
+                    )
         else:
             reward = 0
 

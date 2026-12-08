@@ -16,7 +16,7 @@ logger = logging.getLogger(__name__)
 T = TypeVar("T")
 
 DEFAULT_MAX_ATTEMPTS: int = 3
-DEFAULT_MAX_RETRY_WAIT: float = 10.0
+DEFAULT_MAX_RETRY_WAIT: float = 15.0
 MAX_WAITABLE_RETRY_AFTER: float = 15.0
 
 
@@ -69,7 +69,7 @@ def _is_retryable_discord_error(
         ra = extract_retry_after(error)
         if ra is not None and ra > MAX_WAITABLE_RETRY_AFTER:
             return False, ra
-        delay = min(max(float(ra if ra is not None else 1.0), 0.25), DEFAULT_MAX_RETRY_WAIT)
+        delay = min(max(float(ra if ra is not None else 1.0), 0.25), MAX_WAITABLE_RETRY_AFTER)
         return True, delay
     if not retry_network_errors:
         return False, 0.0

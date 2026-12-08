@@ -46,7 +46,7 @@ async def _send_ephemeral_error(
             await interaction.followup.send(message, ephemeral=True)
         else:
             await interaction.response.send_message(message, ephemeral=True)
-    except (discord.HTTPException, discord.RateLimited):
+    except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
         logger.debug("エラー応答の送信に失敗しました（応答期限切れ等）。")
 
 
@@ -59,10 +59,11 @@ class YajuCommandTree(app_commands.CommandTree):
             if not is_user_allowed_in_guild(
                 interaction.user, storage, interaction.guild_id
             ):
-                await _send_ephemeral_error(
-                    interaction,
-                    "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
-                )
+                if interaction.type != discord.InteractionType.autocomplete:
+                    await _send_ephemeral_error(
+                        interaction,
+                        "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                    )
                 return False
         return True
 

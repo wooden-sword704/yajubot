@@ -29,6 +29,7 @@ from yajubot.storage import (
     OWNER_USER_ID,
     ProxyMessageRecord,
     ProxyStorage,
+    get_owner_user_id,
     is_user_allowed_in_guild,
 )
 
@@ -116,6 +117,16 @@ BLOCKED_MEDIA_EXTENSIONS = (
     ".html",
     ".htm",
     ".svg",
+    ".lnk",
+    ".iso",
+    ".img",
+    ".docm",
+    ".xlsm",
+    ".pptm",
+    ".wsf",
+    ".vbe",
+    ".jse",
+    ".reg",
 )
 
 # 既存のカスタム絵文字 (<:name:id> や <a:name:id>) またはショートコード (:name:) をマッチング
@@ -167,7 +178,7 @@ def expand_custom_emojis(content: str, emoji_map: dict[str, str]) -> str:
 # 返信1行目のヘッダーパターン（削除検知および編集時のヘッダー保持用）
 REPLY_HEADER_PATTERN = re.compile(
     r"(?P<emojis>(?:<:reply1:1574689082640961567>|:reply1:)(?:<:reply2:1574689100873732237>|:reply2:))"
-    r"(?P<summary>(?:@|<@!?\d+>).*?\s*:\s*\[(?:\\.|[^\]])*?\])"
+    r"(?P<summary>(?:@|<@!?\d+>).*?\s*:\s*\[(?:\\.|[^\]\\])*?\])"
     r"(?P<link>\((?P<url>https://discord\.com/channels/\d+/\d+/(?P<msg_id>\d+))\))?"
 )
 DELETED_REPLY_HEADER_PATTERN = re.compile(
@@ -197,7 +208,7 @@ def extract_reply_header(text: str) -> str | None:
     if not text:
         return None
     lines = text.split("\n")
-    if len(lines) > 1 and is_reply_header_line(lines[0]):
+    if lines and is_reply_header_line(lines[0]):
         return lines[0]
     return None
 
@@ -291,7 +302,7 @@ def can_manage_bot(
     2. サーバーの管理者権限（Administrator）保持者は許可
     3. /admin で管理ロールが設定されている場合、そのロール保持者を許可
     """
-    if getattr(user, "id", None) == OWNER_USER_ID:
+    if getattr(user, "id", None) == get_owner_user_id():
         return True
     perms = getattr(user, "guild_permissions", None)
     if isinstance(perms, discord.Permissions) and perms.administrator:
@@ -365,7 +376,10 @@ def extract_proxy_author_id(
             return decoded_id
 
     # 3. 旧仕様のコンポーネント (proxy:delete:<author_id>) からのフォールバック
-    if hasattr(message, "components"):
+    if hasattr(message, "components") and (
+        allowed_webhook_ids is None
+        or (webhook_id is not None and webhook_id in allowed_webhook_ids)
+    ):
         for row in getattr(message, "components", []):
             for child in getattr(row, "children", []):
                 custom_id = getattr(child, "custom_id", None)
@@ -388,9 +402,13 @@ def ensure_channel_send_permission(
     perms = channel.permissions_for(user)
     if not isinstance(perms, discord.Permissions):
         return
+    if not perms.view_channel:
+        raise ProxyError("このチャンネルを閲覧・送信する権限がないゾ。")
     if isinstance(channel, discord.Thread):
         if not perms.send_messages_in_threads:
             raise ProxyError("このスレッドでメッセージを送信する権限がないゾ。")
+        if getattr(channel, "locked", False) and not perms.manage_threads:
+            raise ProxyError("このスレッドはロックされているため送信できないゾ。")
     elif not perms.send_messages:
         raise ProxyError("このチャンネルでメッセージを送信する権限がないゾ。")
     if require_attach_files and not perms.attach_files:
@@ -413,8 +431,14 @@ def format_reply_header(
     """
     author = target_message.author
 
-    # Webhookメッセージへの返信の場合、DBまたは不可視メタデータから実際の送信者ユーザーIDを取得
-    proxy_author_id = extract_proxy_author_id(target_message, storage=storage)
+    # Webhookメッセージへの返信の場合、DBまたは自Botのキャッシュ済みWebhookに限定して送信者ユーザーIDを取得
+    ch = getattr(target_message, "channel", None)
+    parent_ch_id = getattr(ch, "parent_id", None) or getattr(ch, "id", None)
+    cached_wh = _PROXY_WEBHOOK_CACHE.get(parent_ch_id) if parent_ch_id is not None else None
+    known_wh_ids = {cached_wh.id} if cached_wh is not None else set()
+    proxy_author_id = extract_proxy_author_id(
+        target_message, storage=storage, allowed_webhook_ids=known_wh_ids
+    )
     if proxy_author_id is not None:
         author_mention = f"<@{proxy_author_id}>"
     else:
@@ -703,6 +727,16 @@ class ConfirmDeleteView(discord.ui.View):
     async def confirm_button(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user,
+            getattr(interaction.client, "storage", None),
+            interaction.guild_id,
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         if interaction.user.id != self.author_id:
             await interaction.response.send_message(
                 "あっおい待てい（江戸っ子）、本人以外は削除できないゾ", ephemeral=True
@@ -741,6 +775,7 @@ class ConfirmDeleteView(discord.ui.View):
                 content="メッセージはすでに削除されてるゾ。", view=None
             )
         except (
+            ProxyError,
             discord.Forbidden,
             discord.HTTPException,
             discord.RateLimited,
@@ -912,7 +947,9 @@ class ProxyMessageModal(discord.ui.Modal):
                 if pending_key and pending_data is not None and pending_key not in self.cog._pending_replies:
                     self.cog.set_pending_reply(pending_key, pending_data)
                 await interaction.followup.send(format_ratelimit_message(exc), ephemeral=True)
-            elif isinstance(exc, discord.HTTPException):
+            elif isinstance(exc, (discord.HTTPException, aiohttp.ClientError, TimeoutError)):
+                if pending_key and pending_data is not None and pending_key not in self.cog._pending_replies:
+                    self.cog.set_pending_reply(pending_key, pending_data)
                 logger.warning("エラー！滅！！！！: %s", exc)
                 await interaction.followup.send(
                     "送信ダメみたいですね（失敗）ちょっと待ってから送りなおしてくれよな～頼むよ～",
@@ -1398,10 +1435,17 @@ class ProxyCog(commands.Cog):
                         break
             except asyncio.CancelledError:
                 pass
-            except (discord.Forbidden, discord.HTTPException) as exc:
+            except (
+                discord.Forbidden,
+                discord.HTTPException,
+                discord.RateLimited,
+                aiohttp.ClientError,
+                TimeoutError,
+            ) as exc:
                 logger.debug("待機ボタン再送信に失敗しました (channel=%s): %s", channel_id, exc)
             finally:
-                self._pending_throttle_tasks.pop(channel_id, None)
+                if self._pending_throttle_tasks.get(channel_id) is asyncio.current_task():
+                    self._pending_throttle_tasks.pop(channel_id, None)
 
         task = asyncio.create_task(_worker())
         self._pending_throttle_tasks[channel_id] = task
@@ -1472,40 +1516,41 @@ class ProxyCog(commands.Cog):
             except Exception:
                 continue
 
-            for proxy_msg_id in msg_ids:
-                try:
-                    msg = await safe_discord_call(
-                        lambda mid=proxy_msg_id, ch=channel: ch.fetch_message(mid),
-                        context="proxy.delete_sync.fetch_message",
-                    )
-                    if msg is None:
-                        continue
-                    raw_content = msg.content or ""
-                    new_content, changed = mark_reply_header_as_deleted(
-                        raw_content, deleted_message_id=deleted_message_id
-                    )
-                    if changed and new_content != raw_content:
-                        edit_kwargs: dict[str, Any] = {
-                            "message_id": msg.id,
-                            "content": new_content,
-                            "allowed_mentions": discord.AllowedMentions.none(),
-                        }
-                        if thread is not None:
-                            edit_kwargs["thread"] = thread
-                        try:
-                            await retry_on_ratelimit(
-                                lambda kw=edit_kwargs, wh=webhook: wh.edit_message(**kw),
-                                context="proxy.delete_sync.edit_message",
-                            )
-                        except discord.NotFound:
-                            _invalidate_proxy_webhook_cache(target_channel)
-                            webhook = await get_or_create_proxy_webhook(target_channel, bot_user.id)
-                            await safe_discord_call(
-                                lambda kw=edit_kwargs, wh=webhook: wh.edit_message(**kw),
-                                context="proxy.delete_sync.edit_message_retry",
-                            )
-                except Exception as exc:
-                    logger.debug("削除連動の返信ヘッダー更新に失敗しました: %s", exc)
+            async with self._get_lock(ch_id):
+                for proxy_msg_id in msg_ids:
+                    try:
+                        msg = await safe_discord_call(
+                            lambda mid=proxy_msg_id, ch=channel: ch.fetch_message(mid),
+                            context="proxy.delete_sync.fetch_message",
+                        )
+                        if msg is None:
+                            continue
+                        raw_content = msg.content or ""
+                        new_content, changed = mark_reply_header_as_deleted(
+                            raw_content, deleted_message_id=deleted_message_id
+                        )
+                        if changed and new_content != raw_content:
+                            edit_kwargs: dict[str, Any] = {
+                                "message_id": msg.id,
+                                "content": new_content,
+                                "allowed_mentions": discord.AllowedMentions.none(),
+                            }
+                            if thread is not None:
+                                edit_kwargs["thread"] = thread
+                            try:
+                                await retry_on_ratelimit(
+                                    lambda kw=edit_kwargs, wh=webhook: wh.edit_message(**kw),
+                                    context="proxy.delete_sync.edit_message",
+                                )
+                            except discord.NotFound:
+                                _invalidate_proxy_webhook_cache(target_channel)
+                                webhook = await get_or_create_proxy_webhook(target_channel, bot_user.id)
+                                await safe_discord_call(
+                                    lambda kw=edit_kwargs, wh=webhook: wh.edit_message(**kw),
+                                    context="proxy.delete_sync.edit_message_retry",
+                                )
+                    except Exception as exc:
+                        logger.debug("削除連動の返信ヘッダー更新に失敗しました: %s", exc)
 
     @commands.Cog.listener()
     async def on_raw_message_delete(self, payload: discord.RawMessageDeleteEvent) -> None:
@@ -1615,17 +1660,28 @@ class ProxyCog(commands.Cog):
         cached_wh = _PROXY_WEBHOOK_CACHE.get(
             getattr(interaction.channel, "parent_id", None) or interaction.channel.id
         )
-        known_wh_ids = {cached_wh.id} if cached_wh is not None else None
+        known_wh_ids = {cached_wh.id} if cached_wh is not None else set()
         author_id = extract_proxy_author_id(
             message, storage=self.bot.storage, allowed_webhook_ids=known_wh_ids
         )
 
         if author_id is None:
             # 該当メッセージがボット自身の通常メッセージか確認（待機パネル等）
+            ch_perms = (
+                interaction.channel.permissions_for(interaction.user)
+                if isinstance(interaction.user, discord.Member)
+                and hasattr(interaction.channel, "permissions_for")
+                else None
+            )
+            can_manage_msgs = (
+                bool(ch_perms.manage_messages)
+                if ch_perms is not None
+                else False
+            )
             if (
                 interaction.client.user
                 and message.author.id == interaction.client.user.id
-                and interaction.user.guild_permissions.manage_messages
+                and can_manage_msgs
             ):
                 author_id = interaction.user.id
             else:
@@ -1666,7 +1722,7 @@ class ProxyCog(commands.Cog):
         cached_wh = _PROXY_WEBHOOK_CACHE.get(
             getattr(interaction.channel, "parent_id", None) or interaction.channel.id
         )
-        known_wh_ids = {cached_wh.id} if cached_wh is not None else None
+        known_wh_ids = {cached_wh.id} if cached_wh is not None else set()
         author_id = extract_proxy_author_id(
             message, storage=self.bot.storage, allowed_webhook_ids=known_wh_ids
         )
@@ -1850,6 +1906,7 @@ class ProxyCog(commands.Cog):
                 raise ProxyError(
                     f"連打しすぎだゾ！あと {remaining:.1f} 秒待ってから送り直してくれよな～頼むよ～"
                 )
+        self._user_cooldowns.pop(user_id, None)
         self._user_cooldowns[user_id] = now
         self._trim_dict(self._user_cooldowns, MAX_CACHE_ENTRIES)
         return prev_sent, now
@@ -1931,7 +1988,9 @@ class ProxyCog(commands.Cog):
                 # メンション入切: 返信時のみ返信先ユーザー1名だけを許可し、本文中の任意ユーザーメンション爆撃を防止
                 if mention_author and reply_message is not None:
                     reply_proxy_author_id = extract_proxy_author_id(
-                        reply_message, storage=self.bot.storage
+                        reply_message,
+                        storage=self.bot.storage,
+                        allowed_webhook_ids={webhook.id},
                     )
                     mention_target: discord.abc.Snowflake = (
                         discord.Object(id=reply_proxy_author_id)
@@ -2130,13 +2189,17 @@ class ProxyCog(commands.Cog):
                 if pending_key and pending_data is not None and pending_key not in self._pending_replies:
                     self.set_pending_reply(pending_key, pending_data)
                 await interaction.followup.send(format_ratelimit_message(exc), ephemeral=True)
-            elif isinstance(exc, discord.HTTPException):
+            elif isinstance(exc, (discord.HTTPException, aiohttp.ClientError, TimeoutError)):
                 logger.warning("直接代替送信に失敗しました: %s", exc)
+                if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                    self.set_pending_reply(pending_key, pending_data)
                 await interaction.followup.send(
                     "送信ダメみたいですね（失敗）ちょっと待ってから送りなおしてくれよな～頼むよ～",
                     ephemeral=True,
                 )
             else:
+                if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                    self.set_pending_reply(pending_key, pending_data)
                 raise exc
         else:
             try:
@@ -2365,7 +2428,7 @@ class ProxyCog(commands.Cog):
                         if pending_key and pending_data is not None and pending_key not in self._pending_replies:
                             self.set_pending_reply(pending_key, pending_data)
                         await interaction.followup.send(format_ratelimit_message(exc), ephemeral=True)
-                    elif isinstance(exc, discord.HTTPException):
+                    elif isinstance(exc, (discord.HTTPException, aiohttp.ClientError, TimeoutError)):
                         logger.warning("メディア代替送信に失敗しました: %s", exc)
                         if pending_key and pending_data is not None and pending_key not in self._pending_replies:
                             self.set_pending_reply(pending_key, pending_data)
@@ -2374,6 +2437,8 @@ class ProxyCog(commands.Cog):
                             ephemeral=True,
                         )
                     else:
+                        if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                            self.set_pending_reply(pending_key, pending_data)
                         raise exc
                 else:
                     try:
@@ -2402,6 +2467,15 @@ class ProxyCog(commands.Cog):
         guild_id = interaction.guild.id if interaction.guild else None
         if not can_use_proxy(interaction.user, self.bot.storage, guild_id):
             return []
+        if isinstance(interaction.user, discord.Member) and hasattr(channel, "permissions_for"):
+            perms = channel.permissions_for(interaction.user)
+            if not perms.view_channel or not perms.read_message_history:
+                return []
+
+        cached_wh = _PROXY_WEBHOOK_CACHE.get(
+            getattr(channel, "parent_id", None) or channel.id
+        )
+        known_wh_ids = {cached_wh.id} if cached_wh is not None else set()
 
         choices: list[app_commands.Choice[str]] = []
         try:
@@ -2415,7 +2489,11 @@ class ProxyCog(commands.Cog):
                     continue
 
                 author_name = msg.author.display_name
-                proxy_author_id = extract_proxy_author_id(msg, storage=self.bot.storage)
+                proxy_author_id = extract_proxy_author_id(
+                    msg,
+                    storage=self.bot.storage,
+                    allowed_webhook_ids=known_wh_ids,
+                )
                 if proxy_author_id is not None and interaction.guild is not None:
                     real_member = interaction.guild.get_member(proxy_author_id)
                     if real_member:

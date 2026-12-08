@@ -417,36 +417,35 @@ class StageHandRaisePromptView(discord.ui.View):
         self.cog.add_pending(self.guild_id, self.requester_id, None)
         try:
             await interaction.response.defer(ephemeral=True)
-        except Exception:
+            if interaction.message is not None:
+                try:
+                    await interaction.message.delete()
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException, discord.RateLimited, TimeoutError):
+                    pass
+
+            try:
+                await self.cog.send_speaker_request(
+                    channel=channel,
+                    guild_id=self.guild_id,
+                    requester_id=self.requester_id,
+                    mention=True,
+                    reason=None,
+                )
+            except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                if self.cog._pending_requests.get((self.guild_id, self.requester_id)) is None:
+                    self.cog.clear_pending(self.guild_id, self.requester_id)
+                try:
+                    await interaction.followup.send(
+                        "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
+                        ephemeral=True,
+                    )
+                except (discord.HTTPException, discord.RateLimited, TimeoutError):
+                    pass
+                return
+        except BaseException:
             if self.cog._pending_requests.get((self.guild_id, self.requester_id)) is None:
                 self.cog.clear_pending(self.guild_id, self.requester_id)
             raise
-
-        if interaction.message is not None:
-            try:
-                await interaction.message.delete()
-            except (discord.NotFound, discord.Forbidden, discord.HTTPException, discord.RateLimited, TimeoutError):
-                pass
-
-        try:
-            await self.cog.send_speaker_request(
-                channel=channel,
-                guild_id=self.guild_id,
-                requester_id=self.requester_id,
-                mention=True,
-                reason=None,
-            )
-        except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
-            if self.cog._pending_requests.get((self.guild_id, self.requester_id)) is None:
-                self.cog.clear_pending(self.guild_id, self.requester_id)
-            try:
-                await interaction.followup.send(
-                    "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
-                    ephemeral=True,
-                )
-            except (discord.HTTPException, discord.RateLimited, TimeoutError):
-                pass
-            return
 
         try:
             await interaction.followup.send("ん、おかのした", ephemeral=True)
@@ -698,26 +697,26 @@ class StageRequestCog(commands.Cog):
         self.add_pending(guild.id, interaction.user.id, None)
         try:
             await interaction.response.defer(ephemeral=True)
-        except Exception:
+            try:
+                await self.send_speaker_request(
+                    channel=channel,
+                    guild_id=guild.id,
+                    requester_id=interaction.user.id,
+                    mention=mention,
+                    reason=reason,
+                )
+            except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                if self._pending_requests.get((guild.id, interaction.user.id)) is None:
+                    self.clear_pending(guild.id, interaction.user.id)
+                await interaction.followup.send(
+                    "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
+                    ephemeral=True,
+                )
+                return
+        except BaseException:
             if self._pending_requests.get((guild.id, interaction.user.id)) is None:
                 self.clear_pending(guild.id, interaction.user.id)
             raise
-        try:
-            await self.send_speaker_request(
-                channel=channel,
-                guild_id=guild.id,
-                requester_id=interaction.user.id,
-                mention=mention,
-                reason=reason,
-            )
-        except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
-            if self._pending_requests.get((guild.id, interaction.user.id)) is None:
-                self.clear_pending(guild.id, interaction.user.id)
-            await interaction.followup.send(
-                "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
-                ephemeral=True,
-            )
-            return
         await interaction.followup.send(
             "スピーカーリクエストを送信したゾ！", ephemeral=True
         )

@@ -181,6 +181,7 @@ async def deduct_tatsu_guild_points(
                 raise TatsuApiError(
                     "Tatsu 側のポイント減算に失敗したため移行を中止したゾ。時間をおいて再度試してくれよな～",
                     status_code=resp.status,
+                    is_transport_error=(resp.status >= 500),
                 )
             data = await resp.json(content_type=None)
     except TatsuApiError:
@@ -771,36 +772,9 @@ class TadocoinCog(commands.Cog):
 
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             _restore_slot_cooldown()
             return
-
-        ok, current_balance = self.bot.storage.try_spend_tadocoin(
-            guild.id, interaction.user.id, bet
-        )
-        if not ok:
-            _restore_slot_cooldown()
-            try:
-                await interaction.delete_original_response()
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
-                pass
-            try:
-                await interaction.followup.send(
-                    f"タドコインが足りないゾ！（賭け金: **{bet:,}** / 所持数: **{current_balance:,}**）",
-                    ephemeral=True,
-                )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
-                pass
-            return
-
-        set_cd = getattr(self.bot.storage, "set_user_cooldown", None)
-        if callable(set_cd):
-            set_cd(
-                guild.id,
-                interaction.user.id,
-                "slot",
-                time.time() + SLOT_COOLDOWN_SECONDS,
-            )
 
         symbols = select_slot_symbols(guild)
         forced_outcome = getattr(self.bot, "debug_next_slot_outcome", None)
@@ -808,13 +782,57 @@ class TadocoinCog(commands.Cog):
             self.bot.debug_next_slot_outcome = None
         outcome = evaluate_slot_spin(symbols, bet, forced_outcome=forced_outcome)
         r1, r2, r3 = outcome.reels
-        new_balance = (
-            self.bot.storage.add_tadocoin(
-                guild.id, interaction.user.id, outcome.payout
+        play_atomic = getattr(self.bot.storage, "try_play_slot_atomic", None)
+        if callable(play_atomic):
+            ok, new_balance = play_atomic(
+                guild.id,
+                interaction.user.id,
+                bet,
+                outcome.payout,
+                time.time() + SLOT_COOLDOWN_SECONDS,
             )
-            if outcome.payout > 0
-            else current_balance
-        )
+            current_balance = new_balance
+        else:
+            ok, current_balance = self.bot.storage.try_spend_tadocoin(
+                guild.id, interaction.user.id, bet
+            )
+            if ok:
+                set_cd = getattr(self.bot.storage, "set_user_cooldown", None)
+                if callable(set_cd):
+                    set_cd(
+                        guild.id,
+                        interaction.user.id,
+                        "slot",
+                        time.time() + SLOT_COOLDOWN_SECONDS,
+                    )
+                new_balance = (
+                    self.bot.storage.add_tadocoin(
+                        guild.id, interaction.user.id, outcome.payout
+                    )
+                    if outcome.payout > 0
+                    else current_balance
+                )
+            else:
+                new_balance = current_balance
+
+        if not ok:
+            if forced_outcome is not None and getattr(self.bot, "debug_next_slot_outcome", None) is None:
+                self.bot.debug_next_slot_outcome = forced_outcome
+            _restore_slot_cooldown()
+            try:
+                await interaction.delete_original_response()
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                pass
+            try:
+                await interaction.followup.send(
+                    f"タドコインが足りないゾ！（賭け金: **{bet:,}** / 所持数: **{current_balance:,}**）",
+                    ephemeral=True,
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                pass
+            return
+
+        # forced_outcome は消費済み
 
         spin_pool = [str(e) for e in guild.emojis if e.available] or symbols
 
@@ -900,7 +918,7 @@ class TadocoinCog(commands.Cog):
                 ),
                 context="tadocoin.slot_result",
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             pass
 
     @app_commands.command(
@@ -1045,6 +1063,10 @@ class TadocoinCog(commands.Cog):
                 "本人のみ操作できるゾ。", ephemeral=True
             )
             return
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            return
         # DM 上では interaction.user が discord.User となるため、ギルドメンバーを解決して管理者判定を行う
         check_user: discord.abc.User = interaction.user
         if not isinstance(check_user, discord.Member):
@@ -1066,11 +1088,11 @@ class TadocoinCog(commands.Cog):
                     check_user = resolved
         if not is_user_allowed_in_guild(check_user, self.bot.storage, guild_id):
             try:
-                await interaction.response.send_message(
+                await interaction.followup.send(
                     "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
                     ephemeral=True,
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 pass
             return
         self.bot.storage.set_sub_notify_muted(
@@ -1086,12 +1108,12 @@ class TadocoinCog(commands.Cog):
             )
         )
         try:
-            await interaction.response.edit_message(view=disabled_view)
+            await interaction.edit_original_response(view=disabled_view)
             await interaction.followup.send(
                 "更新通知をミュートしたゾ。（残高不足で更新が解除されるか、Bot に何かメッセージを送ると再開するゾ）",
                 ephemeral=True,
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             pass
 
     @tasks.loop(minutes=10)
@@ -1208,7 +1230,7 @@ async def process_sub_role_billing(
                 | set(guild_settings.stage_mod_role_ids)
                 | set(guild_settings.proxy_role_ids)
             )
-            is_disallowed_role = inspect_self_role(role).is_blocked or (
+            is_disallowed_role = inspect_self_role(role, guild=guild).is_blocked or (
                 rid in privileged_ids
             )
 
@@ -1510,27 +1532,35 @@ class SubRoleView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        plans = self.bot.storage.get_sub_role_plans(interaction.guild.id)
-        subs = self.bot.storage.get_user_subscriptions(interaction.guild.id, self.user_id)
-        balance = self.bot.storage.get_tadocoin_balance(interaction.guild.id, self.user_id)
-        next_view = SubRoleView(
-            self.bot,
-            interaction.guild,
-            self.user_id,
-            plans,
-            subs,
-            page=self.page - 1,
-            on_back=self.on_back,
-        )
-        try:
-            await interaction.response.edit_message(
-                embed=build_sub_role_embed(interaction.guild, plans, subs, balance),
-                view=next_view,
+        lock = _get_sub_role_lock(interaction.guild.id, self.user_id)
+        if lock.locked() or self.is_finished():
+            await interaction.response.defer()
+            return
+        async with lock:
+            if self.is_finished():
+                await interaction.response.defer()
+                return
+            plans = self.bot.storage.get_sub_role_plans(interaction.guild.id)
+            subs = self.bot.storage.get_user_subscriptions(interaction.guild.id, self.user_id)
+            balance = self.bot.storage.get_tadocoin_balance(interaction.guild.id, self.user_id)
+            next_view = SubRoleView(
+                self.bot,
+                interaction.guild,
+                self.user_id,
+                plans,
+                subs,
+                page=self.page - 1,
+                on_back=self.on_back,
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
-            next_view.stop()
-        else:
-            self.stop()
+            try:
+                await interaction.response.edit_message(
+                    embed=build_sub_role_embed(interaction.guild, plans, subs, balance),
+                    view=next_view,
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                next_view.stop()
+            else:
+                self.stop()
 
     async def _on_next_page(self, interaction: discord.Interaction) -> None:
         if (
@@ -1550,27 +1580,35 @@ class SubRoleView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        plans = self.bot.storage.get_sub_role_plans(interaction.guild.id)
-        subs = self.bot.storage.get_user_subscriptions(interaction.guild.id, self.user_id)
-        balance = self.bot.storage.get_tadocoin_balance(interaction.guild.id, self.user_id)
-        next_view = SubRoleView(
-            self.bot,
-            interaction.guild,
-            self.user_id,
-            plans,
-            subs,
-            page=self.page + 1,
-            on_back=self.on_back,
-        )
-        try:
-            await interaction.response.edit_message(
-                embed=build_sub_role_embed(interaction.guild, plans, subs, balance),
-                view=next_view,
+        lock = _get_sub_role_lock(interaction.guild.id, self.user_id)
+        if lock.locked() or self.is_finished():
+            await interaction.response.defer()
+            return
+        async with lock:
+            if self.is_finished():
+                await interaction.response.defer()
+                return
+            plans = self.bot.storage.get_sub_role_plans(interaction.guild.id)
+            subs = self.bot.storage.get_user_subscriptions(interaction.guild.id, self.user_id)
+            balance = self.bot.storage.get_tadocoin_balance(interaction.guild.id, self.user_id)
+            next_view = SubRoleView(
+                self.bot,
+                interaction.guild,
+                self.user_id,
+                plans,
+                subs,
+                page=self.page + 1,
+                on_back=self.on_back,
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
-            next_view.stop()
-        else:
-            self.stop()
+            try:
+                await interaction.response.edit_message(
+                    embed=build_sub_role_embed(interaction.guild, plans, subs, balance),
+                    view=next_view,
+                )
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                next_view.stop()
+            else:
+                self.stop()
 
     async def _on_back_click(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.user_id:
@@ -1586,6 +1624,11 @@ class SubRoleView(discord.ui.View):
                 ephemeral=True,
             )
             return
+        if interaction.guild is not None:
+            lock = _get_sub_role_lock(interaction.guild.id, self.user_id)
+            if lock.locked() or self.is_finished():
+                await interaction.response.defer()
+                return
         if self.on_back is not None:
             await self.on_back(interaction)
             if interaction.response.is_done():
@@ -1612,7 +1655,7 @@ class SubRoleView(discord.ui.View):
 
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             return
 
         values = interaction.data.get("values", []) if interaction.data else []
@@ -1631,6 +1674,8 @@ class SubRoleView(discord.ui.View):
             return
         lock = _get_sub_role_lock(interaction.guild.id, interaction.user.id)
         async with lock:
+            if self.is_finished():
+                return
             member = await _fetch_fresh_member(
                 interaction.guild, interaction.user, allow_fallback=False
             )
@@ -1732,7 +1777,7 @@ class SubRoleView(discord.ui.View):
                     | set(guild_settings.stage_mod_role_ids)
                     | set(guild_settings.proxy_role_ids)
                 )
-                inspection = inspect_self_role(role)
+                inspection = inspect_self_role(role, guild=interaction.guild)
                 if inspection.is_blocked or role.id in privileged_role_ids:
                     try:
                         await interaction.followup.send(
@@ -1767,8 +1812,13 @@ class SubRoleView(discord.ui.View):
                     except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                         pass
                     return
+                already_had_role = any(r.id == rid for r in member.roles)
                 grant_status, member = await grant_role_safely(
-                    interaction.guild, member, role, reason="ロール加入"
+                    interaction.guild,
+                    member,
+                    role,
+                    reason="ロール加入",
+                    already_had_role=already_had_role,
                 )
                 if grant_status == "not_granted":
                     # 未付与またはロールバック成功を確認できた場合のみ返金
@@ -1938,7 +1988,8 @@ class TatsuMigrateConfirmView(discord.ui.View):
                 current_before = latest_points
                 remaining = latest_points
                 last_error: TatsuApiError | None = None
-                for _ in range(50):
+                max_chunks = min(500, max(50, (latest_points + TATSU_MAX_DEDUCT_PER_REQUEST - 1) // TATSU_MAX_DEDUCT_PER_REQUEST + 2))
+                for _ in range(max_chunks):
                     if remaining <= 0 or current_before <= 0:
                         break
                     chunk = min(remaining, TATSU_MAX_DEDUCT_PER_REQUEST)
@@ -1998,11 +2049,18 @@ class TatsuMigrateConfirmView(discord.ui.View):
                     )
                     return
 
+                partial_note = ""
+                if remaining > 0 and current_before > 0:
+                    partial_note = (
+                        f"\n⚠️ 通信エラーまたは上限により未移行残高が約 **{current_before:,}** pt 残っているゾ。"
+                        "必要に応じて管理者へ連絡してくれよな～"
+                    )
                 done_embed = discord.Embed(
                     title="✅ Tatsu サーバーポイント移行完了",
                     description=(
                         f"Tatsu サーバーポイント **{total_deducted:,}** pt を減算し、\n"
                         f"**{granted:,}** <:tadocoin:1575197619569958942> を付与したゾ！"
+                        f"{partial_note}"
                     ),
                     color=discord.Color.green(),
                 )

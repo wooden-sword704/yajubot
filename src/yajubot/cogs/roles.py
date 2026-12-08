@@ -68,45 +68,54 @@ class RolePermissionInspection:
         return not self.blocked_reasons and bool(self.warning_permissions)
 
 
-_NOTABLE_CHANNEL_OVERWRITE_PERMS: tuple[str, ...] = (
-    "view_channel",
+_HIGH_RISK_CHANNEL_OVERWRITE_PERMS: tuple[str, ...] = (
     "manage_channels",
     "manage_permissions",
     "manage_roles",
     "manage_messages",
     "manage_webhooks",
     "manage_threads",
+    "manage_events",
     "mention_everyone",
     "mute_members",
     "deafen_members",
     "move_members",
 )
+_WARNING_CHANNEL_OVERWRITE_PERMS: tuple[str, ...] = (
+    "view_channel",
+)
 
 
 def _find_role_channel_overwrites(
     guild: discord.Guild, role: discord.Role
-) -> list[str]:
-    """チャンネル固有の PermissionOverwrite で許可されている注目権限を列挙する。"""
-    findings: list[str] = []
+) -> tuple[list[str], list[str]]:
+    """チャンネル固有の PermissionOverwrite で許可されている (高リスク権限, 警告権限) を列挙する。"""
+    blocked_findings: list[str] = []
+    warning_findings: list[str] = []
     channels = getattr(guild, "channels", None)
     if not channels:
-        return findings
+        return blocked_findings, warning_findings
     for ch in channels:
         overwrites = getattr(ch, "overwrites", None)
         if not isinstance(overwrites, dict) or role not in overwrites:
             continue
         ow = overwrites[role]
-        allowed = [
+        ch_name = getattr(ch, "name", str(getattr(ch, "id", "?")))
+        high = [
             perm
-            for perm in _NOTABLE_CHANNEL_OVERWRITE_PERMS
+            for perm in _HIGH_RISK_CHANNEL_OVERWRITE_PERMS
             if getattr(ow, perm, None) is True
         ]
-        if allowed:
-            ch_name = getattr(ch, "name", str(getattr(ch, "id", "?")))
-            findings.append(f"#{ch_name}({','.join(allowed)})")
-            if len(findings) >= 10:
-                break
-    return findings
+        if high and len(blocked_findings) < 10:
+            blocked_findings.append(f"#{ch_name}({','.join(high)})")
+        warn = [
+            perm
+            for perm in _WARNING_CHANNEL_OVERWRITE_PERMS
+            if getattr(ow, perm, None) is True
+        ]
+        if warn and len(warning_findings) < 10:
+            warning_findings.append(f"#{ch_name}({','.join(warn)})")
+    return blocked_findings, warning_findings
 
 
 def inspect_self_role(
@@ -142,11 +151,15 @@ def inspect_self_role(
         else:
             result.warning_permissions.append(f"permissions={role.permissions.value}")
 
-    if not result.blocked_reasons and guild is not None:
-        ow_findings = _find_role_channel_overwrites(guild, role)
-        if ow_findings:
+    if guild is not None:
+        ow_blocked, ow_warnings = _find_role_channel_overwrites(guild, role)
+        if ow_blocked:
+            result.blocked_reasons.append(
+                f"チャンネル固有の高度な上書き権限（{', '.join(ow_blocked)}）が付与されているため設定できないゾ。"
+            )
+        if not result.blocked_reasons and ow_warnings:
             result.warning_permissions.extend(
-                f"channel_overwrite:{item}" for item in ow_findings
+                f"channel_overwrite:{item}" for item in ow_warnings
             )
 
     return result
@@ -266,7 +279,7 @@ def resolve_user_eligible_roles(
         if rid in privileged_ids:
             continue
         role = guild.get_role(rid)
-        if role is not None and not inspect_self_role(role).is_blocked:
+        if role is not None and not inspect_self_role(role, guild=guild).is_blocked:
             valid_roles[rid] = role
 
     current_member_role_ids = {r.id for r in member.roles}
@@ -310,7 +323,7 @@ def resolve_one_time_shop_roles(
         if price <= 0:
             continue
         role = guild.get_role(rid)
-        if role is None or inspect_self_role(role).is_blocked:
+        if role is None or inspect_self_role(role, guild=guild).is_blocked:
             continue
         items.append((role, price, rid in owned_ids))
 
@@ -474,6 +487,8 @@ class SelfRoleToggleView(discord.ui.View):
         values = list(interaction.data.get("values", [])) if interaction.data else []
 
         async with _get_role_user_lock(guild.id, interaction.user.id):
+            if self.is_finished():
+                return
             member = await _fetch_fresh_member(
                 guild, interaction.user, allow_fallback=False
             )
@@ -598,16 +613,23 @@ class SelfRoleToggleView(discord.ui.View):
                         aiohttp.ClientError,
                         TimeoutError,
                     ):
-                        # 通信エラー時に実際には未解除だった場合は先行記録した履歴を巻き戻す
-                        checked = await _fetch_fresh_member(
-                            guild, member, allow_fallback=False
-                        )
+                        # 通信エラー時は最大2回最新状態を再確認し、未解除または確認不能時は先行記録を巻き戻す
+                        checked = None
+                        for chk_attempt in range(2):
+                            if chk_attempt > 0:
+                                await asyncio.sleep(1.0)
+                            checked = await _fetch_fresh_member(
+                                guild, member, allow_fallback=False
+                            )
+                            if checked is not None:
+                                break
                         if checked is not None:
                             member = checked
                             if not any(r.id == role.id for r in checked.roles):
                                 prev_recorded.add(role.id)
                                 removed_roles.append(role)
                                 continue
+                            # 未解除を確実に確認できた場合のみ先行記録を巻き戻す（確認不能時は再付与権保護のため保持）
                             if not was_recorded:
                                 await asyncio.to_thread(
                                     self.bot.storage.remove_user_toggleable_roles,
@@ -675,7 +697,13 @@ class SelfRoleToggleView(discord.ui.View):
             if error_msg is not None:
                 try:
                     await interaction.followup.send(error_msg, ephemeral=True)
-                except discord.HTTPException:
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    discord.RateLimited,
+                    aiohttp.ClientError,
+                    TimeoutError,
+                ):
                     pass
 
 
@@ -817,6 +845,9 @@ class OneTimeRoleShopView(discord.ui.View):
                 "他のユーザーのパネルは操作できないゾ。", ephemeral=True
             )
             return
+        if _get_role_user_lock(self.guild_id, self.user_id).locked() or self.is_finished():
+            await interaction.response.defer()
+            return
         if self.on_back is not None:
             await self.on_back(interaction)
             if interaction.response.is_done():
@@ -832,6 +863,9 @@ class OneTimeRoleShopView(discord.ui.View):
             await interaction.response.send_message(
                 "他のユーザーのパネルは操作できないゾ。", ephemeral=True
             )
+            return
+        if _get_role_user_lock(self.guild_id, self.user_id).locked() or self.is_finished():
+            await interaction.response.defer()
             return
         shop_items = resolve_one_time_shop_roles(
             self.bot.storage, interaction.guild, interaction.user
@@ -867,6 +901,9 @@ class OneTimeRoleShopView(discord.ui.View):
             await interaction.response.send_message(
                 "他のユーザーのパネルは操作できないゾ。", ephemeral=True
             )
+            return
+        if _get_role_user_lock(self.guild_id, self.user_id).locked() or self.is_finished():
+            await interaction.response.defer()
             return
         shop_items = resolve_one_time_shop_roles(
             self.bot.storage, interaction.guild, interaction.user
@@ -912,6 +949,7 @@ class OneTimeRoleShopView(discord.ui.View):
             discord.HTTPException,
             aiohttp.ClientError,
             discord.RateLimited,
+            TimeoutError,
         ):
             return
 
@@ -924,6 +962,8 @@ class OneTimeRoleShopView(discord.ui.View):
             return
 
         async with _get_role_user_lock(guild.id, interaction.user.id):
+            if self.is_finished():
+                return
             member = await _fetch_fresh_member(
                 guild, interaction.user, allow_fallback=False
             )
@@ -966,7 +1006,7 @@ class OneTimeRoleShopView(discord.ui.View):
                     pass
                 return
 
-            if inspect_self_role(role).is_blocked or rid in privileged_ids:
+            if inspect_self_role(role, guild=guild).is_blocked or rid in privileged_ids:
                 try:
                     await interaction.followup.send(
                         f"{role.mention} は高度な権限または Bot 管理ロールに指定されているため購入できないゾ。",
@@ -1202,10 +1242,20 @@ class RoleMenuView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        await interaction.response.edit_message(
-            embed=build_role_menu_embed(self.bot, guild, interaction.user),
-            view=RoleMenuView(self.bot, guild.id, interaction.user.id),
-        )
+        next_view = RoleMenuView(self.bot, guild.id, interaction.user.id)
+        try:
+            await interaction.response.edit_message(
+                embed=build_role_menu_embed(self.bot, guild, interaction.user),
+                view=next_view,
+            )
+        except (
+            discord.NotFound,
+            discord.HTTPException,
+            aiohttp.ClientError,
+            discord.RateLimited,
+            TimeoutError,
+        ):
+            next_view.stop()
 
     @discord.ui.button(
         label="🏷️ ロール付け外し", style=discord.ButtonStyle.primary, row=0

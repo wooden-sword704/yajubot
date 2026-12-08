@@ -52,6 +52,7 @@ class OthelloMoveSelect(discord.ui.Select):
         options: list[discord.SelectOption],
         placeholder: str,
         row: int,
+        expected_turn_seq: int,
     ) -> None:
         super().__init__(
             placeholder=placeholder,
@@ -61,9 +62,12 @@ class OthelloMoveSelect(discord.ui.Select):
             row=row,
         )
         self.board_view = board_view
+        self.expected_turn_seq = expected_turn_seq
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        await self.board_view.handle_move_select(interaction, self.values[0])
+        await self.board_view.handle_move_select(
+            interaction, self.values[0], expected_turn_seq=self.expected_turn_seq
+        )
 
 
 class OthelloBoardView(discord.ui.View):
@@ -91,11 +95,14 @@ class OthelloBoardView(discord.ui.View):
         self.lock = asyncio.Lock()
         self.last_note: str = "置きたいマスを下のドロップダウンから選んでくれよな〜"
         self._payout_done = False
+        self._turn_seq: int = 0
+        self._turn_timer_task: asyncio.Task[None] | None = None
         self._board_message: discord.Message | None = None
         _ACTIVE_OTHELLO_BOARDS.add(self)
 
         self._run_cpu_turns()
         self._rebuild_controls()
+        self._restart_turn_timer()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if not is_user_allowed_in_guild(
@@ -108,7 +115,39 @@ class OthelloBoardView(discord.ui.View):
             return False
         return True
 
+    def _cancel_turn_timer(self) -> None:
+        current = asyncio.current_task()
+        if (
+            self._turn_timer_task is not None
+            and not self._turn_timer_task.done()
+            and self._turn_timer_task is not current
+        ):
+            self._turn_timer_task.cancel()
+        self._turn_timer_task = None
+
+    def _restart_turn_timer(self) -> None:
+        self._cancel_turn_timer()
+        if self.game.is_finished or self.game.is_aborted:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        expected_seq = self._turn_seq
+        self._turn_timer_task = loop.create_task(self._turn_timeout_worker(expected_seq))
+
+    async def _turn_timeout_worker(self, expected_seq: int) -> None:
+        try:
+            await asyncio.sleep(300)
+        except asyncio.CancelledError:
+            return
+        async with self.lock:
+            if self._turn_seq != expected_seq or self.game.is_finished or self.game.is_aborted:
+                return
+        await self.on_timeout()
+
     def stop(self) -> None:
+        self._cancel_turn_timer()
         _ACTIVE_OTHELLO_BOARDS.discard(self)
         super().stop()
 
@@ -131,7 +170,7 @@ class OthelloBoardView(discord.ui.View):
                         await self._board_message.edit(
                             embed=embed, attachments=[file], view=None
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                         pass
             else:
                 self.stop()
@@ -158,11 +197,19 @@ class OthelloBoardView(discord.ui.View):
         if self.bet <= 0 or self.is_practice:
             return ""
         self._payout_done = True
-        if self._escrow_prefix:
-            del_esc = getattr(self.bot.storage, "delete_game_escrows_by_prefix", None)
-            if callable(del_esc):
-                del_esc(self._escrow_prefix)
         total_pot = self.bet * 2
+        settle = getattr(self.bot.storage, "settle_game_escrows", None)
+
+        def _commit_payouts(payouts: list[tuple[int, int, int]]) -> None:
+            if self._escrow_prefix and callable(settle):
+                settle(self._escrow_prefix, payouts)
+            else:
+                if self._escrow_prefix:
+                    del_esc = getattr(self.bot.storage, "delete_game_escrows_by_prefix", None)
+                    if callable(del_esc):
+                        del_esc(self._escrow_prefix)
+                for gid, uid, amt in payouts:
+                    self.bot.storage.add_tadocoin(gid, uid, amt)
 
         if self.game.is_aborted and self.game.aborted_by is not None:
             winner_id = (
@@ -170,30 +217,37 @@ class OthelloBoardView(discord.ui.View):
                 if self.game.aborted_by == self.game.black_user_id
                 else self.game.black_user_id
             )
-            new_bal = self.bot.storage.add_tadocoin(self.guild_id, winner_id, total_pot)
+            _commit_payouts([(self.guild_id, winner_id, total_pot)])
+            new_bal = self.bot.storage.get_tadocoin_balance(self.guild_id, winner_id)
             self._payout_summary = f"相手が投了・時間切れのため <@{winner_id}> に **+{total_pot:,}** タドコイン（所持: {new_bal:,}）"
             return self._payout_summary
 
         if self.game.is_aborted:
-            self.bot.storage.add_tadocoin(self.guild_id, self.game.black_user_id, self.bet)
-            self.bot.storage.add_tadocoin(self.guild_id, self.game.white_user_id, self.bet)
+            _commit_payouts([
+                (self.guild_id, self.game.black_user_id, self.bet),
+                (self.guild_id, self.game.white_user_id, self.bet),
+            ])
             self._payout_summary = "中断のため双方に賭け金を返金したゾ。"
             return self._payout_summary
 
         black_cnt, white_cnt = self.game.count_discs()
         if black_cnt > white_cnt:
             winner_id = self.game.black_user_id
-            new_bal = self.bot.storage.add_tadocoin(self.guild_id, winner_id, total_pot)
+            _commit_payouts([(self.guild_id, winner_id, total_pot)])
+            new_bal = self.bot.storage.get_tadocoin_balance(self.guild_id, winner_id)
             self._payout_summary = f"勝者 <@{winner_id}> に **+{total_pot:,}** タドコイン（所持: {new_bal:,}）"
             return self._payout_summary
         if white_cnt > black_cnt:
             winner_id = self.game.white_user_id
-            new_bal = self.bot.storage.add_tadocoin(self.guild_id, winner_id, total_pot)
+            _commit_payouts([(self.guild_id, winner_id, total_pot)])
+            new_bal = self.bot.storage.get_tadocoin_balance(self.guild_id, winner_id)
             self._payout_summary = f"勝者 <@{winner_id}> に **+{total_pot:,}** タドコイン（所持: {new_bal:,}）"
             return self._payout_summary
 
-        self.bot.storage.add_tadocoin(self.guild_id, self.game.black_user_id, self.bet)
-        self.bot.storage.add_tadocoin(self.guild_id, self.game.white_user_id, self.bet)
+        _commit_payouts([
+            (self.guild_id, self.game.black_user_id, self.bet),
+            (self.guild_id, self.game.white_user_id, self.bet),
+        ])
         self._payout_summary = f"引き分けのため双方に **{self.bet:,}** タドコインを返金したゾ。"
         return self._payout_summary
 
@@ -225,7 +279,7 @@ class OthelloBoardView(discord.ui.View):
                 if len(chunks) > 1
                 else "石を置く場所を選択（黄・水色の丸）"
             )
-            self.add_item(OthelloMoveSelect(self, chunk, placeholder, row=idx))
+            self.add_item(OthelloMoveSelect(self, chunk, placeholder, row=idx, expected_turn_seq=self._turn_seq))
 
         forfeit_row = min(4, len(chunks[:2]))
         forfeit_btn = discord.ui.Button(
@@ -317,15 +371,28 @@ class OthelloBoardView(discord.ui.View):
             pass
 
     async def handle_move_select(
-        self, interaction: discord.Interaction, coord_str: str
+        self,
+        interaction: discord.Interaction,
+        coord_str: str,
+        *,
+        expected_turn_seq: int | None = None,
     ) -> None:
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             return
 
         async with self.lock:
             self._board_message = interaction.message
+            if expected_turn_seq is not None and self._turn_seq != expected_turn_seq:
+                try:
+                    await interaction.followup.send(
+                        "局面が進んだため、この選択はキャンセルされたゾ。最新の盤面から選び直してくれよな～",
+                        ephemeral=True,
+                    )
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                    pass
+                return
             if self.game.is_finished or self.game.is_aborted:
                 try:
                     await interaction.followup.send(
@@ -358,12 +425,15 @@ class OthelloBoardView(discord.ui.View):
             if outcome.passed_opponent and not outcome.is_finished:
                 self.last_note += "\n相手に置ける場所がないためパスされました。"
 
+            self._turn_seq += 1
             self._run_cpu_turns()
             self._rebuild_controls()
             ended = self.game.is_finished or self.game.is_aborted
             if ended:
                 self._settle_bets_if_needed()
                 self.stop()
+            else:
+                self._restart_turn_timer()
 
             png_bytes = await asyncio.to_thread(render_board_png, self.game)
             embed, file = self.build_embed_and_file(png_bytes)
@@ -372,7 +442,7 @@ class OthelloBoardView(discord.ui.View):
                 await interaction.edit_original_response(
                     embed=embed, attachments=[file], view=view_arg
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited) as exc:
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError) as exc:
                 logger.warning("オセロ盤面の更新に失敗したゾ: %s", exc)
                 if self._board_message is not None:
                     retry_file = discord.File(
@@ -421,7 +491,7 @@ class OthelloBoardView(discord.ui.View):
                 await interaction.edit_original_response(
                     embed=embed, attachments=[file], view=None
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited) as exc:
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError) as exc:
                 logger.warning("オセロ投了更新に失敗したゾ: %s", exc)
                 if self._board_message is not None:
                     retry_file = discord.File(
@@ -439,7 +509,14 @@ class OthelloLobbyView(discord.ui.View):
     """オセロ対人戦の募集ロビー View。"""
 
     def __init__(
-        self, bot: YajuBot, guild_id: int, host_id: int, bet: int
+        self,
+        bot: YajuBot,
+        guild_id: int,
+        host_id: int,
+        bet: int,
+        *,
+        escrow_prefix: str | None = None,
+        host_escrow_registered: bool = False,
     ) -> None:
         super().__init__(timeout=300)
         self.bot = bot
@@ -450,8 +527,8 @@ class OthelloLobbyView(discord.ui.View):
         self.lock = asyncio.Lock()
         self.is_closed = False
         self._lobby_message: discord.Message | None = None
-        self._escrow_prefix = f"othello:{uuid.uuid4().hex[:12]}:"
-        if self.bet > 0:
+        self._escrow_prefix = escrow_prefix or f"othello:{uuid.uuid4().hex[:12]}:"
+        if self.bet > 0 and not host_escrow_registered:
             upsert = getattr(self.bot.storage, "upsert_game_escrow", None)
             if callable(upsert):
                 upsert(
@@ -505,10 +582,19 @@ class OthelloLobbyView(discord.ui.View):
             return False
         self.players.remove(user_id)
         if self.bet > 0:
-            del_esc = getattr(self.bot.storage, "delete_game_escrow", None)
-            if callable(del_esc):
-                del_esc(f"{self._escrow_prefix}{user_id}")
-            self.bot.storage.add_tadocoin(self.guild_id, user_id, self.bet)
+            refund_single = getattr(self.bot.storage, "refund_single_game_escrow", None)
+            if callable(refund_single):
+                refund_single(
+                    f"{self._escrow_prefix}{user_id}",
+                    self.guild_id,
+                    user_id,
+                    self.bet,
+                )
+            else:
+                del_esc = getattr(self.bot.storage, "delete_game_escrow", None)
+                if callable(del_esc):
+                    del_esc(f"{self._escrow_prefix}{user_id}")
+                self.bot.storage.add_tadocoin(self.guild_id, user_id, self.bet)
         return True
 
     def _refund_all_players(self) -> None:
@@ -516,11 +602,18 @@ class OthelloLobbyView(discord.ui.View):
         to_refund = list(self.players)
         self.players.clear()
         if self.bet > 0:
-            del_prefix = getattr(self.bot.storage, "delete_game_escrows_by_prefix", None)
-            if callable(del_prefix):
-                del_prefix(self._escrow_prefix)
-            for uid in to_refund:
-                self.bot.storage.add_tadocoin(self.guild_id, uid, self.bet)
+            settle = getattr(self.bot.storage, "settle_game_escrows", None)
+            if callable(settle):
+                settle(
+                    self._escrow_prefix,
+                    [(self.guild_id, uid, self.bet) for uid in to_refund],
+                )
+            else:
+                del_prefix = getattr(self.bot.storage, "delete_game_escrows_by_prefix", None)
+                if callable(del_prefix):
+                    del_prefix(self._escrow_prefix)
+                for uid in to_refund:
+                    self.bot.storage.add_tadocoin(self.guild_id, uid, self.bet)
 
     def build_embed(self) -> discord.Embed:
         bet_text = f"**{self.bet:,}** タドコイン" if self.bet > 0 else "無料（賭けなし）"
@@ -576,9 +669,29 @@ class OthelloLobbyView(discord.ui.View):
                 )
                 return
             if self.bet > 0:
-                ok, bal = self.bot.storage.try_spend_tadocoin(
-                    self.guild_id, interaction.user.id, self.bet
-                )
+                spend_escrow = getattr(self.bot.storage, "try_spend_and_upsert_escrow", None)
+                if callable(spend_escrow):
+                    ok, bal = spend_escrow(
+                        self.guild_id,
+                        interaction.user.id,
+                        self.bet,
+                        f"{self._escrow_prefix}{interaction.user.id}",
+                        "othello",
+                    )
+                else:
+                    ok, bal = self.bot.storage.try_spend_tadocoin(
+                        self.guild_id, interaction.user.id, self.bet
+                    )
+                    if ok:
+                        upsert = getattr(self.bot.storage, "upsert_game_escrow", None)
+                        if callable(upsert):
+                            upsert(
+                                f"{self._escrow_prefix}{interaction.user.id}",
+                                self.guild_id,
+                                interaction.user.id,
+                                self.bet,
+                                "othello",
+                            )
                 if not ok:
                     await safe_discord_call(
                         lambda: interaction.followup.send(
@@ -588,16 +701,6 @@ class OthelloLobbyView(discord.ui.View):
                         context="othello.lobby_insufficient",
                     )
                     return
-            if self.bet > 0:
-                upsert = getattr(self.bot.storage, "upsert_game_escrow", None)
-                if callable(upsert):
-                    upsert(
-                        f"{self._escrow_prefix}{interaction.user.id}",
-                        self.guild_id,
-                        interaction.user.id,
-                        self.bet,
-                        "othello",
-                    )
             self.players.append(interaction.user.id)
             try:
                 await interaction.edit_original_response(
@@ -679,7 +782,7 @@ class OthelloLobbyView(discord.ui.View):
                 )
                 try:
                     await self._lobby_message.edit(embed=embed, view=None)
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                     pass
 
     @discord.ui.button(label="対局開始", style=discord.ButtonStyle.primary)
@@ -733,13 +836,13 @@ class OthelloLobbyView(discord.ui.View):
                 escrow_prefix=self._escrow_prefix,
             )
             board_view._board_message = interaction.message
-            png_bytes = await asyncio.to_thread(render_board_png, game)
-            embed, file = board_view.build_embed_and_file(png_bytes)
             try:
+                png_bytes = await asyncio.to_thread(render_board_png, game)
+                embed, file = board_view.build_embed_and_file(png_bytes)
                 await interaction.edit_original_response(
                     embed=embed, attachments=[file], view=board_view
                 )
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            except Exception:
                 board_view.game.is_aborted = True
                 board_view._settle_bets_if_needed()
                 board_view.stop()
@@ -793,10 +896,25 @@ class OthelloModeSelectView(discord.ui.View):
                 "すでに選択済みだゾ。", ephemeral=True
             )
             return
+        escrow_prefix = f"othello:{uuid.uuid4().hex[:12]}:"
+        host_escrow_registered = False
         if self.bet > 0:
-            ok, bal = self.bot.storage.try_spend_tadocoin(
-                self.guild_id, self.host_id, self.bet
+            atomic_spend = getattr(
+                self.bot.storage, "try_spend_and_upsert_escrow", None
             )
+            if callable(atomic_spend):
+                ok, bal = atomic_spend(
+                    self.guild_id,
+                    self.host_id,
+                    self.bet,
+                    f"{escrow_prefix}{self.host_id}",
+                    "othello",
+                )
+                host_escrow_registered = ok
+            else:
+                ok, bal = self.bot.storage.try_spend_tadocoin(
+                    self.guild_id, self.host_id, self.bet
+                )
             if not ok:
                 await interaction.response.send_message(
                     f"タドコインが足りないゾ！（必要: **{self.bet:,}** / 所持: **{bal:,}**）",
@@ -806,7 +924,12 @@ class OthelloModeSelectView(discord.ui.View):
         self._chosen = True
         self.stop()
         lobby = OthelloLobbyView(
-            self.bot, self.guild_id, self.host_id, bet=self.bet
+            self.bot,
+            self.guild_id,
+            self.host_id,
+            bet=self.bet,
+            escrow_prefix=escrow_prefix,
+            host_escrow_registered=host_escrow_registered,
         )
         lobby._lobby_message = interaction.message
         try:
@@ -889,7 +1012,7 @@ class OthelloAiDifficultyView(discord.ui.View):
         self.stop()
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             return
         game = OthelloGame(black_user_id=self.host_id, white_user_id=CPU_USER_ID)
         board_view = OthelloBoardView(
@@ -907,7 +1030,7 @@ class OthelloAiDifficultyView(discord.ui.View):
             await interaction.edit_original_response(
                 content=None, embed=embed, attachments=[file], view=board_view
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             board_view.stop()
 
     @discord.ui.button(label="かんたん", style=discord.ButtonStyle.success)

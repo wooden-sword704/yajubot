@@ -280,6 +280,8 @@ class BinjouCog(commands.Cog):
         )
         if not is_binjou_enabled:
             return
+        if settings.binjou_probability <= 0.0:
+            return
         if re.search(r"南佳也にそっくりよね", message.content or ""):
             if random.random() < NANJIA_REPLY_PROBABILITY:
                 try:
@@ -287,8 +289,6 @@ class BinjouCog(commands.Cog):
                 except (discord.Forbidden, discord.HTTPException, discord.RateLimited) as exc:
                     if is_ratelimited_error(exc):
                         self._silence_and_clear(message.guild.id, extract_retry_after(exc))
-            return
-        if settings.binjou_probability <= 0.0:
             return
 
         special_text = _detect_special_binjou_text(message.content or "")

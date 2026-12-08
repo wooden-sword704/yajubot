@@ -86,20 +86,30 @@ class PokerRaiseModal(discord.ui.Modal, title="ベット / レイズ額の入力
         *,
         expected_hand: int,
         expected_phase: str,
+        expected_turn_seq: int | None = None,
     ) -> None:
-        super().__init__()
+        super().__init__(timeout=180)
         self.table_view = table_view
         self.min_raise_to = min_raise_to
         self.max_raise_to = max_raise_to
         self.is_bet = is_bet
         self.expected_hand = expected_hand
         self.expected_phase = expected_phase
+        self.expected_turn_seq = expected_turn_seq
         self.amount_input.label = (
             f"{'ベット' if is_bet else 'レイズ'}先の合計額（{min_raise_to:,}〜{max_raise_to:,}）"
         )
         self.amount_input.placeholder = str(min_raise_to)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
+        if not is_user_allowed_in_guild(
+            interaction.user, self.table_view.bot.storage, self.table_view.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
         raw = self.amount_input.value.strip().replace(",", "")
         try:
             target_amount = int(raw)
@@ -116,6 +126,7 @@ class PokerRaiseModal(discord.ui.Modal, title="ベット / レイズ額の入力
             raise_to=target_amount,
             expected_hand=self.expected_hand,
             expected_phase=self.expected_phase,
+            expected_turn_seq=self.expected_turn_seq,
         )
 
 
@@ -145,6 +156,7 @@ class PokerTableView(discord.ui.View):
         self._escrow_prefix = escrow_prefix
         self.lock = asyncio.Lock()
         self._turn_timer_task: asyncio.Task[None] | None = None
+        self._turn_seq: int = 0
         self.is_closed = False
         self._cashed_out_ids: set[int] = set()
         _ACTIVE_POKER_TABLES.add(self)
@@ -237,16 +249,22 @@ class PokerTableView(discord.ui.View):
             return
         expected_hand = self.table.hand_number
         expected_user_id = cp.user_id
+        expected_turn_seq = self._turn_seq
         try:
             loop = asyncio.get_running_loop()
             self._turn_timer_task = loop.create_task(
-                self._turn_timeout_worker(expected_hand, expected_user_id)
+                self._turn_timeout_worker(
+                    expected_hand, expected_user_id, expected_turn_seq
+                )
             )
         except RuntimeError:
             pass
 
     async def _turn_timeout_worker(
-        self, expected_hand: int, expected_user_id: int
+        self,
+        expected_hand: int,
+        expected_user_id: int,
+        expected_turn_seq: int,
     ) -> None:
         try:
             await asyncio.sleep(TURN_TIMEOUT_SECONDS)
@@ -261,6 +279,7 @@ class PokerTableView(discord.ui.View):
                 cp is None
                 or self.table.hand_number != expected_hand
                 or cp.user_id != expected_user_id
+                or self._turn_seq != expected_turn_seq
             ):
                 return
             legal = self.table.get_legal_actions(expected_user_id)
@@ -273,23 +292,38 @@ class PokerTableView(discord.ui.View):
             except ValueError:
                 return
 
+            self._turn_seq += 1
             self._post_action_housekeeping()
             if self._board_message is not None:
-                try:
-                    await self._board_message.edit(
-                        embed=self.build_embed(),
-                        view=None if self.is_closed else self,
-                    )
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
-                    pass
+                embed = self.build_embed()
+                view_arg: discord.ui.View | None = None if self.is_closed else self
+                await safe_discord_call(
+                    lambda: self._board_message.edit(embed=embed, view=view_arg),  # type: ignore[union-attr]
+                    context="poker.timeout_edit",
+                )
 
     def _sync_table_escrows(self) -> None:
         if not self.is_real_tadocoin or not self._escrow_prefix:
             return
+        in_active_hand = self.table.phase not in ("WAITING", "SHOWDOWN")
+        replace_all = getattr(self.bot.storage, "replace_game_escrows_by_prefix", None)
+        if callable(replace_all):
+            entries = [
+                (
+                    f"{self._escrow_prefix}{p.user_id}",
+                    self.guild_id,
+                    p.user_id,
+                    p.chips + (p.total_bet if in_active_hand else 0),
+                    "poker",
+                )
+                for p in self.table.players
+                if p.user_id not in self._cashed_out_ids
+            ]
+            replace_all(self._escrow_prefix, entries)
+            return
         upsert = getattr(self.bot.storage, "upsert_game_escrow", None)
         if not callable(upsert):
             return
-        in_active_hand = self.table.phase not in ("WAITING", "SHOWDOWN")
         for p in self.table.players:
             if p.user_id in self._cashed_out_ids:
                 continue
@@ -306,6 +340,15 @@ class PokerTableView(discord.ui.View):
         if user_id in self._cashed_out_ids:
             return
         self._cashed_out_ids.add(user_id)
+        refund_single = getattr(self.bot.storage, "refund_single_game_escrow", None)
+        if self._escrow_prefix and callable(refund_single):
+            refund_single(
+                f"{self._escrow_prefix}{user_id}",
+                self.guild_id,
+                user_id,
+                chips if self.is_real_tadocoin else 0,
+            )
+            return
         if self._escrow_prefix:
             del_esc = getattr(self.bot.storage, "delete_game_escrow", None)
             if callable(del_esc):
@@ -316,16 +359,26 @@ class PokerTableView(discord.ui.View):
     def _close_and_cashout_all(self) -> None:
         self.is_closed = True
         in_active_hand = self.table.phase not in ("WAITING", "SHOWDOWN")
+        payouts: list[tuple[int, int, int]] = []
         for p in self.table.players:
             refund = p.chips + (p.total_bet if in_active_hand else 0)
             if in_active_hand:
                 p.total_bet = 0
                 p.street_bet = 0
-            self._refund_player(p.user_id, refund)
-        if self._escrow_prefix:
-            del_prefix = getattr(self.bot.storage, "delete_game_escrows_by_prefix", None)
-            if callable(del_prefix):
-                del_prefix(self._escrow_prefix)
+            if p.user_id not in self._cashed_out_ids:
+                self._cashed_out_ids.add(p.user_id)
+                if self.is_real_tadocoin and refund > 0:
+                    payouts.append((self.guild_id, p.user_id, refund))
+        settle = getattr(self.bot.storage, "settle_game_escrows", None)
+        if self._escrow_prefix and callable(settle):
+            settle(self._escrow_prefix, payouts)
+        else:
+            if self._escrow_prefix:
+                del_prefix = getattr(self.bot.storage, "delete_game_escrows_by_prefix", None)
+                if callable(del_prefix):
+                    del_prefix(self._escrow_prefix)
+            for gid, uid, amt in payouts:
+                self.bot.storage.add_tadocoin(gid, uid, amt)
         if in_active_hand:
             self.table.pot = 0
         self.stop()
@@ -388,17 +441,20 @@ class PokerTableView(discord.ui.View):
             self.table.get_legal_actions(cp.user_id) if cp is not None else None
         )
 
-        # Row 0: 手番アクション（遅延・異クライアント連打での誤実行を防ぐためハンド・フェーズを束縛）
+        # Row 0: 手番アクション（遅延・異クライアント連打での誤実行を防ぐためハンド・フェーズ・手番シーケンスを束縛）
         if legal is not None:
             expected_hand = self.table.hand_number
             expected_phase = self.table.phase
+            expected_turn_seq = self._turn_seq
+            bound_check_call_action = "check" if legal.can_check else "call"
 
             async def _cb_check_or_call(interaction: discord.Interaction) -> None:
                 await self.handle_player_action(
                     interaction,
-                    "check_or_call",
+                    bound_check_call_action,
                     expected_hand=expected_hand,
                     expected_phase=expected_phase,
+                    expected_turn_seq=expected_turn_seq,
                 )
 
             async def _cb_all_in(interaction: discord.Interaction) -> None:
@@ -407,6 +463,7 @@ class PokerTableView(discord.ui.View):
                     "all_in",
                     expected_hand=expected_hand,
                     expected_phase=expected_phase,
+                    expected_turn_seq=expected_turn_seq,
                 )
 
             async def _cb_fold(interaction: discord.Interaction) -> None:
@@ -415,6 +472,7 @@ class PokerTableView(discord.ui.View):
                     "fold",
                     expected_hand=expected_hand,
                     expected_phase=expected_phase,
+                    expected_turn_seq=expected_turn_seq,
                 )
 
             check_call_label = (
@@ -589,6 +647,7 @@ class PokerTableView(discord.ui.View):
         raise_to: int = 0,
         expected_hand: int | None = None,
         expected_phase: str | None = None,
+        expected_turn_seq: int | None = None,
     ) -> None:
         if self._board_message is None and interaction.message is not None:
             self._board_message = interaction.message
@@ -608,9 +667,9 @@ class PokerTableView(discord.ui.View):
                 )
                 return
             if (
-                expected_hand is not None and self.table.hand_number != expected_hand
-            ) or (
-                expected_phase is not None and self.table.phase != expected_phase
+                (expected_hand is not None and self.table.hand_number != expected_hand)
+                or (expected_phase is not None and self.table.phase != expected_phase)
+                or (expected_turn_seq is not None and self._turn_seq != expected_turn_seq)
             ):
                 await safe_discord_call(
                     lambda: interaction.followup.send(
@@ -646,6 +705,7 @@ class PokerTableView(discord.ui.View):
                 )
                 return
 
+            self._turn_seq += 1
             self._post_action_housekeeping()
             embed = self.build_embed()
             view_arg: discord.ui.View | None = None if self.is_closed else self
@@ -696,6 +756,7 @@ class PokerTableView(discord.ui.View):
                 is_bet,
                 expected_hand=self.table.hand_number,
                 expected_phase=self.table.phase,
+                expected_turn_seq=self._turn_seq,
             )
         await interaction.response.send_modal(modal)
 
@@ -748,6 +809,9 @@ class PokerTableView(discord.ui.View):
                 return
             try:
                 self.table.start_hand()
+                self._turn_seq += 1
+                if self.table.get_player(self.host_id) is None and self.table.players:
+                    self.host_id = self.table.players[0].user_id
             except ValueError as exc:
                 self._close_and_cashout_all()
                 self._build_controls()
@@ -905,6 +969,8 @@ class PokerLobbyView(discord.ui.View):
         host_id: int,
         buy_in: int,
         small_blind: int,
+        escrow_prefix: str | None = None,
+        host_escrow_registered: bool = False,
     ) -> None:
         super().__init__(timeout=300)
         self.bot = bot
@@ -916,8 +982,8 @@ class PokerLobbyView(discord.ui.View):
         self.lock = asyncio.Lock()
         self.is_closed = False
         self._lobby_message: discord.Message | None = None
-        self._escrow_prefix = f"poker:{uuid.uuid4().hex[:12]}:"
-        if self.buy_in > 0:
+        self._escrow_prefix = escrow_prefix or f"poker:{uuid.uuid4().hex[:12]}:"
+        if self.buy_in > 0 and not host_escrow_registered:
             upsert = getattr(self.bot.storage, "upsert_game_escrow", None)
             if callable(upsert):
                 upsert(
@@ -971,10 +1037,19 @@ class PokerLobbyView(discord.ui.View):
             return False
         self.players.remove(user_id)
         if self.is_real_tadocoin:
-            del_esc = getattr(self.bot.storage, "delete_game_escrow", None)
-            if callable(del_esc):
-                del_esc(f"{self._escrow_prefix}{user_id}")
-            self.bot.storage.add_tadocoin(self.guild_id, user_id, self.buy_in)
+            refund_single = getattr(self.bot.storage, "refund_single_game_escrow", None)
+            if callable(refund_single):
+                refund_single(
+                    f"{self._escrow_prefix}{user_id}",
+                    self.guild_id,
+                    user_id,
+                    self.buy_in,
+                )
+            else:
+                del_esc = getattr(self.bot.storage, "delete_game_escrow", None)
+                if callable(del_esc):
+                    del_esc(f"{self._escrow_prefix}{user_id}")
+                self.bot.storage.add_tadocoin(self.guild_id, user_id, self.buy_in)
         return True
 
     def _refund_all_players(self) -> None:
@@ -982,11 +1057,18 @@ class PokerLobbyView(discord.ui.View):
         to_refund = list(self.players)
         self.players.clear()
         if self.is_real_tadocoin:
-            del_prefix = getattr(self.bot.storage, "delete_game_escrows_by_prefix", None)
-            if callable(del_prefix):
-                del_prefix(self._escrow_prefix)
-            for uid in to_refund:
-                self.bot.storage.add_tadocoin(self.guild_id, uid, self.buy_in)
+            settle = getattr(self.bot.storage, "settle_game_escrows", None)
+            if callable(settle):
+                settle(
+                    self._escrow_prefix,
+                    [(self.guild_id, uid, self.buy_in) for uid in to_refund],
+                )
+            else:
+                del_prefix = getattr(self.bot.storage, "delete_game_escrows_by_prefix", None)
+                if callable(del_prefix):
+                    del_prefix(self._escrow_prefix)
+                for uid in to_refund:
+                    self.bot.storage.add_tadocoin(self.guild_id, uid, self.buy_in)
 
     @property
     def is_real_tadocoin(self) -> bool:
@@ -1058,9 +1140,29 @@ class PokerLobbyView(discord.ui.View):
                 )
                 return
             if self.is_real_tadocoin:
-                ok, bal = self.bot.storage.try_spend_tadocoin(
-                    self.guild_id, interaction.user.id, self.buy_in
-                )
+                spend_escrow = getattr(self.bot.storage, "try_spend_and_upsert_escrow", None)
+                if callable(spend_escrow):
+                    ok, bal = spend_escrow(
+                        self.guild_id,
+                        interaction.user.id,
+                        self.buy_in,
+                        f"{self._escrow_prefix}{interaction.user.id}",
+                        "poker",
+                    )
+                else:
+                    ok, bal = self.bot.storage.try_spend_tadocoin(
+                        self.guild_id, interaction.user.id, self.buy_in
+                    )
+                    if ok:
+                        upsert = getattr(self.bot.storage, "upsert_game_escrow", None)
+                        if callable(upsert):
+                            upsert(
+                                f"{self._escrow_prefix}{interaction.user.id}",
+                                self.guild_id,
+                                interaction.user.id,
+                                self.buy_in,
+                                "poker",
+                            )
                 if not ok:
                     await safe_discord_call(
                         lambda: interaction.followup.send(
@@ -1070,16 +1172,6 @@ class PokerLobbyView(discord.ui.View):
                         context="poker.lobby_insufficient",
                     )
                     return
-            if self.is_real_tadocoin:
-                upsert = getattr(self.bot.storage, "upsert_game_escrow", None)
-                if callable(upsert):
-                    upsert(
-                        f"{self._escrow_prefix}{interaction.user.id}",
-                        self.guild_id,
-                        interaction.user.id,
-                        self.buy_in,
-                        "poker",
-                    )
             self.players.append(interaction.user.id)
             try:
                 await interaction.edit_original_response(
@@ -1248,7 +1340,7 @@ class PokerLobbyView(discord.ui.View):
                 )
                 try:
                     await self._lobby_message.edit(embed=embed, view=None)
-                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                     pass
 
 
@@ -1302,9 +1394,22 @@ class PokerModeSelectView(discord.ui.View):
                 ephemeral=True,
             )
             return
-        ok, bal = self.bot.storage.try_spend_tadocoin(
-            self.guild_id, self.host_id, self.buy_in
-        )
+        escrow_prefix = f"poker:{uuid.uuid4().hex[:12]}:"
+        spend_escrow = getattr(self.bot.storage, "try_spend_and_upsert_escrow", None)
+        host_escrow_registered = False
+        if callable(spend_escrow):
+            ok, bal = spend_escrow(
+                self.guild_id,
+                self.host_id,
+                self.buy_in,
+                f"{escrow_prefix}{self.host_id}",
+                "poker",
+            )
+            host_escrow_registered = ok
+        else:
+            ok, bal = self.bot.storage.try_spend_tadocoin(
+                self.guild_id, self.host_id, self.buy_in
+            )
         if not ok:
             await interaction.response.send_message(
                 f"タドコインが足りないゾ！（必要: **{self.buy_in:,}** / 所持: **{bal:,}**）",
@@ -1319,6 +1424,8 @@ class PokerModeSelectView(discord.ui.View):
             self.host_id,
             buy_in=self.buy_in,
             small_blind=self.small_blind,
+            escrow_prefix=escrow_prefix,
+            host_escrow_registered=host_escrow_registered,
         )
         lobby._lobby_message = interaction.message
         try:
@@ -1365,7 +1472,7 @@ class PokerModeSelectView(discord.ui.View):
             await interaction.response.edit_message(
                 embed=table_view.build_embed(), view=table_view
             )
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             table_view.is_closed = True
             table_view.stop()
 

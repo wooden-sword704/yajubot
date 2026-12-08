@@ -197,7 +197,7 @@ class OmikujiCog(commands.Cog):
 
         try:
             await interaction.response.defer()
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             return
 
         today_jst = get_today_jst_str()
@@ -232,13 +232,34 @@ class OmikujiCog(commands.Cog):
             if forced_tier is not None:
                 self.bot.debug_next_omikuji_tier = None
             result = draw_omikuji(forced_tier_name=forced_tier)
-            drawn_at = self.bot.storage.record_omikuji_draw(
-                guild.id, interaction.user.id, today_jst, result.tier.name
-            )
             delta = get_omikuji_tadocoin_delta(result.tier.name)
-            new_balance = self.bot.storage.add_tadocoin(
-                guild.id, interaction.user.id, delta
-            )
+            draw_atomic = getattr(self.bot.storage, "try_draw_omikuji_atomic", None)
+            if not self.DEBUG_NO_COOLDOWN and callable(draw_atomic):
+                ok_draw, new_balance = draw_atomic(
+                    guild.id, interaction.user.id, today_jst, result.tier.name, delta
+                )
+                if not ok_draw:
+                    try:
+                        await interaction.delete_original_response()
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                        pass
+                    try:
+                        await interaction.followup.send(
+                            "今日はもうおみくじを引いたゾ！また明日（0:00 JST 以降）に引いてくれよな～頼むよ～",
+                            ephemeral=True,
+                        )
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                        pass
+                    return
+                rec = self.bot.storage.get_omikuji_today(guild.id, interaction.user.id, today_jst)
+                drawn_at = rec[1] if rec is not None else today_jst
+            else:
+                drawn_at = self.bot.storage.record_omikuji_draw(
+                    guild.id, interaction.user.id, today_jst, result.tier.name
+                )
+                new_balance = self.bot.storage.add_tadocoin(
+                    guild.id, interaction.user.id, delta
+                )
             embed, image_file = await asyncio.to_thread(
                 build_omikuji_embed,
                 interaction.user,
@@ -254,7 +275,7 @@ class OmikujiCog(commands.Cog):
                     )
                 else:
                     await interaction.edit_original_response(embed=embed)
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 pass
 
 
