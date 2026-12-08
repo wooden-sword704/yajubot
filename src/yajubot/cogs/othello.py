@@ -6,6 +6,7 @@ import asyncio
 import io
 import logging
 import random
+import uuid
 import weakref
 
 import aiohttp
@@ -77,6 +78,7 @@ class OthelloBoardView(discord.ui.View):
         bet: int = 0,
         is_practice: bool = False,
         ai_difficulty: str = "normal",
+        escrow_prefix: str | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.bot = bot
@@ -85,6 +87,7 @@ class OthelloBoardView(discord.ui.View):
         self.bet = bet
         self.is_practice = is_practice
         self.ai_difficulty = ai_difficulty
+        self._escrow_prefix = escrow_prefix
         self.lock = asyncio.Lock()
         self.last_note: str = "置きたいマスを下のドロップダウンから選んでくれよな〜"
         self._payout_done = False
@@ -155,6 +158,10 @@ class OthelloBoardView(discord.ui.View):
         if self.bet <= 0 or self.is_practice:
             return ""
         self._payout_done = True
+        if self._escrow_prefix:
+            del_esc = getattr(self.bot.storage, "delete_game_escrows_by_prefix", None)
+            if callable(del_esc):
+                del_esc(self._escrow_prefix)
         total_pot = self.bet * 2
 
         if self.game.is_aborted and self.game.aborted_by is not None:
@@ -443,6 +450,17 @@ class OthelloLobbyView(discord.ui.View):
         self.lock = asyncio.Lock()
         self.is_closed = False
         self._lobby_message: discord.Message | None = None
+        self._escrow_prefix = f"othello:{uuid.uuid4().hex[:12]}:"
+        if self.bet > 0:
+            upsert = getattr(self.bot.storage, "upsert_game_escrow", None)
+            if callable(upsert):
+                upsert(
+                    f"{self._escrow_prefix}{host_id}",
+                    self.guild_id,
+                    host_id,
+                    self.bet,
+                    "othello",
+                )
         _ACTIVE_OTHELLO_LOBBIES.add(self)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -487,6 +505,9 @@ class OthelloLobbyView(discord.ui.View):
             return False
         self.players.remove(user_id)
         if self.bet > 0:
+            del_esc = getattr(self.bot.storage, "delete_game_escrow", None)
+            if callable(del_esc):
+                del_esc(f"{self._escrow_prefix}{user_id}")
             self.bot.storage.add_tadocoin(self.guild_id, user_id, self.bet)
         return True
 
@@ -495,6 +516,9 @@ class OthelloLobbyView(discord.ui.View):
         to_refund = list(self.players)
         self.players.clear()
         if self.bet > 0:
+            del_prefix = getattr(self.bot.storage, "delete_game_escrows_by_prefix", None)
+            if callable(del_prefix):
+                del_prefix(self._escrow_prefix)
             for uid in to_refund:
                 self.bot.storage.add_tadocoin(self.guild_id, uid, self.bet)
 
@@ -564,6 +588,16 @@ class OthelloLobbyView(discord.ui.View):
                         context="othello.lobby_insufficient",
                     )
                     return
+            if self.bet > 0:
+                upsert = getattr(self.bot.storage, "upsert_game_escrow", None)
+                if callable(upsert):
+                    upsert(
+                        f"{self._escrow_prefix}{interaction.user.id}",
+                        self.guild_id,
+                        interaction.user.id,
+                        self.bet,
+                        "othello",
+                    )
             self.players.append(interaction.user.id)
             try:
                 await interaction.edit_original_response(
@@ -691,7 +725,12 @@ class OthelloLobbyView(discord.ui.View):
             self.stop()
 
             board_view = OthelloBoardView(
-                self.bot, self.guild_id, game, bet=self.bet, is_practice=False
+                self.bot,
+                self.guild_id,
+                game,
+                bet=self.bet,
+                is_practice=False,
+                escrow_prefix=self._escrow_prefix,
             )
             board_view._board_message = interaction.message
             png_bytes = await asyncio.to_thread(render_board_png, game)
@@ -704,6 +743,16 @@ class OthelloLobbyView(discord.ui.View):
                 board_view.game.is_aborted = True
                 board_view._settle_bets_if_needed()
                 board_view.stop()
+                abort_embed = discord.Embed(
+                    title="オセロ対局中止",
+                    description="通信エラーにより対局開始を完了できなかったため、賭け金を返金したゾ。",
+                    color=discord.Color.dark_grey(),
+                )
+                if self._lobby_message is not None:
+                    await safe_discord_call(
+                        lambda: self._lobby_message.edit(embed=abort_embed, view=None),  # type: ignore[union-attr]
+                        context="othello.start_abort_edit",
+                    )
 
 
 class OthelloModeSelectView(discord.ui.View):

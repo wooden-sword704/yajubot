@@ -127,31 +127,58 @@ class GeneralCog(commands.Cog):
         interaction: discord.Interaction,
         kenja_responses: tuple[str, ...],
         reward_reason: str,
+        *,
+        action_key: str = "kenja",
     ) -> int | None:
         """賢者タイム中なら警告と前回獲得量を返して None、そうでなければ新たな賢者タイムを設定し獲得タドコイン量を返す。"""
-        now = time.monotonic()
-        key = (interaction.guild_id or 0, interaction.user.id)
+        now_mono = time.monotonic()
+        now_wall = time.time()
+        guild_id = interaction.guild_id
+        key = (guild_id or 0, interaction.user.id)
         entry = cooldown_map.get(key)
-        if entry is not None and now < entry[0]:
+        if entry is not None and now_mono < entry[0]:
             until, last_reward = entry
-            rem_min = max(1, math.ceil((until - now) / 60.0))
+            rem_min = max(1, math.ceil((until - now_mono) / 60.0))
             msg = random.choice(kenja_responses).format(minutes=rem_min)
             if last_reward > 0:
                 msg += f"\n（前回の獲得: **{last_reward:,}** タドコイン — {reward_reason}）"
             await interaction.response.send_message(msg, ephemeral=True)
             return None
 
+        if guild_id is not None:
+            get_cd = getattr(self.bot.storage, "get_user_cooldown", None)
+            if callable(get_cd):
+                persisted = get_cd(guild_id, interaction.user.id, action_key)
+                if persisted is not None and now_wall < persisted[0]:
+                    until_wall, last_reward = persisted
+                    rem_min = max(1, math.ceil((until_wall - now_wall) / 60.0))
+                    cooldown_map[key] = (now_mono + (until_wall - now_wall), last_reward)
+                    msg = random.choice(kenja_responses).format(minutes=rem_min)
+                    if last_reward > 0:
+                        msg += f"\n（前回の獲得: **{last_reward:,}** タドコイン — {reward_reason}）"
+                    await interaction.response.send_message(msg, ephemeral=True)
+                    return None
+
         kenja_minutes = random.randint(10, 240)
         # CT が短いほど少なく(10分→100)、長いほど多く(240分→500)
         reward = round(100 + (kenja_minutes - 10) * 400 / (240 - 10))
-        if interaction.guild_id is not None:
-            self.bot.storage.add_tadocoin(interaction.guild_id, interaction.user.id, reward)
+        if guild_id is not None:
+            self.bot.storage.add_tadocoin(guild_id, interaction.user.id, reward)
+            set_cd = getattr(self.bot.storage, "set_user_cooldown", None)
+            if callable(set_cd):
+                set_cd(
+                    guild_id,
+                    interaction.user.id,
+                    action_key,
+                    now_wall + kenja_minutes * 60.0,
+                    last_reward=reward,
+                )
         else:
             reward = 0
 
-        cooldown_map[key] = (now + kenja_minutes * 60.0, reward)
+        cooldown_map[key] = (now_mono + kenja_minutes * 60.0, reward)
         if len(cooldown_map) > 5000:
-            stale = [k for k, (ts, _) in cooldown_map.items() if ts <= now]
+            stale = [k for k, (ts, _) in cooldown_map.items() if ts <= now_mono]
             for k in stale:
                 del cooldown_map[k]
             while len(cooldown_map) > 5000:
@@ -162,7 +189,11 @@ class GeneralCog(commands.Cog):
     async def chinpokodance(self, interaction: discord.Interaction) -> None:
         reason = "オナアキのチンポコダンスの衝撃で財布から飛んで行った"
         reward = await self._try_enter_kenja(
-            self._kenja_until, interaction, CHINPOKO_KENJA_RESPONSES, reason
+            self._kenja_until,
+            interaction,
+            CHINPOKO_KENJA_RESPONSES,
+            reason,
+            action_key="chinpokodance",
         )
         if reward is None:
             return
@@ -175,7 +206,11 @@ class GeneralCog(commands.Cog):
     async def ikisugi(self, interaction: discord.Interaction) -> None:
         reason = "野獣先輩が屋上に忘れた財布から取ってきた"
         reward = await self._try_enter_kenja(
-            self._ikisugi_until, interaction, IKISUGI_KENJA_RESPONSES, reason
+            self._ikisugi_until,
+            interaction,
+            IKISUGI_KENJA_RESPONSES,
+            reason,
+            action_key="ikisugi",
         )
         if reward is None:
             return

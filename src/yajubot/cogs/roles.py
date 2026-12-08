@@ -68,7 +68,50 @@ class RolePermissionInspection:
         return not self.blocked_reasons and bool(self.warning_permissions)
 
 
-def inspect_self_role(role: discord.Role) -> RolePermissionInspection:
+_NOTABLE_CHANNEL_OVERWRITE_PERMS: tuple[str, ...] = (
+    "view_channel",
+    "manage_channels",
+    "manage_permissions",
+    "manage_roles",
+    "manage_messages",
+    "manage_webhooks",
+    "manage_threads",
+    "mention_everyone",
+    "mute_members",
+    "deafen_members",
+    "move_members",
+)
+
+
+def _find_role_channel_overwrites(
+    guild: discord.Guild, role: discord.Role
+) -> list[str]:
+    """チャンネル固有の PermissionOverwrite で許可されている注目権限を列挙する。"""
+    findings: list[str] = []
+    channels = getattr(guild, "channels", None)
+    if not channels:
+        return findings
+    for ch in channels:
+        overwrites = getattr(ch, "overwrites", None)
+        if not isinstance(overwrites, dict) or role not in overwrites:
+            continue
+        ow = overwrites[role]
+        allowed = [
+            perm
+            for perm in _NOTABLE_CHANNEL_OVERWRITE_PERMS
+            if getattr(ow, perm, None) is True
+        ]
+        if allowed:
+            ch_name = getattr(ch, "name", str(getattr(ch, "id", "?")))
+            findings.append(f"#{ch_name}({','.join(allowed)})")
+            if len(findings) >= 10:
+                break
+    return findings
+
+
+def inspect_self_role(
+    role: discord.Role, *, guild: discord.Guild | None = None
+) -> RolePermissionInspection:
     """ロールが自己付け外し対象として安全か検査する。"""
     result = RolePermissionInspection()
     if role.is_default():
@@ -99,6 +142,13 @@ def inspect_self_role(role: discord.Role) -> RolePermissionInspection:
         else:
             result.warning_permissions.append(f"permissions={role.permissions.value}")
 
+    if not result.blocked_reasons and guild is not None:
+        ow_findings = _find_role_channel_overwrites(guild, role)
+        if ow_findings:
+            result.warning_permissions.extend(
+                f"channel_overwrite:{item}" for item in ow_findings
+            )
+
     return result
 
 
@@ -111,7 +161,10 @@ def _get_privileged_role_ids(settings: GuildSettings) -> set[int]:
 
 
 async def _fetch_fresh_member(
-    guild: discord.Guild, user: discord.abc.User
+    guild: discord.Guild,
+    user: discord.abc.User,
+    *,
+    allow_fallback: bool = True,
 ) -> discord.Member | None:
     """intents.members=False 環境でも最新の所持ロールを取得するため API 優先で Member を取得する。"""
     try:
@@ -124,6 +177,8 @@ async def _fetch_fresh_member(
         aiohttp.ClientError,
         TimeoutError,
     ):
+        if not allow_fallback:
+            return None
         if isinstance(user, discord.Member):
             return user
         return guild.get_member(user.id)
@@ -419,8 +474,23 @@ class SelfRoleToggleView(discord.ui.View):
         values = list(interaction.data.get("values", [])) if interaction.data else []
 
         async with _get_role_user_lock(guild.id, interaction.user.id):
-            member = await _fetch_fresh_member(guild, interaction.user)
+            member = await _fetch_fresh_member(
+                guild, interaction.user, allow_fallback=False
+            )
             if member is None:
+                try:
+                    await interaction.followup.send(
+                        "最新のロール情報を取得できなかったゾ。時間をおいて再度試してくれよな～",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                    TimeoutError,
+                ):
+                    pass
                 return
             eligible_roles, current_role_ids = resolve_user_eligible_roles(
                 self.bot.storage, guild, member
@@ -459,7 +529,33 @@ class SelfRoleToggleView(discord.ui.View):
             # 途中失敗時に先行成功ロールの履歴・表示が壊れないよう1ロールずつ処理する
             try:
                 for role in to_add:
-                    await member.add_roles(role, reason="/role によるロール付与")
+                    try:
+                        await member.add_roles(role, reason="/role によるロール付与")
+                    except (
+                        discord.HTTPException,
+                        discord.RateLimited,
+                        aiohttp.ClientError,
+                        TimeoutError,
+                    ) as exc:
+                        if isinstance(exc, discord.Forbidden):
+                            raise
+                        # 通信断で付与だけ成功していた場合は履歴の残留を防ぐため最新状態を再確認する
+                        checked = await _fetch_fresh_member(
+                            guild, member, allow_fallback=False
+                        )
+                        if checked is not None and any(
+                            r.id == role.id for r in checked.roles
+                        ):
+                            member = checked
+                            added_roles.append(role)
+                            await asyncio.to_thread(
+                                self.bot.storage.remove_user_toggleable_roles,
+                                guild.id,
+                                member.id,
+                                [role.id],
+                            )
+                            continue
+                        raise
                     added_roles.append(role)
                     await asyncio.to_thread(
                         self.bot.storage.remove_user_toggleable_roles,
@@ -495,6 +591,30 @@ class SelfRoleToggleView(discord.ui.View):
                                 member.id,
                                 [role.id],
                             )
+                        raise
+                    except (
+                        discord.HTTPException,
+                        discord.RateLimited,
+                        aiohttp.ClientError,
+                        TimeoutError,
+                    ):
+                        # 通信エラー時に実際には未解除だった場合は先行記録した履歴を巻き戻す
+                        checked = await _fetch_fresh_member(
+                            guild, member, allow_fallback=False
+                        )
+                        if checked is not None:
+                            member = checked
+                            if not any(r.id == role.id for r in checked.roles):
+                                prev_recorded.add(role.id)
+                                removed_roles.append(role)
+                                continue
+                            if not was_recorded:
+                                await asyncio.to_thread(
+                                    self.bot.storage.remove_user_toggleable_roles,
+                                    guild.id,
+                                    member.id,
+                                    [role.id],
+                                )
                         raise
                     prev_recorded.add(role.id)
                     removed_roles.append(role)
@@ -804,8 +924,23 @@ class OneTimeRoleShopView(discord.ui.View):
             return
 
         async with _get_role_user_lock(guild.id, interaction.user.id):
-            member = await _fetch_fresh_member(guild, interaction.user)
+            member = await _fetch_fresh_member(
+                guild, interaction.user, allow_fallback=False
+            )
             if member is None:
+                try:
+                    await interaction.followup.send(
+                        "最新のロール情報を取得できなかったゾ。時間をおいて再度試してくれよな～",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                    TimeoutError,
+                ):
+                    pass
                 return
             settings = self.bot.storage.get_guild_settings(guild.id)
             privileged_ids = _get_privileged_role_ids(settings)
@@ -1059,6 +1194,12 @@ class RoleMenuView(discord.ui.View):
         if guild is None or not isinstance(interaction.user, discord.Member):
             await interaction.response.send_message(
                 "サーバー内のチャンネルでのみ利用できるゾ。", ephemeral=True
+            )
+            return
+        if not is_user_allowed_in_guild(interaction.user, self.bot.storage, guild.id):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
             )
             return
         await interaction.response.edit_message(

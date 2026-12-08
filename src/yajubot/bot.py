@@ -296,7 +296,13 @@ class YajuBot(commands.Bot):
             return []
 
     async def setup_hook(self) -> None:
-        """起動時初期化フック: イベント・コマンドの読み込みとコマンド同期を行う。"""
+        """起動時初期化フック: 未精算エスクロー返金・拡張読み込み・コマンド同期を行う。"""
+        refunded = self.storage.refund_all_game_escrows()
+        if refunded:
+            logger.warning(
+                "前回異常終了時に未精算だったゲーム賭け金エスクロー %d 件を返金しました。",
+                len(refunded),
+            )
         base_dir = Path(__file__).resolve().parent
         await self.load_extensions_from("yajubot.events", base_dir / "events")
         await self.load_extensions_from("yajubot.cogs", base_dir / "cogs")

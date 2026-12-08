@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 import random
 import weakref
 
@@ -131,6 +132,7 @@ class PokerTableView(discord.ui.View):
         is_real_tadocoin: bool,
         is_practice: bool = False,
         board_message: discord.Message | None = None,
+        escrow_prefix: str | None = None,
     ) -> None:
         super().__init__(timeout=1800)
         self.bot = bot
@@ -140,6 +142,7 @@ class PokerTableView(discord.ui.View):
         self.is_real_tadocoin = is_real_tadocoin
         self.is_practice = is_practice
         self._board_message: discord.Message | None = board_message
+        self._escrow_prefix = escrow_prefix
         self.lock = asyncio.Lock()
         self._turn_timer_task: asyncio.Task[None] | None = None
         self.is_closed = False
@@ -280,10 +283,33 @@ class PokerTableView(discord.ui.View):
                 except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
                     pass
 
+    def _sync_table_escrows(self) -> None:
+        if not self.is_real_tadocoin or not self._escrow_prefix:
+            return
+        upsert = getattr(self.bot.storage, "upsert_game_escrow", None)
+        if not callable(upsert):
+            return
+        in_active_hand = self.table.phase not in ("WAITING", "SHOWDOWN")
+        for p in self.table.players:
+            if p.user_id in self._cashed_out_ids:
+                continue
+            amount = p.chips + (p.total_bet if in_active_hand else 0)
+            upsert(
+                f"{self._escrow_prefix}{p.user_id}",
+                self.guild_id,
+                p.user_id,
+                amount,
+                "poker",
+            )
+
     def _refund_player(self, user_id: int, chips: int) -> None:
         if user_id in self._cashed_out_ids:
             return
         self._cashed_out_ids.add(user_id)
+        if self._escrow_prefix:
+            del_esc = getattr(self.bot.storage, "delete_game_escrow", None)
+            if callable(del_esc):
+                del_esc(f"{self._escrow_prefix}{user_id}")
         if self.is_real_tadocoin and chips > 0:
             self.bot.storage.add_tadocoin(self.guild_id, user_id, chips)
 
@@ -296,6 +322,10 @@ class PokerTableView(discord.ui.View):
                 p.total_bet = 0
                 p.street_bet = 0
             self._refund_player(p.user_id, refund)
+        if self._escrow_prefix:
+            del_prefix = getattr(self.bot.storage, "delete_game_escrows_by_prefix", None)
+            if callable(del_prefix):
+                del_prefix(self._escrow_prefix)
         if in_active_hand:
             self.table.pot = 0
         self.stop()
@@ -307,6 +337,8 @@ class PokerTableView(discord.ui.View):
             survivors = [p for p in self.table.players if p.chips > 0]
             if len(survivors) < MIN_POKER_PLAYERS:
                 self._close_and_cashout_all()
+            else:
+                self._sync_table_escrows()
         self._build_controls()
         self._restart_turn_timer()
 
@@ -884,6 +916,17 @@ class PokerLobbyView(discord.ui.View):
         self.lock = asyncio.Lock()
         self.is_closed = False
         self._lobby_message: discord.Message | None = None
+        self._escrow_prefix = f"poker:{uuid.uuid4().hex[:12]}:"
+        if self.buy_in > 0:
+            upsert = getattr(self.bot.storage, "upsert_game_escrow", None)
+            if callable(upsert):
+                upsert(
+                    f"{self._escrow_prefix}{host_id}",
+                    self.guild_id,
+                    host_id,
+                    self.buy_in,
+                    "poker",
+                )
         _ACTIVE_POKER_LOBBIES.add(self)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -928,6 +971,9 @@ class PokerLobbyView(discord.ui.View):
             return False
         self.players.remove(user_id)
         if self.is_real_tadocoin:
+            del_esc = getattr(self.bot.storage, "delete_game_escrow", None)
+            if callable(del_esc):
+                del_esc(f"{self._escrow_prefix}{user_id}")
             self.bot.storage.add_tadocoin(self.guild_id, user_id, self.buy_in)
         return True
 
@@ -936,6 +982,9 @@ class PokerLobbyView(discord.ui.View):
         to_refund = list(self.players)
         self.players.clear()
         if self.is_real_tadocoin:
+            del_prefix = getattr(self.bot.storage, "delete_game_escrows_by_prefix", None)
+            if callable(del_prefix):
+                del_prefix(self._escrow_prefix)
             for uid in to_refund:
                 self.bot.storage.add_tadocoin(self.guild_id, uid, self.buy_in)
 
@@ -1021,6 +1070,16 @@ class PokerLobbyView(discord.ui.View):
                         context="poker.lobby_insufficient",
                     )
                     return
+            if self.is_real_tadocoin:
+                upsert = getattr(self.bot.storage, "upsert_game_escrow", None)
+                if callable(upsert):
+                    upsert(
+                        f"{self._escrow_prefix}{interaction.user.id}",
+                        self.guild_id,
+                        interaction.user.id,
+                        self.buy_in,
+                        "poker",
+                    )
             self.players.append(interaction.user.id)
             try:
                 await interaction.edit_original_response(
@@ -1145,6 +1204,7 @@ class PokerLobbyView(discord.ui.View):
                 table,
                 is_real_tadocoin=self.is_real_tadocoin,
                 board_message=interaction.message,
+                escrow_prefix=self._escrow_prefix,
             )
             try:
                 await interaction.edit_original_response(
@@ -1152,6 +1212,18 @@ class PokerLobbyView(discord.ui.View):
                 )
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 table_view._close_and_cashout_all()
+                abort_embed = discord.Embed(
+                    title="🃏 ポーカー開始中止",
+                    description="通信エラーによりゲーム開始を完了できなかったため、参加費を全員に返金したゾ。"
+                    if self.is_real_tadocoin
+                    else "通信エラーによりゲーム開始を完了できなかったゾ。",
+                    color=discord.Color.dark_grey(),
+                )
+                if self._lobby_message is not None:
+                    await safe_discord_call(
+                        lambda: self._lobby_message.edit(embed=abort_embed, view=None),  # type: ignore[union-attr]
+                        context="poker.start_abort_edit",
+                    )
 
     @discord.ui.button(label="ルール・役一覧", emoji="📖", style=discord.ButtonStyle.secondary)
     async def help_button(

@@ -23,7 +23,23 @@ from cryptography.fernet import Fernet, InvalidToken, MultiFernet
 logger = logging.getLogger(__name__)
 
 # サーバーロール設定に関わらず常に管理操作を許可する例外ユーザー ID (wooden_sword.704)
-OWNER_USER_ID: int = 1108317459125121096
+# 環境変数 BOT_OWNER_USER_ID が正の整数で指定されていればそちらを優先する
+DEFAULT_OWNER_USER_ID: int = 1108317459125121096
+
+
+def _resolve_owner_user_id() -> int:
+    raw = os.environ.get("BOT_OWNER_USER_ID", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_OWNER_USER_ID
+
+
+OWNER_USER_ID: int = _resolve_owner_user_id()
 
 DEFAULT_DB_PATH = Path("data/yajubot.db")
 DEFAULT_KEY_PATH = Path("data/.log_key")
@@ -751,6 +767,30 @@ class ProxyStorage:
                 );
                 """
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS game_escrows (
+                    escrow_id TEXT PRIMARY KEY,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    amount INTEGER NOT NULL,
+                    game_type TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_cooldowns (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    action_key TEXT NOT NULL,
+                    until_ts REAL NOT NULL,
+                    last_reward INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (guild_id, user_id, action_key)
+                );
+                """
+            )
             self._enforce_record_limit_locked(force=True)
             self._conn.commit()
 
@@ -1048,19 +1088,20 @@ class ProxyStorage:
                     current_bal = int(row_bal["balance"]) if row_bal is not None else 0
                     return (False, 0, current_bal)
 
+                row_cur = self._conn.execute(
+                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                current_bal = int(row_cur["balance"]) if row_cur is not None else 0
+                new_bal = max(0, min(_SQLITE_INT64_MAX, current_bal + granted))
                 self._conn.execute(
                     """
                     INSERT INTO tadocoin_balances (guild_id, user_id, balance)
                     VALUES (?, ?, ?)
-                    ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = balance + excluded.balance
+                    ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
                     """,
-                    (guild_id, user_id, granted),
+                    (guild_id, user_id, new_bal),
                 )
-                row_bal = self._conn.execute(
-                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
-                    (guild_id, user_id),
-                ).fetchone()
-                new_bal = int(row_bal["balance"]) if row_bal is not None else granted
         return (True, granted, new_bal)
 
     def set_proxy_roles(self, guild_id: int, role_ids: list[int]) -> GuildSettings:
@@ -1563,13 +1604,13 @@ class ProxyStorage:
                         (gid,),
                     ).fetchall()
                     sub_plan_ids = {int(r["role_id"]) for r in sub_plan_rows}
-                    blocked_rids = (
+                    privileged_or_excluded = (
                         set(cur_gs.admin_role_ids)
                         | set(cur_gs.stage_mod_role_ids)
                         | set(cur_gs.proxy_role_ids)
-                        | sub_plan_ids
                         | extra_excluded
                     )
+                    blocked_rids = privileged_or_excluded | sub_plan_ids
 
                     raw_self_roles = gdata.get("self_assignable_role_ids", [])
                     if isinstance(raw_self_roles, list) and raw_self_roles:
@@ -1659,7 +1700,7 @@ class ProxyStorage:
                                     rid_int = int(rid)
                                 except (ValueError, TypeError):
                                     continue
-                                if rid_int in blocked_rids:
+                                if rid_int in privileged_or_excluded:
                                     continue
                                 cur = self._conn.execute(
                                     """
@@ -1758,6 +1799,150 @@ class ProxyStorage:
                     (guild_id, user_id, new_balance),
                 )
                 return True, new_balance
+
+    # --- ゲーム賭け金エスクロー（異常終了時の返金保護） ---
+
+    def upsert_game_escrow(
+        self,
+        escrow_id: str,
+        guild_id: int,
+        user_id: int,
+        amount: int,
+        game_type: str,
+    ) -> None:
+        val = int(amount)
+        now_str = _now_jst_str()
+        with self._lock:
+            if self._closed:
+                return
+            with self._immediate_tx_locked():
+                if val <= 0:
+                    self._conn.execute(
+                        "DELETE FROM game_escrows WHERE escrow_id = ?",
+                        (escrow_id,),
+                    )
+                else:
+                    self._conn.execute(
+                        """
+                        INSERT INTO game_escrows (escrow_id, guild_id, user_id, amount, game_type, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(escrow_id) DO UPDATE SET
+                            amount = excluded.amount,
+                            created_at = excluded.created_at
+                        """,
+                        (escrow_id, guild_id, user_id, val, game_type, now_str),
+                    )
+
+    def delete_game_escrow(self, escrow_id: str) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    "DELETE FROM game_escrows WHERE escrow_id = ?",
+                    (escrow_id,),
+                )
+
+    def delete_game_escrows_by_prefix(self, prefix: str) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    "DELETE FROM game_escrows WHERE escrow_id LIKE ?",
+                    (f"{prefix}%",),
+                )
+
+    def refund_all_game_escrows(self) -> list[tuple[int, int, int, str]]:
+        """未精算のゲーム賭け金エスクローをすべてタドコイン残高へ原子的に返金する。"""
+        refunded: list[tuple[int, int, int, str]] = []
+        with self._lock:
+            if self._closed:
+                return refunded
+            with self._immediate_tx_locked():
+                rows = self._conn.execute(
+                    "SELECT guild_id, user_id, amount, game_type FROM game_escrows"
+                ).fetchall()
+                for row in rows:
+                    gid = int(row["guild_id"])
+                    uid = int(row["user_id"])
+                    amt = int(row["amount"])
+                    gtype = str(row["game_type"])
+                    if amt <= 0:
+                        continue
+                    bal_row = self._conn.execute(
+                        "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                        (gid, uid),
+                    ).fetchone()
+                    cur_bal = int(bal_row["balance"]) if bal_row is not None else 0
+                    new_bal = max(0, min(_SQLITE_INT64_MAX, cur_bal + amt))
+                    self._conn.execute(
+                        """
+                        INSERT INTO tadocoin_balances (guild_id, user_id, balance)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
+                        """,
+                        (gid, uid, new_bal),
+                    )
+                    refunded.append((gid, uid, amt, gtype))
+                if rows:
+                    self._conn.execute("DELETE FROM game_escrows")
+        return refunded
+
+    # --- 永続クールダウン（再起動時の連打リセット防止） ---
+
+    def get_user_cooldown(
+        self, guild_id: int, user_id: int, action_key: str
+    ) -> tuple[float, int] | None:
+        with self._lock:
+            if self._closed:
+                return None
+            row = self._conn.execute(
+                """
+                SELECT until_ts, last_reward
+                FROM user_cooldowns
+                WHERE guild_id = ? AND user_id = ? AND action_key = ?
+                """,
+                (guild_id, user_id, action_key),
+            ).fetchone()
+        if row is None:
+            return None
+        return (float(row["until_ts"]), int(row["last_reward"]))
+
+    def set_user_cooldown(
+        self,
+        guild_id: int,
+        user_id: int,
+        action_key: str,
+        until_ts: float,
+        last_reward: int = 0,
+    ) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO user_cooldowns (guild_id, user_id, action_key, until_ts, last_reward)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, user_id, action_key) DO UPDATE SET
+                        until_ts = excluded.until_ts,
+                        last_reward = excluded.last_reward
+                    """,
+                    (guild_id, user_id, action_key, float(until_ts), int(last_reward)),
+                )
+
+    def delete_user_cooldown(
+        self, guild_id: int, user_id: int, action_key: str
+    ) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    "DELETE FROM user_cooldowns WHERE guild_id = ? AND user_id = ? AND action_key = ?",
+                    (guild_id, user_id, action_key),
+                )
 
     def get_tadocoin_leaderboard(
         self, guild_id: int, *, limit: int = 10

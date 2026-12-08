@@ -27,6 +27,7 @@ class BotConfig:
     guild_id: int | None = None
     log_level: str = "INFO"
     tatsu_api_key: str | None = field(default=None, repr=False)
+    owner_user_id: int | None = None
 
 
 def _parse_guild_id(raw_value: str | None) -> int | None:
@@ -91,10 +92,25 @@ def load_config(
     guild_id = _parse_guild_id(source.get("DISCORD_GUILD_ID"))
     log_level = _parse_log_level(source.get("LOG_LEVEL"))
     raw_tatsu_key = (source.get("TATSU_API_KEY") or "").strip() or None
+    raw_owner_id = (source.get("BOT_OWNER_USER_ID") or "").strip()
+    owner_user_id: int | None = None
+    if raw_owner_id:
+        try:
+            parsed_owner = int(raw_owner_id)
+        except ValueError as exc:
+            raise ConfigError(
+                "BOT_OWNER_USER_ID は正の整数（Discord ユーザー ID）で指定してください。"
+            ) from exc
+        if parsed_owner <= 0:
+            raise ConfigError(
+                "BOT_OWNER_USER_ID は正の整数（Discord ユーザー ID）で指定してください。"
+            )
+        owner_user_id = parsed_owner
 
     return BotConfig(
         token=raw_token,
         guild_id=guild_id,
         log_level=log_level,
         tatsu_api_key=raw_tatsu_key,
+        owner_user_id=owner_user_id,
     )

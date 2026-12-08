@@ -337,6 +337,7 @@ def extract_proxy_author_id(
     message: discord.Message,
     *,
     storage: ProxyStorage | None = None,
+    allowed_webhook_ids: set[int] | None = None,
 ) -> int | None:
     """メッセージがプロキシ送信（Webhook）されたものである場合、送信者ユーザー ID を抽出する。
 
@@ -351,10 +352,14 @@ def extract_proxy_author_id(
         if db_author_id is not None:
             return db_author_id
 
-    # 2. 不可視文字からの復元（一般ユーザーの通常メッセージによる偽装を防止）
+    # 2. 不可視文字からの復元（一般ユーザーおよび外部 Webhook による偽装を防止）
     webhook_id = getattr(message, "webhook_id", None)
     raw_content = getattr(message, "content", "")
-    if webhook_id is not None and isinstance(raw_content, str):
+    if (
+        webhook_id is not None
+        and isinstance(raw_content, str)
+        and (allowed_webhook_ids is None or webhook_id in allowed_webhook_ids)
+    ):
         decoded_id = decode_proxy_author_id(raw_content)
         if decoded_id is not None:
             return decoded_id
@@ -1607,7 +1612,13 @@ class ProxyCog(commands.Cog):
             return
 
         # プロキシメッセージ判定（DB 照合・不可視埋め込み ID・旧コンポーネント ID）
-        author_id = extract_proxy_author_id(message, storage=self.bot.storage)
+        cached_wh = _PROXY_WEBHOOK_CACHE.get(
+            getattr(interaction.channel, "parent_id", None) or interaction.channel.id
+        )
+        known_wh_ids = {cached_wh.id} if cached_wh is not None else None
+        author_id = extract_proxy_author_id(
+            message, storage=self.bot.storage, allowed_webhook_ids=known_wh_ids
+        )
 
         if author_id is None:
             # 該当メッセージがボット自身の通常メッセージか確認（待機パネル等）
@@ -1652,7 +1663,13 @@ class ProxyCog(commands.Cog):
             )
             return
 
-        author_id = extract_proxy_author_id(message, storage=self.bot.storage)
+        cached_wh = _PROXY_WEBHOOK_CACHE.get(
+            getattr(interaction.channel, "parent_id", None) or interaction.channel.id
+        )
+        known_wh_ids = {cached_wh.id} if cached_wh is not None else None
+        author_id = extract_proxy_author_id(
+            message, storage=self.bot.storage, allowed_webhook_ids=known_wh_ids
+        )
         if author_id is None:
             await interaction.response.send_message(
                 "これ代替送信メッセージじゃないやん！（編集でき）ないです",

@@ -840,6 +840,7 @@ class SelfRoleConfirmView(_AdminBaseView):
         self.bot = bot
         self.guild_id = guild_id
         self.pending_role_ids = pending_role_ids
+        self._in_progress = False
 
     @discord.ui.button(
         label="続行して設定を反映", style=discord.ButtonStyle.danger, row=0
@@ -853,51 +854,57 @@ class SelfRoleConfirmView(_AdminBaseView):
         guild = interaction.guild
         await interaction.response.defer()
         async with _get_admin_guild_lock(self.guild_id):
-            cur_settings = self.bot.storage.get_guild_settings(self.guild_id)
-            if guild is not None:
-                privileged_ids = (
-                    set(cur_settings.admin_role_ids)
-                    | set(cur_settings.stage_mod_role_ids)
-                    | set(cur_settings.proxy_role_ids)
-                )
-                sub_plan_ids = set(self.bot.storage.get_sub_role_plans(self.guild_id).keys())
-                for rid in self.pending_role_ids:
-                    role = guild.get_role(rid)
-                    if role is None:
-                        continue
-                    if rid in privileged_ids:
-                        await interaction.followup.send(
-                            f"{role.mention} は Bot 管理・モデレーター・発信許可ロールに指定されているため設定できないゾ。",
-                            ephemeral=True,
-                        )
-                        return
-                    if rid in sub_plan_ids:
-                        await interaction.followup.send(
-                            f"{role.mention} はサブスクロールに設定されているため付け外し対象には設定できないゾ。",
-                            ephemeral=True,
-                        )
-                        return
-                    if inspect_self_role(role).is_blocked:
-                        await interaction.followup.send(
-                            f"{role.mention} は高度な権限または管理対象外のため設定できないゾ。",
-                            ephemeral=True,
-                        )
-                        return
-                    hierarchy_err = _check_role_hierarchy(guild, interaction.user, role)
-                    if hierarchy_err is not None:
-                        await interaction.followup.send(
-                            hierarchy_err, ephemeral=True
-                        )
-                        return
+            if self.is_finished():
+                return
+            self._in_progress = True
+            try:
+                cur_settings = self.bot.storage.get_guild_settings(self.guild_id)
+                if guild is not None:
+                    privileged_ids = (
+                        set(cur_settings.admin_role_ids)
+                        | set(cur_settings.stage_mod_role_ids)
+                        | set(cur_settings.proxy_role_ids)
+                    )
+                    sub_plan_ids = set(self.bot.storage.get_sub_role_plans(self.guild_id).keys())
+                    for rid in self.pending_role_ids:
+                        role = guild.get_role(rid)
+                        if role is None:
+                            continue
+                        if rid in privileged_ids:
+                            await interaction.followup.send(
+                                f"{role.mention} は Bot 管理・モデレーター・発信許可ロールに指定されているため設定できないゾ。",
+                                ephemeral=True,
+                            )
+                            return
+                        if rid in sub_plan_ids:
+                            await interaction.followup.send(
+                                f"{role.mention} はサブスクロールに設定されているため付け外し対象には設定できないゾ。",
+                                ephemeral=True,
+                            )
+                            return
+                        if inspect_self_role(role).is_blocked:
+                            await interaction.followup.send(
+                                f"{role.mention} は高度な権限または管理対象外のため設定できないゾ。",
+                                ephemeral=True,
+                            )
+                            return
+                        hierarchy_err = _check_role_hierarchy(guild, interaction.user, role)
+                        if hierarchy_err is not None:
+                            await interaction.followup.send(
+                                hierarchy_err, ephemeral=True
+                            )
+                            return
 
-            merged_ids = _merge_selected_ids(
-                cur_settings.self_assignable_role_ids, self.pending_role_ids, remove=False
-            )
-            settings = await asyncio.to_thread(
-                self.bot.storage.set_self_assignable_roles,
-                self.guild_id,
-                merged_ids,
-            )
+                merged_ids = _merge_selected_ids(
+                    cur_settings.self_assignable_role_ids, self.pending_role_ids, remove=False
+                )
+                settings = await asyncio.to_thread(
+                    self.bot.storage.set_self_assignable_roles,
+                    self.guild_id,
+                    merged_ids,
+                )
+            finally:
+                self._in_progress = False
         prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
         next_view = SelfRoleSettingView(self.bot, self.guild_id)
         await interaction.edit_original_response(
@@ -914,6 +921,14 @@ class SelfRoleConfirmView(_AdminBaseView):
     ) -> None:
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        if self._in_progress or _get_admin_guild_lock(self.guild_id).locked():
+            await interaction.response.send_message(
+                "現在設定反映処理を実行中のためキャンセルできないゾ。", ephemeral=True
+            )
+            return
+        if self.is_finished():
+            await interaction.response.defer()
             return
         settings = self.bot.storage.get_guild_settings(self.guild_id)
         prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
@@ -1157,13 +1172,18 @@ class SelfRolePurchaseSettingView(_AdminBaseView):
             return
         settings = self.bot.storage.get_guild_settings(self.guild_id)
         prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
-        await interaction.response.edit_message(
-            embed=build_self_role_setting_embed(settings, prices),
-            view=SelfRolePurchaseSettingView(
-                self.bot, self.guild_id, guild=interaction.guild, page=self.page - 1
-            ),
+        next_view = SelfRolePurchaseSettingView(
+            self.bot, self.guild_id, guild=interaction.guild, page=self.page - 1
         )
-        self.stop()
+        try:
+            await interaction.response.edit_message(
+                embed=build_self_role_setting_embed(settings, prices),
+                view=next_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            next_view.stop()
+        else:
+            self.stop()
 
     async def _on_next_page(self, interaction: discord.Interaction) -> None:
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
@@ -1171,13 +1191,18 @@ class SelfRolePurchaseSettingView(_AdminBaseView):
             return
         settings = self.bot.storage.get_guild_settings(self.guild_id)
         prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
-        await interaction.response.edit_message(
-            embed=build_self_role_setting_embed(settings, prices),
-            view=SelfRolePurchaseSettingView(
-                self.bot, self.guild_id, guild=interaction.guild, page=self.page + 1
-            ),
+        next_view = SelfRolePurchaseSettingView(
+            self.bot, self.guild_id, guild=interaction.guild, page=self.page + 1
         )
-        self.stop()
+        try:
+            await interaction.response.edit_message(
+                embed=build_self_role_setting_embed(settings, prices),
+                view=next_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            next_view.stop()
+        else:
+            self.stop()
 
     async def _on_back(self, interaction: discord.Interaction) -> None:
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
@@ -1185,11 +1210,16 @@ class SelfRolePurchaseSettingView(_AdminBaseView):
             return
         settings = self.bot.storage.get_guild_settings(self.guild_id)
         prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
-        await interaction.response.edit_message(
-            embed=build_self_role_setting_embed(settings, prices),
-            view=SelfRoleSettingView(self.bot, self.guild_id),
-        )
-        self.stop()
+        next_view = SelfRoleSettingView(self.bot, self.guild_id)
+        try:
+            await interaction.response.edit_message(
+                embed=build_self_role_setting_embed(settings, prices),
+                view=next_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            next_view.stop()
+        else:
+            self.stop()
 
 
 class SelfRoleSettingView(_AdminBaseView):
@@ -1234,7 +1264,12 @@ class SelfRoleSettingView(_AdminBaseView):
             sub_plan_ids = set(self.bot.storage.get_sub_role_plans(self.guild_id).keys())
             blocked_messages: list[str] = []
             warning_roles: list[tuple[discord.Role, list[str]]] = []
-            if not self.remove_selected:
+            if self.remove_selected and guild is not None:
+                for role in selected_roles:
+                    hierarchy_err = _check_role_hierarchy(guild, interaction.user, role)
+                    if hierarchy_err is not None:
+                        blocked_messages.append(f"• {hierarchy_err}")
+            elif not self.remove_selected:
                 for role in selected_roles:
                     if role.id in privileged_ids:
                         blocked_messages.append(
@@ -1246,7 +1281,7 @@ class SelfRoleSettingView(_AdminBaseView):
                             f"• {role.mention}: サブスクロールに設定されているため付け外し対象には設定できないゾ。"
                         )
                         continue
-                    inspection = inspect_self_role(role)
+                    inspection = inspect_self_role(role, guild=guild)
                     if inspection.is_blocked:
                         blocked_messages.append(
                             f"• {role.mention}: {' / '.join(inspection.blocked_reasons)}"
@@ -1356,8 +1391,24 @@ class SelfRoleSettingView(_AdminBaseView):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
+        guild = interaction.guild
         await interaction.response.defer()
         async with _get_admin_guild_lock(self.guild_id):
+            if guild is not None:
+                cur = self.bot.storage.get_guild_settings(self.guild_id)
+                blocked_rm: list[str] = []
+                for rid in cur.self_assignable_role_ids:
+                    role = guild.get_role(rid)
+                    if role is not None:
+                        hierarchy_err = _check_role_hierarchy(guild, interaction.user, role)
+                        if hierarchy_err is not None:
+                            blocked_rm.append(f"• {hierarchy_err}")
+                if blocked_rm:
+                    await interaction.followup.send(
+                        "自身より上位のロールが含まれるため全件解除できないゾ：\n" + "\n".join(blocked_rm),
+                        ephemeral=True,
+                    )
+                    return
             settings = await asyncio.to_thread(
                 self.bot.storage.set_self_assignable_roles, self.guild_id, []
             )
@@ -1377,12 +1428,16 @@ class SelfRoleSettingView(_AdminBaseView):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        self.stop()
-        view = SelfRoleUserHistoryClearView(self.bot, self.guild_id)
-        await interaction.response.edit_message(
-            embed=build_self_role_user_history_clear_embed(),
-            view=view,
-        )
+        next_view = SelfRoleUserHistoryClearView(self.bot, self.guild_id)
+        try:
+            await interaction.response.edit_message(
+                embed=build_self_role_user_history_clear_embed(),
+                view=next_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            next_view.stop()
+        else:
+            self.stop()
 
     @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=1)
     async def back_button(
@@ -1418,14 +1473,19 @@ class SelfRoleSettingView(_AdminBaseView):
                 "先に付け外しを許可するロールを追加してくれゾ。", ephemeral=True
             )
             return
-        self.stop()
         prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
-        await interaction.response.edit_message(
-            embed=build_self_role_setting_embed(settings, prices),
-            view=SelfRolePurchaseSettingView(
-                self.bot, self.guild_id, guild=interaction.guild
-            ),
+        next_view = SelfRolePurchaseSettingView(
+            self.bot, self.guild_id, guild=interaction.guild
         )
+        try:
+            await interaction.response.edit_message(
+                embed=build_self_role_setting_embed(settings, prices),
+                view=next_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            next_view.stop()
+        else:
+            self.stop()
 
 
 def build_self_role_user_history_clear_embed(
@@ -1544,11 +1604,16 @@ class SelfRoleUserHistoryClearView(_AdminBaseView):
             return
         settings = self.bot.storage.get_guild_settings(self.guild_id)
         prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
-        await interaction.response.edit_message(
-            embed=build_self_role_setting_embed(settings, prices),
-            view=SelfRoleSettingView(self.bot, self.guild_id),
-        )
-        self.stop()
+        next_view = SelfRoleSettingView(self.bot, self.guild_id)
+        try:
+            await interaction.response.edit_message(
+                embed=build_self_role_setting_embed(settings, prices),
+                view=next_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            next_view.stop()
+        else:
+            self.stop()
 
 
 class TadocoinExcludedChannelView(_AdminBaseView):
@@ -1823,6 +1888,12 @@ class SubRoleCostModal(discord.ui.Modal, title="サブスクロール週額の�
         guild = interaction.guild
         await interaction.response.defer()
         async with _get_admin_guild_lock(self.guild_id):
+            if cost <= 0 and guild is not None:
+                target_role = guild.get_role(self.role.id) or self.role
+                hierarchy_err = _check_role_hierarchy(guild, interaction.user, target_role)
+                if hierarchy_err is not None:
+                    await interaction.followup.send(hierarchy_err, ephemeral=True)
+                    return
             if cost > 0:
                 cur_settings = self.bot.storage.get_guild_settings(self.guild_id)
                 privileged_ids = (
