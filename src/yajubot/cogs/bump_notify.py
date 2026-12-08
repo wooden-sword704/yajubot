@@ -426,9 +426,13 @@ class BumpNotifyCog(commands.Cog):
 
         cmd_mention = self._format_command_mention(reminder.guild_id, reminder.command_type)
         raw_message = label["message"].replace(f"`{label.get('command', '')}`", cmd_mention)
+        experimental_note = (
+            "-# この機能は十分にテストしきれていない実験的機能ゾ。"
+            "もしバグや不具合を見つけたら、運営に報告しちくり～"
+        )
         embed = discord.Embed(
             title="bumpしてみろよみろよ！",
-            description=raw_message,
+            description=f"{raw_message}\n\n{experimental_note}",
             color=discord.Color.green(),
         )
         sent_msg = await safe_discord_call(
@@ -570,6 +574,14 @@ class BumpNotifyCog(commands.Cog):
         thanks_embed.add_field(
             name="次の通知時間",
             value=f"<t:{int(notify_at)}:R>",
+            inline=False,
+        )
+        thanks_embed.add_field(
+            name="\u200b",
+            value=(
+                "-# この機能は十分にテストしきれていない実験的機能ゾ。"
+                "もしバグや不具合を見つけたら、運営に報告しちくり～"
+            ),
             inline=False,
         )
 
