@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import weakref
+import time
 
 import aiohttp
 import discord
@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 
 MAX_TRANSLATE_LENGTH: int = 2000
 DISCORD_MESSAGE_MAX_LENGTH: int = 2000
+TRANSLATE_COOLDOWN_SECONDS: float = 10.0
+TRANSLATE_TOTAL_TIMEOUT_SECONDS: float = 25.0
+MAX_COOLDOWN_ENTRIES: int = 5000
 
 
 class TranslateCog(commands.Cog):
@@ -49,19 +52,13 @@ class TranslateCog(commands.Cog):
         self._session: aiohttp.ClientSession | None = None
         self._unloaded: bool = False
         self._translate_semaphore = asyncio.Semaphore(4)
-        self._webhook_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = (
-            weakref.WeakValueDictionary()
-        )
+        self._user_cooldowns: dict[int, float] = {}
         self._translator: TranslatorBackend = translator or build_default_translator(
             self._get_session
         )
         self._context_menu = app_commands.ContextMenu(
             name="[令和最新版]ガバガバ翻訳",
             callback=self.gabagaba_context_menu,
-        )
-        # ContextMenu デコレータ相当のクールダウンを付与（ユーザーごとに10秒）
-        app_commands.checks.cooldown(1, 10.0, key=lambda i: i.user.id)(
-            self._context_menu
         )
 
     def _get_session(self) -> aiohttp.ClientSession:
@@ -70,13 +67,6 @@ class TranslateCog(commands.Cog):
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
         return self._session
-
-    def _get_webhook_lock(self, channel_id: int) -> asyncio.Lock:
-        lock = self._webhook_locks.get(channel_id)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._webhook_locks[channel_id] = lock
-        return lock
 
     async def cog_load(self) -> None:
         self.bot.tree.add_command(self._context_menu)
@@ -124,6 +114,21 @@ class TranslateCog(commands.Cog):
         )
         return f"{REPLY1_EMOJI}{REPLY2_EMOJI}{executor_mention} :{snippet}"
 
+    def _check_and_reserve_cooldown(self, user_id: int) -> float | None:
+        """ユーザー単位の共通クールダウン（10秒）を確認し、通過時は予約して None を返す。制限中なら残り秒数を返す。"""
+        now = time.monotonic()
+        prev = self._user_cooldowns.get(user_id)
+        if prev is not None:
+            elapsed = now - prev
+            if elapsed < TRANSLATE_COOLDOWN_SECONDS:
+                return TRANSLATE_COOLDOWN_SECONDS - elapsed
+        self._user_cooldowns.pop(user_id, None)
+        self._user_cooldowns[user_id] = now
+        while len(self._user_cooldowns) > MAX_COOLDOWN_ENTRIES:
+            oldest = next(iter(self._user_cooldowns))
+            del self._user_cooldowns[oldest]
+        return None
+
     async def _execute_translate(
         self,
         interaction: discord.Interaction,
@@ -131,33 +136,61 @@ class TranslateCog(commands.Cog):
         *,
         source_message: discord.Message | None = None,
     ) -> None:
-        if (
-            interaction.channel is not None
-            and isinstance(interaction.user, discord.Member)
-            and hasattr(interaction.channel, "permissions_for")
-        ):
-            perms = interaction.channel.permissions_for(interaction.user)
-            if isinstance(perms, discord.Permissions):
-                is_locked_thread = (
-                    isinstance(interaction.channel, discord.Thread)
-                    and getattr(interaction.channel, "locked", False)
-                    and not perms.manage_threads
+        suppress_embeds = False
+        in_guild = isinstance(interaction.guild, discord.Guild) or isinstance(
+            getattr(interaction, "guild_id", None), int
+        )
+        if in_guild:
+            channel_obj = interaction.channel
+            member: discord.Member | None = (
+                interaction.user
+                if isinstance(interaction.user, discord.Member)
+                else (
+                    interaction.guild.get_member(interaction.user.id)
+                    if isinstance(interaction.guild, discord.Guild)
+                    and hasattr(interaction.user, "id")
+                    else None
                 )
-                can_send = (
-                    perms.view_channel
-                    and not is_locked_thread
-                    and (
-                        perms.send_messages_in_threads
-                        if isinstance(interaction.channel, discord.Thread)
-                        else perms.send_messages
-                    )
+            )
+            if (
+                channel_obj is None
+                or not isinstance(member, discord.Member)
+                or not hasattr(channel_obj, "permissions_for")
+            ):
+                await interaction.response.send_message(
+                    "このチャンネルの送信権限を確認できなかったゾ。",
+                    ephemeral=True,
                 )
-                if not can_send:
-                    await interaction.response.send_message(
-                        "このチャンネルでメッセージを送信する権限がないゾ。",
-                        ephemeral=True,
-                    )
-                    return
+                return
+            perms = channel_obj.permissions_for(member)
+            if not isinstance(perms, discord.Permissions):
+                await interaction.response.send_message(
+                    "このチャンネルの送信権限を確認できなかったゾ。",
+                    ephemeral=True,
+                )
+                return
+            is_locked_thread = (
+                isinstance(channel_obj, discord.Thread)
+                and getattr(channel_obj, "locked", False)
+                and not perms.manage_threads
+            )
+            can_send = (
+                perms.view_channel
+                and not is_locked_thread
+                and (
+                    perms.send_messages_in_threads
+                    if isinstance(channel_obj, discord.Thread)
+                    else perms.send_messages
+                )
+            )
+            if not can_send:
+                await interaction.response.send_message(
+                    "このチャンネルでメッセージを送信する権限がないゾ。",
+                    ephemeral=True,
+                )
+                return
+            suppress_embeds = not perms.embed_links
+
         cleaned = strip_invisible_meta(strip_reply_header(raw_text)).strip()
         if not cleaned:
             await interaction.response.send_message(
@@ -173,15 +206,45 @@ class TranslateCog(commands.Cog):
             )
             return
 
-        await interaction.response.defer()
+        prev_cooldown = self._user_cooldowns.get(interaction.user.id)
+        remaining = self._check_and_reserve_cooldown(interaction.user.id)
+        if remaining is not None:
+            await interaction.response.send_message(
+                f"連打しすぎだゾ！あと {remaining:.1f} 秒待ってから試してくれよな～",
+                ephemeral=True,
+            )
+            return
 
         try:
+            await interaction.response.defer()
+        except (
+            discord.NotFound,
+            discord.HTTPException,
+            discord.RateLimited,
+            aiohttp.ClientError,
+            TimeoutError,
+        ) as exc:
+            logger.warning("ガバガバ翻訳の defer に失敗しました: %s", exc)
+            if prev_cooldown is None:
+                self._user_cooldowns.pop(interaction.user.id, None)
+            else:
+                self._user_cooldowns[interaction.user.id] = prev_cooldown
+            return
+
+        async def _run_with_semaphore() -> str:
             async with self._translate_semaphore:
-                translated = await gabagaba_translate(
+                return await gabagaba_translate(
                     cleaned,
                     self._translator,
+                    timeout_seconds=TRANSLATE_TOTAL_TIMEOUT_SECONDS,
                 )
-        except (TranslationError, RuntimeError) as exc:
+
+        try:
+            translated = await asyncio.wait_for(
+                _run_with_semaphore(),
+                timeout=TRANSLATE_TOTAL_TIMEOUT_SECONDS,
+            )
+        except (TranslationError, RuntimeError, TimeoutError) as exc:
             logger.warning("ガバガバ翻訳に失敗しました: %s", exc)
             try:
                 await interaction.delete_original_response()
@@ -225,27 +288,28 @@ class TranslateCog(commands.Cog):
                 webhook = await _get_or_create_binjou_webhook(
                     webhook_channel, bot_user.id
                 )
+                send_kwargs: dict[str, object] = {
+                    "content": output,
+                    "thread": thread,
+                    "allowed_mentions": discord.AllowedMentions.none(),
+                }
+                if suppress_embeds:
+                    send_kwargs["suppress_embeds"] = True
                 try:
                     await retry_on_ratelimit(
-                        lambda: webhook.send(
-                            content=output,
-                            thread=thread,
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        ),
+                        lambda: webhook.send(**send_kwargs),
                         context="translate.webhook_send",
                         retry_network_errors=False,
                     )
-                except discord.NotFound:
+                except discord.NotFound as exc:
+                    if getattr(exc, "code", None) != 10015:
+                        raise
                     _BINJOU_WEBHOOK_CACHE.pop(webhook_channel.id, None)
                     webhook = await _get_or_create_binjou_webhook(
                         webhook_channel, bot_user.id
                     )
                     await retry_on_ratelimit(
-                        lambda: webhook.send(
-                            content=output,
-                            thread=thread,
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        ),
+                        lambda: webhook.send(**send_kwargs),
                         context="translate.webhook_send_retry",
                         retry_network_errors=False,
                     )
@@ -266,10 +330,15 @@ class TranslateCog(commands.Cog):
                     exc,
                 )
 
+        followup_kwargs: dict[str, object] = {
+            "allowed_mentions": discord.AllowedMentions.none(),
+        }
+        if suppress_embeds:
+            followup_kwargs["suppress_embeds"] = True
         await safe_discord_call(
             lambda: interaction.followup.send(
                 output,
-                allowed_mentions=discord.AllowedMentions.none(),
+                **followup_kwargs,
             ),
             context="translate.followup_send",
             retry_network_errors=False,
@@ -290,7 +359,6 @@ class TranslateCog(commands.Cog):
         description="ガバガバ翻訳をする",
     )
     @app_commands.describe(text="ガバガバ翻訳したい日本語テキスト")
-    @app_commands.checks.cooldown(1, 10.0, key=lambda i: i.user.id)
     async def translate_slash(
         self,
         interaction: discord.Interaction,

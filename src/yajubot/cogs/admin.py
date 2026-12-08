@@ -2716,11 +2716,17 @@ class BumpTimerBotModal(_AdminModal, title="タイマー・Bot ID 設定"):
     """Bump/Up の待機時間（分）および監視対象 Bot ID を設定するモーダル。"""
 
     def __init__(
-        self, bot: YajuBot, guild_id: int, settings: BumpNotifySettings
+        self,
+        bot: YajuBot,
+        guild_id: int,
+        settings: BumpNotifySettings,
+        *,
+        parent_view: BumpNotifySettingView | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.bot = bot
         self.guild_id = guild_id
+        self.parent_view = parent_view
 
         self.bump_delay_input = discord.ui.TextInput(
             label="DISBOARD (/bump) 待機時間（分: 1〜1440）",
@@ -2798,17 +2804,26 @@ class BumpTimerBotModal(_AdminModal, title="タイマー・Bot ID 設定"):
             )
         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             next_view.stop()
+        else:
+            if self.parent_view is not None:
+                self.parent_view.stop()
 
 
 class BumpDicoallDcafeModal(_AdminModal, title="Dicoall・Dcafe 設定"):
     """Dicoall/Dcafe の待機時間（分）および監視対象 Bot ID を設定するモーダル。"""
 
     def __init__(
-        self, bot: YajuBot, guild_id: int, settings: BumpNotifySettings
+        self,
+        bot: YajuBot,
+        guild_id: int,
+        settings: BumpNotifySettings,
+        *,
+        parent_view: BumpNotifySettingView | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.bot = bot
         self.guild_id = guild_id
+        self.parent_view = parent_view
 
         self.dicoall_delay_input = discord.ui.TextInput(
             label="Dicoall 待機時間（分: 1〜1440）",
@@ -2886,6 +2901,9 @@ class BumpDicoallDcafeModal(_AdminModal, title="Dicoall・Dcafe 設定"):
             )
         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             next_view.stop()
+        else:
+            if self.parent_view is not None:
+                self.parent_view.stop()
 
 
 class BumpNotifySettingView(_AdminBaseView):
@@ -2965,14 +2983,21 @@ class BumpNotifySettingView(_AdminBaseView):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        current = self.bot.storage.get_bump_notify_settings(self.guild_id)
-        next_enabled = not current.bump_enabled
-        settings = self.bot.storage.update_bump_notify_settings(
-            self.guild_id, bump_enabled=next_enabled
-        )
-        if not next_enabled:
-            self._cancel_reminder_if_loaded("bump")
-        await interaction.response.edit_message(
+        await interaction.response.defer()
+        async with _get_admin_guild_lock(self.guild_id):
+            if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+                await interaction.followup.send("権限がないゾ。", ephemeral=True)
+                return
+            current = self.bot.storage.get_bump_notify_settings(self.guild_id)
+            next_enabled = not current.bump_enabled
+            settings = self.bot.storage.update_bump_notify_settings(
+                self.guild_id, bump_enabled=next_enabled
+            )
+            if not next_enabled:
+                self._cancel_reminder_if_loaded("bump")
+        if self.is_finished():
+            return
+        await interaction.edit_original_response(
             embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
             view=self,
         )
@@ -2984,14 +3009,21 @@ class BumpNotifySettingView(_AdminBaseView):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        current = self.bot.storage.get_bump_notify_settings(self.guild_id)
-        next_enabled = not current.up_enabled
-        settings = self.bot.storage.update_bump_notify_settings(
-            self.guild_id, up_enabled=next_enabled
-        )
-        if not next_enabled:
-            self._cancel_reminder_if_loaded("up")
-        await interaction.response.edit_message(
+        await interaction.response.defer()
+        async with _get_admin_guild_lock(self.guild_id):
+            if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+                await interaction.followup.send("権限がないゾ。", ephemeral=True)
+                return
+            current = self.bot.storage.get_bump_notify_settings(self.guild_id)
+            next_enabled = not current.up_enabled
+            settings = self.bot.storage.update_bump_notify_settings(
+                self.guild_id, up_enabled=next_enabled
+            )
+            if not next_enabled:
+                self._cancel_reminder_if_loaded("up")
+        if self.is_finished():
+            return
+        await interaction.edit_original_response(
             embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
             view=self,
         )
@@ -3003,14 +3035,21 @@ class BumpNotifySettingView(_AdminBaseView):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        current = self.bot.storage.get_bump_notify_settings(self.guild_id)
-        next_enabled = not current.dicoall_enabled
-        settings = self.bot.storage.update_bump_notify_settings(
-            self.guild_id, dicoall_enabled=next_enabled
-        )
-        if not next_enabled:
-            self._cancel_reminder_if_loaded("dicoall")
-        await interaction.response.edit_message(
+        await interaction.response.defer()
+        async with _get_admin_guild_lock(self.guild_id):
+            if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+                await interaction.followup.send("権限がないゾ。", ephemeral=True)
+                return
+            current = self.bot.storage.get_bump_notify_settings(self.guild_id)
+            next_enabled = not current.dicoall_enabled
+            settings = self.bot.storage.update_bump_notify_settings(
+                self.guild_id, dicoall_enabled=next_enabled
+            )
+            if not next_enabled:
+                self._cancel_reminder_if_loaded("dicoall")
+        if self.is_finished():
+            return
+        await interaction.edit_original_response(
             embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
             view=self,
         )
@@ -3022,14 +3061,21 @@ class BumpNotifySettingView(_AdminBaseView):
         if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
             await interaction.response.send_message("権限がないゾ。", ephemeral=True)
             return
-        current = self.bot.storage.get_bump_notify_settings(self.guild_id)
-        next_enabled = not current.dcafe_enabled
-        settings = self.bot.storage.update_bump_notify_settings(
-            self.guild_id, dcafe_enabled=next_enabled
-        )
-        if not next_enabled:
-            self._cancel_reminder_if_loaded("dcafe")
-        await interaction.response.edit_message(
+        await interaction.response.defer()
+        async with _get_admin_guild_lock(self.guild_id):
+            if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+                await interaction.followup.send("権限がないゾ。", ephemeral=True)
+                return
+            current = self.bot.storage.get_bump_notify_settings(self.guild_id)
+            next_enabled = not current.dcafe_enabled
+            settings = self.bot.storage.update_bump_notify_settings(
+                self.guild_id, dcafe_enabled=next_enabled
+            )
+            if not next_enabled:
+                self._cancel_reminder_if_loaded("dcafe")
+        if self.is_finished():
+            return
+        await interaction.edit_original_response(
             embed=build_bump_notify_setting_embed(self.bot, self.guild_id, settings),
             view=self,
         )
@@ -3043,7 +3089,7 @@ class BumpNotifySettingView(_AdminBaseView):
             return
         settings = self.bot.storage.get_bump_notify_settings(self.guild_id)
         await interaction.response.send_modal(
-            BumpTimerBotModal(self.bot, self.guild_id, settings)
+            BumpTimerBotModal(self.bot, self.guild_id, settings, parent_view=self)
         )
 
     @discord.ui.button(label="Dicoall/Dcafe 設定", style=discord.ButtonStyle.secondary, row=3)
@@ -3055,7 +3101,7 @@ class BumpNotifySettingView(_AdminBaseView):
             return
         settings = self.bot.storage.get_bump_notify_settings(self.guild_id)
         await interaction.response.send_modal(
-            BumpDicoallDcafeModal(self.bot, self.guild_id, settings)
+            BumpDicoallDcafeModal(self.bot, self.guild_id, settings, parent_view=self)
         )
 
     @discord.ui.button(label="通知予定をクリア", style=discord.ButtonStyle.danger, row=3)

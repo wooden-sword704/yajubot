@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import logging
 import random
 import weakref
 from collections.abc import Sequence
@@ -23,7 +24,10 @@ from yajubot.omikuji_data import (
     OmikujiRandomCategory,
     OmikujiTier,
 )
+from yajubot.ratelimit import retry_on_ratelimit
 from yajubot.storage import JST
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,15 +287,50 @@ class OmikujiCog(commands.Cog):
                 tadocoin_delta=delta,
                 tadocoin_balance=new_balance,
             )
-            try:
+            async def _edit_response() -> None:
                 if image_file is not None:
+                    if hasattr(image_file, "reset"):
+                        image_file.reset()
                     await interaction.edit_original_response(
                         embed=embed, attachments=[image_file]
                     )
                 else:
                     await interaction.edit_original_response(embed=embed)
-            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
-                pass
+
+            try:
+                await retry_on_ratelimit(
+                    _edit_response,
+                    context="omikuji.edit_original_response",
+                )
+            except (
+                discord.NotFound,
+                discord.HTTPException,
+                aiohttp.ClientError,
+                discord.RateLimited,
+                TimeoutError,
+            ) as exc:
+                logger.warning(
+                    "おみくじ結果の応答編集に失敗したため followup へフォールバックします: %s",
+                    exc,
+                )
+                try:
+                    if image_file is not None:
+                        if hasattr(image_file, "reset"):
+                            image_file.reset()
+                        await interaction.followup.send(embed=embed, file=image_file)
+                    else:
+                        await interaction.followup.send(embed=embed)
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                    TimeoutError,
+                ) as fallback_exc:
+                    logger.warning(
+                        "おみくじ結果の followup フォールバック送信にも失敗しました: %s",
+                        fallback_exc,
+                    )
 
 
 async def setup(bot: YajuBot) -> None:

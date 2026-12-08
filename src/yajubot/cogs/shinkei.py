@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import random
 import time
+import weakref
 from dataclasses import dataclass, field
 
 import aiohttp
@@ -17,6 +18,11 @@ from yajubot.ratelimit import retry_on_ratelimit, safe_discord_call
 from yajubot.storage import ProxyStorage, is_user_allowed_in_guild
 
 MULTIPLAYER_IDLE_TIMEOUT_SECONDS: float = 1800.0
+MULTIPLAYER_TURN_TIMEOUT_SECONDS: float = 120.0
+SHINKEI_REWARD_COOLDOWN_SECONDS: float = 180.0
+SHINKEI_REWARD_COOLDOWN_KEY: str = "shinkei_reward"
+
+_ACTIVE_SHINKEI_BOARDS: weakref.WeakSet[ShinkeiBoardView] = weakref.WeakSet()
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,6 +96,43 @@ def _apply_shinkei_clear_rewards(
     """クリア時のタドコイン付与と自己ベスト記録を行い、表示用テキストを返す。"""
     reward, rate_label = calculate_shinkei_reward(game.difficulty.key, game.moves)
     lines: list[str] = []
+    now_ts = time.time()
+    get_cd = getattr(storage, "get_user_cooldown", None)
+    set_cd = getattr(storage, "set_user_cooldown", None)
+
+    def _remaining_cooldown(uid: int) -> int:
+        if not callable(get_cd):
+            return 0
+        cd = get_cd(game.guild_id, uid, SHINKEI_REWARD_COOLDOWN_KEY)
+        if cd is not None and cd[0] > now_ts:
+            return max(1, int(cd[0] - now_ts))
+        return 0
+
+    atomic_grant = getattr(storage, "try_grant_cooldown_reward_atomic", None)
+
+    def _grant_with_cooldown(uid: int, amount: int) -> tuple[bool, int]:
+        if callable(atomic_grant):
+            return atomic_grant(
+                game.guild_id,
+                uid,
+                SHINKEI_REWARD_COOLDOWN_KEY,
+                amount,
+                now_ts + SHINKEI_REWARD_COOLDOWN_SECONDS,
+                now_ts=now_ts,
+            )
+        rem = _remaining_cooldown(uid)
+        if rem > 0:
+            return False, rem
+        new_bal = storage.add_tadocoin(game.guild_id, uid, amount)
+        if callable(set_cd):
+            set_cd(
+                game.guild_id,
+                uid,
+                SHINKEI_REWARD_COOLDOWN_KEY,
+                now_ts + SHINKEI_REWARD_COOLDOWN_SECONDS,
+                amount,
+            )
+        return True, new_bal
 
     if not game.is_multiplayer:
         uid = game.players[0]
@@ -97,32 +140,59 @@ def _apply_shinkei_clear_rewards(
             game.guild_id, game.difficulty.key, uid, elapsed_sec, game.moves
         )
         if reward > 0:
-            new_bal = storage.add_tadocoin(game.guild_id, uid, reward)
-            lines.append(
-                f"<:tadocoin:1575197619569958942> **+{reward:,}** タドコイン獲得！（{rate_label} / 所持: **{new_bal:,}**）"
-            )
+            granted, val = _grant_with_cooldown(uid, reward)
+            if granted:
+                lines.append(
+                    f"<:tadocoin:1575197619569958942> **+{reward:,}** タドコイン獲得！（{rate_label} / 所持: **{val:,}**）"
+                )
+            else:
+                lines.append(
+                    f"⏳ クリア報酬クールダウン中のためタドコイン付与をスキップしたゾ（あと約 **{val}秒**）。"
+                )
         if is_best:
             lines.append("🏆 **自己ベストタイム更新！**（`/leaderboard` に記録されたゾ）")
     else:
         max_score = max(game.scores.values(), default=0)
         winners = [uid for uid, s in game.scores.items() if s == max_score and s > 0]
         if reward > 0 and winners:
-            mentions = []
-            for uid in winners:
-                storage.add_tadocoin(game.guild_id, uid, reward)
-                mentions.append(f"<@{uid}>")
-            lines.append(
-                f"<:tadocoin:1575197619569958942> 勝者 {' '.join(mentions)} に **+{reward:,}** タドコイン！（{rate_label}）"
-            )
             losers = [uid for uid in game.players if uid not in winners]
-            loser_reward = reward // 3
+            if losers:
+                winner_pool = (reward * 3) // 4
+                loser_pool = reward // 4
+            else:
+                winner_pool = reward
+                loser_pool = 0
+            winner_reward = winner_pool // len(winners)
+            paid_winner_mentions: list[str] = []
+            cooldown_mentions: list[str] = []
+            if winner_reward > 0:
+                for uid in winners:
+                    granted, _ = _grant_with_cooldown(uid, winner_reward)
+                    if granted:
+                        paid_winner_mentions.append(f"<@{uid}>")
+                    else:
+                        cooldown_mentions.append(f"<@{uid}>")
+                if paid_winner_mentions:
+                    split_note = " / 同点山分け" if len(winners) > 1 else ""
+                    lines.append(
+                        f"<:tadocoin:1575197619569958942> 勝者 {' '.join(paid_winner_mentions)} に **+{winner_reward:,}** タドコイン！（{rate_label}{split_note}）"
+                    )
+            loser_reward = (loser_pool // len(losers)) if losers else 0
             if loser_reward > 0 and losers:
-                loser_mentions = []
+                paid_loser_mentions: list[str] = []
                 for uid in losers:
-                    storage.add_tadocoin(game.guild_id, uid, loser_reward)
-                    loser_mentions.append(f"<@{uid}>")
+                    granted, _ = _grant_with_cooldown(uid, loser_reward)
+                    if granted:
+                        paid_loser_mentions.append(f"<@{uid}>")
+                    else:
+                        cooldown_mentions.append(f"<@{uid}>")
+                if paid_loser_mentions:
+                    lines.append(
+                        f"<:tadocoin:1575197619569958942> 敗者 {' '.join(paid_loser_mentions)} に **+{loser_reward:,}** タドコイン！"
+                    )
+            if cooldown_mentions:
                 lines.append(
-                    f"<:tadocoin:1575197619569958942> 敗者 {' '.join(loser_mentions)} に **+{loser_reward:,}** タドコイン！"
+                    f"⏳ {' '.join(cooldown_mentions)} は報酬クールダウン中のためタドコイン付与をスキップしたゾ。"
                 )
     return "\n".join(lines)
 
@@ -139,6 +209,7 @@ class DifficultySpec:
     shuffle_chance: float = 0.0
     forced_shuffle_interval: int = 0
     timeout_seconds: float = 900.0
+    time_limit_sec: float | None = None
 
     @property
     def total_tiles(self) -> int:
@@ -196,6 +267,7 @@ DIFFICULTIES: dict[str, DifficultySpec] = {
         shuffle_chance=0.20,
         forced_shuffle_interval=7,
         timeout_seconds=240.0,
+        time_limit_sec=240.0,
     ),
 }
 
@@ -245,7 +317,7 @@ class ShinkeiGame:
 
     @property
     def has_time_limit(self) -> bool:
-        return not self.is_multiplayer or len(self.players) <= 1
+        return self.difficulty.time_limit_sec is not None
 
     @property
     def matched_pairs(self) -> int:
@@ -277,8 +349,6 @@ class ShinkeiGame:
             self.second_pick = None
             self.turn_index %= len(self.players)
             self.turn_epoch += 1
-        if len(self.players) <= 1:
-            self.started_at = time.monotonic()
         return "forfeited"
 
     def shuffle_unmatched(self) -> bool:
@@ -339,25 +409,40 @@ class ShinkeiBoardView(discord.ui.View):
         board_message: discord.Message | None = None,
         bot: YajuBot | None = None,
     ) -> None:
-        timeout = (
-            MULTIPLAYER_IDLE_TIMEOUT_SECONDS
-            if game.is_multiplayer
+        limit_sec = (
+            game.difficulty.time_limit_sec
+            if game.difficulty.time_limit_sec is not None
             else game.difficulty.timeout_seconds
+        )
+        timeout = (
+            game.difficulty.time_limit_sec
+            if game.difficulty.time_limit_sec is not None
+            else (
+                MULTIPLAYER_IDLE_TIMEOUT_SECONDS
+                if game.is_multiplayer
+                else game.difficulty.timeout_seconds
+            )
         )
         super().__init__(timeout=timeout)
         self.game = game
         self._bot = bot
         self._board_message: discord.Message | None = board_message
-        self._deadline_unix: int = int(time.time() + game.difficulty.timeout_seconds)
+        self._deadline_unix: int = int(time.time() + limit_sec)
         self._deadline_task: asyncio.Task[None] | None = None
+        self._turn_timer_task: asyncio.Task[None] | None = None
+        self._turn_timer_seq: int = 0
+        self._consecutive_timeouts: dict[int, int] = {}
         self._edit_lock = asyncio.Lock()
         self._render_seq: int = 0
         self._card_buttons: dict[int, discord.ui.Button] = {}
         self._quit_button: discord.ui.Button | None = None
+        _ACTIVE_SHINKEI_BOARDS.add(self)
         self._init_buttons()
         self._rebuild_buttons()
         if game.has_time_limit:
             self.ensure_deadline_timer()
+        if game.is_multiplayer and len(game.players) > 1:
+            self._restart_turn_timer()
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         storage = getattr(self._bot or interaction.client, "storage", None)
@@ -371,6 +456,87 @@ class ShinkeiBoardView(discord.ui.View):
             return False
         return True
 
+    def _cancel_turn_timer(self) -> None:
+        current = asyncio.current_task()
+        if (
+            self._turn_timer_task is not None
+            and not self._turn_timer_task.done()
+            and self._turn_timer_task is not current
+        ):
+            self._turn_timer_task.cancel()
+        self._turn_timer_task = None
+
+    def _restart_turn_timer(self) -> None:
+        self._cancel_turn_timer()
+        if (
+            self.game.is_finished
+            or self.game.is_aborted
+            or not self.game.is_multiplayer
+            or len(self.game.players) <= 1
+        ):
+            return
+        self._turn_timer_seq += 1
+        expected_seq = self._turn_timer_seq
+        expected_player_id = self.game.current_player_id
+        try:
+            loop = asyncio.get_running_loop()
+            self._turn_timer_task = loop.create_task(
+                self._turn_timeout_worker(expected_seq, expected_player_id)
+            )
+        except RuntimeError:
+            pass
+
+    async def _turn_timeout_worker(
+        self, expected_seq: int, expected_player_id: int
+    ) -> None:
+        try:
+            await asyncio.sleep(MULTIPLAYER_TURN_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            return
+
+        embed: discord.Embed | None = None
+        render_seq = 0
+        async with self.game.lock:
+            if (
+                self.game.is_finished
+                or self.game.is_aborted
+                or not self.game.is_multiplayer
+                or len(self.game.players) <= 1
+                or self.game.is_busy
+                or self._turn_timer_seq != expected_seq
+                or self.game.current_player_id != expected_player_id
+            ):
+                return
+            self.game.first_pick = None
+            self.game.second_pick = None
+            count = self._consecutive_timeouts.get(expected_player_id, 0) + 1
+            self._consecutive_timeouts[expected_player_id] = count
+            if count >= 2:
+                self._consecutive_timeouts.pop(expected_player_id, None)
+                outcome = self.game.forfeit_player(expected_player_id)
+                if outcome == "aborted":
+                    self.stop()
+                    note = f"⏰ <@{expected_player_id}> が2回連続で時間切れのため自動離脱し、ゲームを終了したゾ。"
+                elif len(self.game.players) <= 1:
+                    self._cancel_turn_timer()
+                    self.ensure_deadline_timer()
+                    limit_suffix = "（制限時間あり）" if self.game.has_time_limit else ""
+                    note = f"⏰ <@{expected_player_id}> が2回連続で時間切れのため自動離脱したゾ。残り1人のためソロ続行{limit_suffix}だゾ！"
+                else:
+                    self._restart_turn_timer()
+                    note = f"⏰ <@{expected_player_id}> が2回連続で時間切れのため自動離脱したゾ。次は <@{self.game.current_player_id}> の手番だゾ！"
+            else:
+                self.game.advance_turn()
+                self._restart_turn_timer()
+                note = f"⏰ <@{expected_player_id}> が時間切れのため手番をスキップしたゾ。次は <@{self.game.current_player_id}> の手番だゾ！（次回時間切れで自動離脱）"
+            self._rebuild_buttons()
+            self._render_seq += 1
+            render_seq = self._render_seq
+            embed = self.build_embed(note)
+
+        if embed is not None:
+            await self._sync_board_message(None, embed, target_seq=render_seq)
+
     def stop(self) -> None:
         current = asyncio.current_task()
         if (
@@ -379,19 +545,25 @@ class ShinkeiBoardView(discord.ui.View):
             and self._deadline_task is not current
         ):
             self._deadline_task.cancel()
+        self._cancel_turn_timer()
+        _ACTIVE_SHINKEI_BOARDS.discard(self)
         super().stop()
 
     def ensure_deadline_timer(self) -> None:
-        """ソロプレイ、またはマルチから離脱して残り1人になった際に制限時間タイマーを有効化する。"""
+        """制限時間付き難易度でゲーム全体の制限時間タイマーを有効化する。"""
         if not self.game.has_time_limit:
             return
+        limit_sec = (
+            self.game.difficulty.time_limit_sec
+            if self.game.difficulty.time_limit_sec is not None
+            else self.game.difficulty.timeout_seconds
+        )
         remaining = max(
             0.0,
-            self.game.difficulty.timeout_seconds
-            - (time.monotonic() - self.game.started_at),
+            limit_sec - (time.monotonic() - self.game.started_at),
         )
         self._deadline_unix = int(time.time() + remaining)
-        self.timeout = self.game.difficulty.timeout_seconds
+        self.timeout = limit_sec
         if self._deadline_task is not None and not self._deadline_task.done():
             return
         try:
@@ -415,6 +587,14 @@ class ShinkeiBoardView(discord.ui.View):
     async def on_timeout(self) -> None:
         await self._expire_game("**時間制限でゲームが終わっちゃっ...たぁ！**\n「みんな、時間制限なんかやめよう！馬鹿らしいよ！」\n「おい！みんな見てみろよ！ラブアンドピース！（パッチギ）」\n-# 「アーイク、アァ、アァ、アァ…」\n## 「終わり！閉廷！以上！皆解散！」")
 
+    async def _abort_on_missing_message(self) -> None:
+        async with self.game.lock:
+            if self.game.is_finished or self.game.is_aborted:
+                return
+            self.game.is_aborted = True
+            self.game.is_busy = False
+            self.stop()
+
     async def _sync_board_message(
         self,
         interaction: discord.Interaction | None,
@@ -423,6 +603,7 @@ class ShinkeiBoardView(discord.ui.View):
         target_seq: int | None = None,
     ) -> bool:
         """盤面メッセージをレート制限リトライ付きで安全に更新する。"""
+        missing_message = False
         async with self._edit_lock:
             if target_seq is not None and target_seq < self._render_seq:
                 return True
@@ -435,8 +616,10 @@ class ShinkeiBoardView(discord.ui.View):
                         context="shinkei.edit_original_response",
                     )
                     return True
+                except discord.NotFound as exc:
+                    if getattr(exc, "code", None) == 10008:
+                        missing_message = True
                 except (
-                    discord.NotFound,
                     discord.Forbidden,
                     discord.RateLimited,
                     discord.HTTPException,
@@ -444,13 +627,26 @@ class ShinkeiBoardView(discord.ui.View):
                     TimeoutError,
                 ):
                     pass
-            if self._board_message is not None:
-                res = await safe_discord_call(
-                    lambda: self._board_message.edit(embed=embed, view=self),  # type: ignore[union-attr]
-                    context="shinkei.board_message.edit",
-                )
-                return res is not None
-            return False
+            if not missing_message and self._board_message is not None:
+                try:
+                    await retry_on_ratelimit(
+                        lambda: self._board_message.edit(embed=embed, view=self),  # type: ignore[union-attr]
+                        context="shinkei.board_message.edit",
+                    )
+                    return True
+                except discord.NotFound:
+                    missing_message = True
+                except (
+                    discord.Forbidden,
+                    discord.RateLimited,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    TimeoutError,
+                ):
+                    return False
+        if missing_message:
+            await self._abort_on_missing_message()
+        return False
 
     async def _expire_game(self, reason: str) -> None:
         async with self.game.lock:
@@ -657,10 +853,14 @@ class ShinkeiBoardView(discord.ui.View):
         async with self.game.lock:
             if self.game.is_finished or self.game.is_aborted or self.game.is_busy:
                 return
+            limit_sec = (
+                self.game.difficulty.time_limit_sec
+                if self.game.difficulty.time_limit_sec is not None
+                else self.game.difficulty.timeout_seconds
+            )
             if (
                 self.game.has_time_limit
-                and time.monotonic() - self.game.started_at
-                >= self.game.difficulty.timeout_seconds
+                and time.monotonic() - self.game.started_at >= limit_sec
             ):
                 self.game.is_aborted = True
                 self.game.is_busy = False
@@ -680,7 +880,10 @@ class ShinkeiBoardView(discord.ui.View):
                 if card.is_center or card.matched_by is not None:
                     return
                 if self.game.first_pick is None:
+                    self._consecutive_timeouts.pop(interaction.user.id, None)
                     self.game.first_pick = card_index
+                    if self.game.is_multiplayer and len(self.game.players) > 1:
+                        self._restart_turn_timer()
                     self._rebuild_buttons()
                     self._render_seq += 1
                     render_seq = self._render_seq
@@ -692,6 +895,7 @@ class ShinkeiBoardView(discord.ui.View):
                     return
                 else:
                     # 2枚目
+                    self._consecutive_timeouts.pop(interaction.user.id, None)
                     self.game.second_pick = card_index
                     self.game.moves += 1
                     first_card = self.game.cards[self.game.first_pick]
@@ -746,6 +950,8 @@ class ShinkeiBoardView(discord.ui.View):
                                     f"🌪️ **{forced_interval}ターン経過！強制シャッフル発動！！（絶望）**\n"
                                     + note
                                 )
+                            if self.game.is_multiplayer and len(self.game.players) > 1:
+                                self._restart_turn_timer()
                             action_embed = self.build_embed(note)
                         action_kind = "edit"
                     else:
@@ -801,6 +1007,8 @@ class ShinkeiBoardView(discord.ui.View):
                             self.game.is_busy = False
                             if self.game.is_multiplayer:
                                 self.game.advance_turn()
+                                if len(self.game.players) > 1:
+                                    self._restart_turn_timer()
                             self._render_seq += 1
                             resync_seq = self._render_seq
                             self._rebuild_buttons()
@@ -843,6 +1051,8 @@ class ShinkeiBoardView(discord.ui.View):
 
                 if self.game.is_multiplayer and self.game.turn_epoch == expected_epoch:
                     self.game.advance_turn()
+                    if len(self.game.players) > 1:
+                        self._restart_turn_timer()
                 self._rebuild_buttons()
                 self._render_seq += 1
                 next_seq = self._render_seq
@@ -884,6 +1094,8 @@ class ShinkeiBoardView(discord.ui.View):
                                 and self.game.is_multiplayer
                             ):
                                 self.game.advance_turn()
+                                if len(self.game.players) > 1:
+                                    self._restart_turn_timer()
                             self._rebuild_buttons()
                             self._render_seq += 1
                             recover_seq = self._render_seq
@@ -961,10 +1173,14 @@ class ShinkeiQuitConfirmView(discord.ui.View):
                 game.is_busy = False
                 game.first_pick = None
                 game.second_pick = None
+            self.board_view._consecutive_timeouts.pop(interaction.user.id, None)
             if outcome == "aborted":
                 self.board_view.stop()
             elif len(game.players) == 1:
+                self.board_view._cancel_turn_timer()
                 self.board_view.ensure_deadline_timer()
+            elif game.turn_epoch != prev_epoch and game.is_multiplayer:
+                self.board_view._restart_turn_timer()
             self.board_view._rebuild_buttons()
             self.board_view._render_seq += 1
             render_seq = self.board_view._render_seq
@@ -972,25 +1188,39 @@ class ShinkeiQuitConfirmView(discord.ui.View):
 
         target_message = self.board_message or self.board_view._board_message
         if target_message is not None and board_embed is not None:
+            missing_board = False
             async with self.board_view._edit_lock:
                 if render_seq >= self.board_view._render_seq:
                     try:
-                        await target_message.edit(
-                            embed=board_embed,
-                            view=None if outcome == "aborted" else self.board_view,
+                        await retry_on_ratelimit(
+                            lambda: target_message.edit(
+                                embed=board_embed,
+                                view=None if outcome == "aborted" else self.board_view,
+                            ),
+                            context="shinkei.quit_board_edit",
                         )
-                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
+                    except discord.NotFound:
+                        missing_board = True
+                    except (
+                        discord.Forbidden,
+                        discord.RateLimited,
+                        discord.HTTPException,
+                        aiohttp.ClientError,
+                        TimeoutError,
+                    ):
                         pass
+            if missing_board and outcome != "aborted":
+                await self.board_view._abort_on_missing_message()
 
         msg = (
             "ゲームを途中閉廷したゾ"
             if outcome == "aborted"
             else "ゲームから離脱したゾ。この戦いは負けた判定になったゾ"
         )
-        try:
-            await interaction.edit_original_response(content=msg, view=None)
-        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited):
-            pass
+        await safe_discord_call(
+            lambda: interaction.edit_original_response(content=msg, view=None),
+            context="shinkei.quit_confirm_edit",
+        )
 
 
 MAX_MULTIPLAYER_PLAYERS = 4
@@ -1097,8 +1327,11 @@ class ShinkeiLobbyLeaveConfirmView(discord.ui.View):
             )
             return
         self.stop()
-        await interaction.response.edit_message(
-            content="キャンセルしたゾ。", view=None
+        await safe_discord_call(
+            lambda: interaction.response.edit_message(
+                content="キャンセルしたゾ。", view=None
+            ),
+            context="shinkei.lobby_cancel_leave",
         )
 
 
@@ -1419,10 +1652,13 @@ class ShinkeiModeSelectView(discord.ui.View):
         view = ShinkeiDifficultySelectView(
             self.host_id, unlocked_super_ikisugi=unlocked, bot=self.bot
         )
-        await interaction.response.edit_message(
-            content="🃏 **神経衰弱**\n難易度を選択してください、なんでもしますから（なんでもするとは言ってない）",
-            view=view,
-        )
+        try:
+            await interaction.response.edit_message(
+                content="🃏 **神経衰弱**\n難易度を選択してください、なんでもしますから（なんでもするとは言ってない）",
+                view=view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            view.stop()
 
 
 IKISUGI_GIMMICK_NOTE = (
@@ -1506,10 +1742,13 @@ class ShinkeiDifficultySelectView(discord.ui.View):
             note = SUPER_IKISUGI_GIMMICK_NOTE
         else:
             note = ""
-        await interaction.response.edit_message(
-            content=f"🃏 **神経衰弱（{diff.rows}×{diff.cols} / {diff.label}）**\nプレイモードを選択して、六尺、サポーターになって、H、しよう（提案）{note}",
-            view=mode_view,
-        )
+        try:
+            await interaction.response.edit_message(
+                content=f"🃏 **神経衰弱（{diff.rows}×{diff.cols} / {diff.label}）**\nプレイモードを選択して、六尺、サポーターになって、H、しよう（提案）{note}",
+                view=mode_view,
+            )
+        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+            mode_view.stop()
 
     @discord.ui.button(label="かんたん (3×4)", style=discord.ButtonStyle.success, row=0)
     async def easy_btn(
@@ -1555,6 +1794,11 @@ class ShinkeiCog(commands.Cog):
 
     def __init__(self, bot: YajuBot) -> None:
         self.bot = bot
+
+    async def cog_unload(self) -> None:
+        for board in list(_ACTIVE_SHINKEI_BOARDS):
+            if board._bot is None or board._bot is self.bot:
+                board.stop()
 
     @app_commands.command(
         name="shinkei",

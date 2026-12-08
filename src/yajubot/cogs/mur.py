@@ -261,33 +261,60 @@ class MurCog(commands.Cog):
         interaction: discord.Interaction,
         topic: str,
     ) -> None:
-        if (
-            interaction.channel is not None
-            and isinstance(interaction.user, discord.Member)
-            and hasattr(interaction.channel, "permissions_for")
-        ):
-            perms = interaction.channel.permissions_for(interaction.user)
-            if isinstance(perms, discord.Permissions):
-                is_locked_thread = (
-                    isinstance(interaction.channel, discord.Thread)
-                    and getattr(interaction.channel, "locked", False)
-                    and not perms.manage_threads
+        suppress_embeds = False
+        in_guild = isinstance(interaction.guild, discord.Guild) or isinstance(
+            getattr(interaction, "guild_id", None), int
+        )
+        if in_guild:
+            channel_obj = interaction.channel
+            member: discord.Member | None = (
+                interaction.user
+                if isinstance(interaction.user, discord.Member)
+                else (
+                    interaction.guild.get_member(interaction.user.id)
+                    if isinstance(interaction.guild, discord.Guild)
+                    and hasattr(interaction.user, "id")
+                    else None
                 )
-                can_send = (
-                    perms.view_channel
-                    and not is_locked_thread
-                    and (
-                        perms.send_messages_in_threads
-                        if isinstance(interaction.channel, discord.Thread)
-                        else perms.send_messages
-                    )
+            )
+            if (
+                channel_obj is None
+                or not isinstance(member, discord.Member)
+                or not hasattr(channel_obj, "permissions_for")
+            ):
+                await interaction.response.send_message(
+                    "このチャンネルの送信権限を確認できなかったゾ。",
+                    ephemeral=True,
                 )
-                if not can_send:
-                    await interaction.response.send_message(
-                        "このチャンネルでメッセージを送信する権限がないゾ。",
-                        ephemeral=True,
-                    )
-                    return
+                return
+            perms = channel_obj.permissions_for(member)
+            if not isinstance(perms, discord.Permissions):
+                await interaction.response.send_message(
+                    "このチャンネルの送信権限を確認できなかったゾ。",
+                    ephemeral=True,
+                )
+                return
+            is_locked_thread = (
+                isinstance(channel_obj, discord.Thread)
+                and getattr(channel_obj, "locked", False)
+                and not perms.manage_threads
+            )
+            can_send = (
+                perms.view_channel
+                and not is_locked_thread
+                and (
+                    perms.send_messages_in_threads
+                    if isinstance(channel_obj, discord.Thread)
+                    else perms.send_messages
+                )
+            )
+            if not can_send:
+                await interaction.response.send_message(
+                    "このチャンネルでメッセージを送信する権限がないゾ。",
+                    ephemeral=True,
+                )
+                return
+            suppress_embeds = not perms.embed_links
         cleaned = strip_invisible_meta(topic).strip()
         if not cleaned:
             await interaction.response.send_message(
@@ -321,27 +348,27 @@ class MurCog(commands.Cog):
         if self.bot.user is not None and webhook_channel is not None:
             try:
                 webhook = await _get_or_create_mur_webhook(webhook_channel, self.bot)
+                send_kwargs: dict[str, object] = {
+                    "content": output,
+                    "username": MUR_WEBHOOK_NAME,
+                    "thread": thread,
+                    "allowed_mentions": discord.AllowedMentions.none(),
+                }
+                if suppress_embeds:
+                    send_kwargs["suppress_embeds"] = True
                 try:
                     await retry_on_ratelimit(
-                        lambda: webhook.send(
-                            content=output,
-                            username=MUR_WEBHOOK_NAME,
-                            thread=thread,
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        ),
+                        lambda: webhook.send(**send_kwargs),
                         context="mur.webhook_send",
                         retry_network_errors=False,
                     )
-                except discord.NotFound:
+                except discord.NotFound as exc:
+                    if getattr(exc, "code", None) != 10015:
+                        raise
                     _MUR_WEBHOOK_CACHE.pop(webhook_channel.id, None)
                     webhook = await _get_or_create_mur_webhook(webhook_channel, self.bot)
                     await retry_on_ratelimit(
-                        lambda: webhook.send(
-                            content=output,
-                            username=MUR_WEBHOOK_NAME,
-                            thread=thread,
-                            allowed_mentions=discord.AllowedMentions.none(),
-                        ),
+                        lambda: webhook.send(**send_kwargs),
                         context="mur.webhook_send_retry",
                         retry_network_errors=False,
                     )
@@ -362,10 +389,15 @@ class MurCog(commands.Cog):
                     exc,
                 )
 
+        followup_kwargs: dict[str, object] = {
+            "allowed_mentions": discord.AllowedMentions.none(),
+        }
+        if suppress_embeds:
+            followup_kwargs["suppress_embeds"] = True
         await safe_discord_call(
             lambda: interaction.followup.send(
                 output,
-                allowed_mentions=discord.AllowedMentions.none(),
+                **followup_kwargs,
             ),
             context="mur.followup_send",
             retry_network_errors=False,

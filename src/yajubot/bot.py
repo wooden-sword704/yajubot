@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import pkgutil
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -153,21 +154,322 @@ class YajuBot(commands.Bot):
         self.debug_next_shinkei_result: str | None = None
         self.debug_restart_requested: bool = False
         self._sync_lock = asyncio.Lock()
+        self._escrow_recovery_task: asyncio.Task[tuple[int, int, int]] | None = None
+
+    async def recover_pending_role_purchase_escrows(
+        self, *, min_age_seconds: int = 0
+    ) -> tuple[int, int, int]:
+        """未精算のロール購入・サブスク加入エスクローを最新メンバー情報と照合して精算する。
+
+        戻り値: (購入確定件数, 返金件数, 次回持ち越し件数)
+        """
+        if getattr(self.storage, "is_closed", False):
+            return (0, 0, 0)
+        get_pending = getattr(self.storage, "get_pending_role_purchase_escrows", None)
+        if not callable(get_pending):
+            return (0, 0, 0)
+        if min_age_seconds > 0:
+            try:
+                escrows = get_pending(min_age_seconds=min_age_seconds)
+            except TypeError:
+                escrows = get_pending()
+        else:
+            escrows = get_pending()
+        if not escrows:
+            return (0, 0, 0)
+
+        from yajubot.cogs.roles import (
+            _get_privileged_role_ids,
+            _get_role_user_lock,
+            inspect_self_role,
+        )
+
+        get_escrow = getattr(self.storage, "get_game_escrow", None)
+        completed = 0
+        refunded = 0
+        deferred = 0
+        for escrow_id, gid, uid, amount, game_type in escrows:
+            if getattr(self.storage, "is_closed", False):
+                break
+            parts = str(escrow_id).split(":")
+            if len(parts) < 4 or parts[0] not in ("rolebuy", "subbuy"):
+                logger.warning(
+                    "ロール購入エスクローの ID 形式が不正のため次回に持ち越します (escrow_id=%s)",
+                    escrow_id,
+                )
+                deferred += 1
+                continue
+            try:
+                rid = int(parts[3])
+            except ValueError:
+                logger.warning(
+                    "ロール購入エスクローからロール ID を取得できないため次回に持ち越します (escrow_id=%s)",
+                    escrow_id,
+                )
+                deferred += 1
+                continue
+
+            async with _get_role_user_lock(gid, uid):
+                if getattr(self.storage, "is_closed", False):
+                    break
+                if callable(get_escrow):
+                    current_row = get_escrow(escrow_id)
+                    if current_row is None:
+                        continue
+                    amount = int(current_row[3])
+                else:
+                    still_pending = {
+                        str(r[0]): int(r[3]) for r in get_pending()
+                    }
+                    if str(escrow_id) not in still_pending:
+                        continue
+                    amount = still_pending[str(escrow_id)]
+
+                guild = self.get_guild(gid)
+                if guild is None:
+                    deferred += 1
+                    continue
+
+                role = guild.get_role(rid)
+                if role is None:
+                    self.storage.refund_single_game_escrow(escrow_id, gid, uid, amount)
+                    refunded += 1
+                    continue
+
+                try:
+                    member = await guild.fetch_member(uid)
+                except discord.NotFound:
+                    self.storage.refund_single_game_escrow(escrow_id, gid, uid, amount)
+                    refunded += 1
+                    continue
+                except (
+                    discord.Forbidden,
+                    discord.HTTPException,
+                    discord.RateLimited,
+                    aiohttp.ClientError,
+                    TimeoutError,
+                ) as exc:
+                    logger.warning(
+                        "未精算ロール購入エスクローのメンバー確認に失敗したため次回に持ち越します "
+                        "(escrow_id=%s, guild=%s, user=%s): %s",
+                        escrow_id,
+                        gid,
+                        uid,
+                        exc,
+                    )
+                    deferred += 1
+                    continue
+
+                has_role = any(r.id == rid for r in member.roles)
+                if not has_role:
+                    self.storage.refund_single_game_escrow(escrow_id, gid, uid, amount)
+                    refunded += 1
+                    continue
+
+                settings = self.storage.get_guild_settings(gid)
+                privileged_ids = _get_privileged_role_ids(settings)
+                latest_role = guild.get_role(rid)
+
+                if game_type == "role_purchase":
+                    # 既に買い切り購入済みの場合は重複課金エスクローとして返金する
+                    if rid in self.storage.get_user_purchased_roles(gid, uid):
+                        self.storage.refund_single_game_escrow(
+                            escrow_id, gid, uid, amount
+                        )
+                        refunded += 1
+                        continue
+                    prices = self.storage.get_self_role_purchase_prices(gid)
+                    is_dangerous = (
+                        latest_role is None
+                        or rid in privileged_ids
+                        or inspect_self_role(latest_role, guild=guild).is_blocked
+                    )
+                    is_invalid = (
+                        is_dangerous
+                        or rid not in settings.self_assignable_role_ids
+                        or prices.get(rid, 0) <= 0
+                    )
+                    active_subs = self.storage.get_user_subscriptions(gid, uid)
+                    if is_invalid:
+                        if latest_role is None or (rid in active_subs and not is_dangerous):
+                            # 買い切り販売停止・価格0化のみでサブスク契約中のロールは剥奪せず返金のみ行う
+                            self.storage.refund_single_game_escrow(
+                                escrow_id, gid, uid, amount
+                            )
+                            refunded += 1
+                            continue
+                        try:
+                            await member.remove_roles(
+                                latest_role,
+                                reason="未精算買い切りロール購入の安全性再検証による巻き戻し",
+                            )
+                        except (
+                            discord.Forbidden,
+                            discord.HTTPException,
+                            discord.RateLimited,
+                            aiohttp.ClientError,
+                            TimeoutError,
+                        ) as exc:
+                            logger.error(
+                                "未精算買い切りロール購入の不適合ロール巻き戻しに失敗したため、"
+                                "エスクローを保持し管理者確認対象とします "
+                                "(escrow_id=%s, guild=%s, user=%s, role=%s): %s",
+                                escrow_id,
+                                gid,
+                                uid,
+                                rid,
+                                exc,
+                            )
+                            deferred += 1
+                            continue
+                        self.storage.refund_single_game_escrow(
+                            escrow_id, gid, uid, amount
+                        )
+                        refunded += 1
+                        continue
+
+                    self.storage.complete_one_time_role_purchase(
+                        gid,
+                        uid,
+                        rid,
+                        price_paid=amount,
+                        unsubscribe_sub=(rid in active_subs),
+                        escrow_id=escrow_id,
+                    )
+                    completed += 1
+                elif game_type == "sub_purchase":
+                    # 既にサブスク契約済みの場合は重複課金エスクローとして返金する
+                    if rid in self.storage.get_user_subscriptions(gid, uid):
+                        self.storage.refund_single_game_escrow(
+                            escrow_id, gid, uid, amount
+                        )
+                        refunded += 1
+                        continue
+                    plans = self.storage.get_sub_role_plans(gid)
+                    plan_cost = plans.get(rid)
+                    is_invalid = (
+                        latest_role is None
+                        or plan_cost is None
+                        or plan_cost <= 0
+                        or rid in privileged_ids
+                        or inspect_self_role(latest_role, guild=guild).is_blocked
+                    )
+                    if is_invalid:
+                        if latest_role is None:
+                            self.storage.refund_single_game_escrow(
+                                escrow_id, gid, uid, amount
+                            )
+                            refunded += 1
+                            continue
+                        try:
+                            await member.remove_roles(
+                                latest_role,
+                                reason="未精算サブスクロール購入の安全性再検証による巻き戻し",
+                            )
+                        except (
+                            discord.Forbidden,
+                            discord.HTTPException,
+                            discord.RateLimited,
+                            aiohttp.ClientError,
+                            TimeoutError,
+                        ) as exc:
+                            logger.error(
+                                "未精算サブスクロール購入の不適合ロール巻き戻しに失敗したため、"
+                                "即時期限契約を登録して返金し定期課金ループの自動剥奪に委ねます "
+                                "(escrow_id=%s, guild=%s, user=%s, role=%s): %s",
+                                escrow_id,
+                                gid,
+                                uid,
+                                rid,
+                                exc,
+                            )
+                            self.storage.complete_sub_role_purchase(
+                                gid,
+                                uid,
+                                rid,
+                                int(time.time()),
+                                escrow_id=escrow_id,
+                                refund_amount=amount,
+                            )
+                            refunded += 1
+                            continue
+                        self.storage.refund_single_game_escrow(
+                            escrow_id, gid, uid, amount
+                        )
+                        refunded += 1
+                        continue
+
+                    next_ts = int(time.time()) + 7 * 24 * 60 * 60
+                    self.storage.complete_sub_role_purchase(
+                        gid,
+                        uid,
+                        rid,
+                        next_ts,
+                        escrow_id=escrow_id,
+                        refund_amount=0,
+                        price_paid=amount,
+                    )
+                    completed += 1
+                else:
+                    deferred += 1
+
+        logger.info(
+            "未精算ロール購入エスクローのリカバリを完了しました (確定=%d, 返金=%d, 持ち越し=%d)",
+            completed,
+            refunded,
+            deferred,
+        )
+        return (completed, refunded, deferred)
 
     async def close(self) -> None:
         try:
             await super().close()
         finally:
             try:
+                if (
+                    self._escrow_recovery_task is not None
+                    and not self._escrow_recovery_task.done()
+                ):
+                    self._escrow_recovery_task.cancel()
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(
+                                self._escrow_recovery_task, return_exceptions=True
+                            ),
+                            timeout=5.0,
+                        )
+                    except TimeoutError:
+                        logger.warning("エスクローリカバリタスクの終了待機がタイムアウトしました。")
+            except Exception:
+                pass
+            try:
                 from yajubot.cogs.admin import _ADMIN_BACKGROUND_TASKS
                 pending = [t for t in list(_ADMIN_BACKGROUND_TASKS) if not t.done()]
                 for task in pending:
                     task.cancel()
                 if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.gather(*pending, return_exceptions=True),
+                            timeout=5.0,
+                        )
+                    except TimeoutError:
+                        logger.warning("管理用バックグラウンドタスクの終了待機がタイムアウトしました。")
                 _ADMIN_BACKGROUND_TASKS.clear()
             except Exception:
                 pass
+            try:
+                debug_console = getattr(self, "debug_console", None)
+                if debug_console is not None:
+                    wait_fn = getattr(debug_console, "wait_closed", None) or getattr(
+                        debug_console, "close", None
+                    )
+                    if callable(wait_fn):
+                        res = wait_fn()
+                        if asyncio.iscoroutine(res):
+                            await asyncio.wait_for(res, timeout=7.0)
+            except Exception:
+                logger.debug("デバッグコンソールの終了待機中にエラーが発生しました。", exc_info=True)
             try:
                 self.storage.close()
             except Exception:

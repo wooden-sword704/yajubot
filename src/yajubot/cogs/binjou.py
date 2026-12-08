@@ -148,14 +148,33 @@ def _pick_normal_binjou_text() -> str:
     return random.choice(others) if others else BINJOU_MESSAGES[0]
 
 
+BINJOU_IMAGES_CACHE_TTL_SECONDS: float = 30.0
+_BINJOU_IMAGES_CACHE: list[Path] = []
+_BINJOU_IMAGES_CACHE_AT: float = 0.0
+_BINJOU_IMAGES_CACHE_DIR: Path | None = None
+
+
 def _list_binjou_images() -> list[Path]:
+    global _BINJOU_IMAGES_CACHE, _BINJOU_IMAGES_CACHE_AT, _BINJOU_IMAGES_CACHE_DIR
+    now = time.monotonic()
+    if (
+        _BINJOU_IMAGES_CACHE_DIR == BINJOU_IMAGES_DIR
+        and _BINJOU_IMAGES_CACHE_AT > 0.0
+        and (now - _BINJOU_IMAGES_CACHE_AT) < BINJOU_IMAGES_CACHE_TTL_SECONDS
+    ):
+        return list(_BINJOU_IMAGES_CACHE)
     if not BINJOU_IMAGES_DIR.is_dir():
-        return []
-    return [
-        p
-        for p in BINJOU_IMAGES_DIR.iterdir()
-        if p.is_file() and p.suffix.lower() in BINJOU_IMAGE_SUFFIXES
-    ]
+        images: list[Path] = []
+    else:
+        images = [
+            p
+            for p in BINJOU_IMAGES_DIR.iterdir()
+            if p.is_file() and p.suffix.lower() in BINJOU_IMAGE_SUFFIXES
+        ]
+    _BINJOU_IMAGES_CACHE = images
+    _BINJOU_IMAGES_CACHE_AT = now
+    _BINJOU_IMAGES_CACHE_DIR = BINJOU_IMAGES_DIR
+    return list(images)
 
 
 def _detect_special_binjou_text(content: str) -> str | None:
@@ -224,9 +243,10 @@ class BinjouCog(commands.Cog):
             if is_ratelimited_error(exc):
                 self._silence_and_clear(guild_id, extract_retry_after(exc))
             elif isinstance(exc, discord.NotFound):
-                ch_id = getattr(webhook_channel, "id", None)
-                if isinstance(ch_id, int):
-                    _BINJOU_WEBHOOK_CACHE.pop(ch_id, None)
+                if getattr(exc, "code", None) == 10015:
+                    ch_id = getattr(webhook_channel, "id", None)
+                    if isinstance(ch_id, int):
+                        _BINJOU_WEBHOOK_CACHE.pop(ch_id, None)
             elif isinstance(exc, discord.Forbidden):
                 ch_id = getattr(webhook_channel, "id", None)
                 if isinstance(ch_id, int):
@@ -250,10 +270,20 @@ class BinjouCog(commands.Cog):
                 raise
 
     async def cog_unload(self) -> None:
+        tasks_to_cancel: list[asyncio.Task[None]] = []
         for task in list(self._active_workers.values()):
             if not task.done():
                 task.cancel()
+                tasks_to_cancel.append(task)
         self._active_workers.clear()
+        if tasks_to_cancel:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks_to_cancel, return_exceptions=True),
+                    timeout=3.0,
+                )
+            except TimeoutError:
+                logger.warning("BinjouCog のバックグラウンドタスク停止がタイムアウトしました。")
 
     async def _drain_queue(self, guild_id: int, bot_user_id: int) -> None:
         try:

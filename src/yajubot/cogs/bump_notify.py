@@ -259,9 +259,20 @@ class BumpNotifyCog(commands.Cog):
             self.restore_reminders()
 
     async def cog_unload(self) -> None:
+        tasks_to_cancel: list[asyncio.Task[None]] = []
         for task in list(self._tasks.values()):
-            task.cancel()
+            if not task.done():
+                task.cancel()
+                tasks_to_cancel.append(task)
         self._tasks.clear()
+        if tasks_to_cancel:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks_to_cancel, return_exceptions=True),
+                    timeout=3.0,
+                )
+            except TimeoutError:
+                logger.warning("BumpNotifyCog のバックグラウンドタスク停止がタイムアウトしました。")
 
     def restore_reminders(self) -> int:
         """永続化されているリマインダーを復元してタスクを再スケジュールする。"""

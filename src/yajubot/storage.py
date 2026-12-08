@@ -90,6 +90,22 @@ def _now_jst_str() -> str:
     return datetime.now(JST).strftime("%Y-%m-%d %H:%M:%S JST")
 
 
+def _parse_jst_str_to_ts(raw: str) -> float | None:
+    s = raw.strip()
+    if s.endswith(" JST"):
+        s = s[:-4].strip()
+    try:
+        return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(tzinfo=JST).timestamp()
+    except ValueError:
+        try:
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=JST)
+            return dt.timestamp()
+        except ValueError:
+            return None
+
+
 def _normalize_fernet_key(raw_key: str) -> bytes:
     """任意の文字列または Fernet キー文字列を 32-byte urlsafe base64 キーに正規化する。"""
     stripped = raw_key.strip()
@@ -836,6 +852,8 @@ class ProxyStorage:
         """指定日（JST YYYY-MM-DD、省略時は本日）の累計メディア通信量（バイト）を返す。"""
         target_date = date_jst or _now_jst_str()[:10]
         with self._lock:
+            if self._closed:
+                return 0
             row = self._conn.execute(
                 "SELECT total_bytes FROM daily_media_traffic WHERE date_jst = ?",
                 (target_date,),
@@ -849,6 +867,8 @@ class ProxyStorage:
         target_date = date_jst or _now_jst_str()[:10]
         added = max(0, int(bytes_count))
         with self._lock:
+            if self._closed:
+                return 0
             with self._immediate_tx_locked():
                 row = self._conn.execute(
                     "SELECT total_bytes FROM daily_media_traffic WHERE date_jst = ?",
@@ -878,6 +898,8 @@ class ProxyStorage:
         reserve = max(0, int(byte_count))
         limit = max(0, int(daily_limit))
         with self._lock:
+            if self._closed:
+                return (False, 0)
             with self._immediate_tx_locked():
                 row = self._conn.execute(
                     "SELECT total_bytes FROM daily_media_traffic WHERE date_jst = ?",
@@ -905,6 +927,8 @@ class ProxyStorage:
         target_date = date_jst or _now_jst_str()[:10]
         diff = int(delta)
         with self._lock:
+            if self._closed:
+                return 0
             with self._immediate_tx_locked():
                 row = self._conn.execute(
                     "SELECT total_bytes FROM daily_media_traffic WHERE date_jst = ?",
@@ -1007,6 +1031,8 @@ class ProxyStorage:
         self, guild_id: int, channel_id: int | None
     ) -> GuildSettings:
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -1024,6 +1050,8 @@ class ProxyStorage:
     ) -> GuildSettings:
         val = 1 if allow else 0
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -1041,6 +1069,8 @@ class ProxyStorage:
     ) -> GuildSettings:
         val = 1 if enabled else 0
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -1056,6 +1086,8 @@ class ProxyStorage:
     def has_tatsu_migrated(self, guild_id: int, user_id: int) -> bool:
         """ユーザーが既に Tatsu ポイント移行を実行済みか返す。"""
         with self._lock:
+            if self._closed:
+                return False
             row = self._conn.execute(
                 "SELECT 1 FROM tatsu_migrations WHERE guild_id = ? AND user_id = ? LIMIT 1",
                 (guild_id, user_id),
@@ -1067,6 +1099,8 @@ class ProxyStorage:
     ) -> tuple[int, int, str] | None:
         """ユーザーの Tatsu ポイント移行履歴 (tatsu_points, tadocoin_granted, migrated_at) を返す。"""
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 "SELECT tatsu_points, tadocoin_granted, migrated_at FROM tatsu_migrations WHERE guild_id = ? AND user_id = ?",
                 (guild_id, user_id),
@@ -1143,6 +1177,8 @@ class ProxyStorage:
     def set_proxy_roles(self, guild_id: int, role_ids: list[int]) -> GuildSettings:
         serialized = json.dumps(sorted(set(int(r) for r in role_ids)))
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -1158,6 +1194,8 @@ class ProxyStorage:
     def set_admin_roles(self, guild_id: int, role_ids: list[int]) -> GuildSettings:
         serialized = json.dumps(sorted(set(int(r) for r in role_ids)))
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -1173,6 +1211,8 @@ class ProxyStorage:
     def set_binjou_channels(self, guild_id: int, channel_ids: list[int]) -> GuildSettings:
         serialized = json.dumps(sorted(set(int(c) for c in channel_ids)))
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -1191,6 +1231,8 @@ class ProxyStorage:
             raise ValueError("binjou_probability must be a finite number")
         clamped = max(0.0, min(100.0, val))
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -1206,6 +1248,8 @@ class ProxyStorage:
     def set_stage_mod_roles(self, guild_id: int, role_ids: list[int]) -> GuildSettings:
         serialized = json.dumps(sorted(set(int(r) for r in role_ids)))
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -1497,10 +1541,23 @@ class ProxyStorage:
                         (guild_id, user_id, int(role_id)),
                     )
                 if escrow_id:
-                    self._conn.execute(
-                        "DELETE FROM game_escrows WHERE escrow_id = ?",
+                    escrow_row = self._conn.execute(
+                        "SELECT amount FROM game_escrows WHERE escrow_id = ?",
                         (escrow_id,),
-                    )
+                    ).fetchone()
+                    if escrow_row is not None:
+                        existing_amount = int(escrow_row["amount"])
+                        deduct_val = int(price_paid)
+                        if deduct_val > 0 and existing_amount > deduct_val:
+                            self._conn.execute(
+                                "UPDATE game_escrows SET amount = amount - ? WHERE escrow_id = ?",
+                                (deduct_val, escrow_id),
+                            )
+                        else:
+                            self._conn.execute(
+                                "DELETE FROM game_escrows WHERE escrow_id = ?",
+                                (escrow_id,),
+                            )
             if inserted > 0:
                 self._sync_role_toggle_backup_locked()
 
@@ -1885,6 +1942,8 @@ class ProxyStorage:
     ) -> GuildSettings:
         serialized = json.dumps(sorted(set(int(c) for c in channel_ids)))
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -1933,6 +1992,8 @@ class ProxyStorage:
     def set_tadocoin(self, guild_id: int, user_id: int, amount: int) -> int:
         new_balance = max(0, min(_SQLITE_INT64_MAX, int(amount)))
         with self._lock:
+            if self._closed:
+                return 0
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -2035,6 +2096,39 @@ class ProxyStorage:
                     (f"{escaped}%",),
                 )
 
+    def _has_pending_role_purchase_escrow_locked(
+        self, guild_id: int, user_id: int, role_id: int
+    ) -> bool:
+        exact_role = f"rolebuy:{guild_id}:{user_id}:{role_id}"
+        prefix_role = f"{exact_role}:"
+        exact_sub = f"subbuy:{guild_id}:{user_id}:{role_id}"
+        prefix_sub = f"{exact_sub}:"
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM game_escrows
+            WHERE guild_id = ? AND user_id = ?
+              AND game_type IN ('role_purchase', 'sub_purchase')
+              AND (
+                  escrow_id = ? OR escrow_id LIKE ?
+                  OR escrow_id = ? OR escrow_id LIKE ?
+              )
+            LIMIT 1
+            """,
+            (guild_id, user_id, exact_role, f"{prefix_role}%", exact_sub, f"{prefix_sub}%"),
+        ).fetchone()
+        return row is not None
+
+    def has_pending_role_purchase_escrow(
+        self, guild_id: int, user_id: int, role_id: int
+    ) -> bool:
+        """同一 (guild_id, user_id, role_id) の未精算ロール購入・サブスク加入エスクローが存在するか返す。"""
+        with self._lock:
+            if self._closed:
+                return False
+            return self._has_pending_role_purchase_escrow_locked(
+                guild_id, user_id, role_id
+            )
+
     def try_spend_and_upsert_escrow(
         self,
         guild_id: int,
@@ -2042,6 +2136,8 @@ class ProxyStorage:
         amount: int,
         escrow_id: str,
         game_type: str,
+        *,
+        reject_if_pending_role_id: int | None = None,
     ) -> tuple[bool, int]:
         """残高減算とゲーム賭け金エスクロー登録を単一トランザクションで原子的に実行する。"""
         cost = int(amount)
@@ -2055,6 +2151,10 @@ class ProxyStorage:
                     (guild_id, user_id),
                 ).fetchone()
                 current = int(row["balance"]) if row is not None else 0
+                if reject_if_pending_role_id is not None and self._has_pending_role_purchase_escrow_locked(
+                    guild_id, user_id, int(reject_if_pending_role_id)
+                ):
+                    return False, current
                 if cost <= 0 or current < cost:
                     return False, current
                 existing_escrow = self._conn.execute(
@@ -2434,14 +2534,18 @@ class ProxyStorage:
         return balance
 
     def refund_all_game_escrows(self) -> list[tuple[int, int, int, str]]:
-        """未精算のゲーム賭け金エスクローをすべてタドコイン残高へ原子的に返金する。"""
+        """未精算のゲーム賭け金エスクロー（ロール購入・サブスク加入を除く）をタドコイン残高へ原子的に返金する。"""
         refunded: list[tuple[int, int, int, str]] = []
         with self._lock:
             if self._closed:
                 return refunded
             with self._immediate_tx_locked():
                 rows = self._conn.execute(
-                    "SELECT guild_id, user_id, amount, game_type FROM game_escrows"
+                    """
+                    SELECT guild_id, user_id, amount, game_type
+                    FROM game_escrows
+                    WHERE game_type NOT IN ('role_purchase', 'sub_purchase')
+                    """
                 ).fetchall()
                 for row in rows:
                     gid = int(row["guild_id"])
@@ -2466,8 +2570,74 @@ class ProxyStorage:
                     )
                     refunded.append((gid, uid, amt, gtype))
                 if rows:
-                    self._conn.execute("DELETE FROM game_escrows")
+                    self._conn.execute(
+                        "DELETE FROM game_escrows WHERE game_type NOT IN ('role_purchase', 'sub_purchase')"
+                    )
         return refunded
+
+    def get_game_escrow(
+        self,
+        escrow_id: str,
+    ) -> tuple[str, int, int, int, str] | None:
+        """指定した escrow_id の未精算エスクロー (escrow_id, guild_id, user_id, amount, game_type) を返す。"""
+        with self._lock:
+            if self._closed:
+                return None
+            row = self._conn.execute(
+                """
+                SELECT escrow_id, guild_id, user_id, amount, game_type
+                FROM game_escrows
+                WHERE escrow_id = ?
+                """,
+                (escrow_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return (
+            str(row["escrow_id"]),
+            int(row["guild_id"]),
+            int(row["user_id"]),
+            int(row["amount"]),
+            str(row["game_type"]),
+        )
+
+    def get_pending_role_purchase_escrows(
+        self,
+        *,
+        min_age_seconds: int = 0,
+    ) -> list[tuple[str, int, int, int, str]]:
+        """未精算のロール購入・サブスク加入エスクロー一覧 (escrow_id, guild_id, user_id, amount, game_type) を返す。
+
+        min_age_seconds > 0 が指定された場合、作成から指定秒数以上経過したレコードのみ返す。
+        """
+        with self._lock:
+            if self._closed:
+                return []
+            rows = self._conn.execute(
+                """
+                SELECT escrow_id, guild_id, user_id, amount, game_type, created_at
+                FROM game_escrows
+                WHERE game_type IN ('role_purchase', 'sub_purchase')
+                """
+            ).fetchall()
+        min_age = max(0, int(min_age_seconds))
+        cutoff_ts = time.time() - min_age if min_age > 0 else None
+        result: list[tuple[str, int, int, int, str]] = []
+        for r in rows:
+            if cutoff_ts is not None:
+                created_ts = _parse_jst_str_to_ts(str(r["created_at"]))
+                if created_ts is not None and created_ts > cutoff_ts:
+                    continue
+            result.append(
+                (
+                    str(r["escrow_id"]),
+                    int(r["guild_id"]),
+                    int(r["user_id"]),
+                    int(r["amount"]),
+                    str(r["game_type"]),
+                )
+            )
+        return result
 
     # --- 永続クールダウン（再起動時の連打リセット防止） ---
 
@@ -2488,6 +2658,55 @@ class ProxyStorage:
         if row is None:
             return None
         return (float(row["until_ts"]), int(row["last_reward"]))
+
+    def try_grant_cooldown_reward_atomic(
+        self,
+        guild_id: int,
+        user_id: int,
+        action_key: str,
+        reward: int,
+        cooldown_until_ts: float,
+        *,
+        now_ts: float | None = None,
+    ) -> tuple[bool, int]:
+        """クールダウン確認・残高加算・クールダウン記録を単一トランザクションで原子的に実行する。"""
+        val = int(reward)
+        current_now = time.time() if now_ts is None else float(now_ts)
+        with self._lock:
+            if self._closed:
+                return False, 0
+            with self._immediate_tx_locked():
+                cd_row = self._conn.execute(
+                    "SELECT until_ts FROM user_cooldowns WHERE guild_id = ? AND user_id = ? AND action_key = ?",
+                    (guild_id, user_id, action_key),
+                ).fetchone()
+                if cd_row is not None and float(cd_row["until_ts"]) > current_now:
+                    return False, max(1, int(float(cd_row["until_ts"]) - current_now))
+                bal_row = self._conn.execute(
+                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                cur_bal = int(bal_row["balance"]) if bal_row is not None else 0
+                new_bal = max(0, min(_SQLITE_INT64_MAX, cur_bal + val))
+                self._conn.execute(
+                    """
+                    INSERT INTO tadocoin_balances (guild_id, user_id, balance)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
+                    """,
+                    (guild_id, user_id, new_bal),
+                )
+                self._conn.execute(
+                    """
+                    INSERT INTO user_cooldowns (guild_id, user_id, action_key, until_ts, last_reward)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, user_id, action_key) DO UPDATE SET
+                        until_ts = excluded.until_ts,
+                        last_reward = excluded.last_reward
+                    """,
+                    (guild_id, user_id, action_key, float(cooldown_until_ts), max(0, min(_SQLITE_INT64_MAX, val))),
+                )
+                return True, new_bal
 
     def set_user_cooldown(
         self,
@@ -2532,6 +2751,8 @@ class ProxyStorage:
         self, guild_id: int, *, limit: int = 10
     ) -> list[tuple[int, int]]:
         with self._lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(
                 """
                 SELECT user_id, balance
@@ -2549,6 +2770,8 @@ class ProxyStorage:
     ) -> tuple[int, int] | None:
         """指定ユーザーのタドコイン所持量順位 (1始まり) と所持量を返す。"""
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 """
                 SELECT balance
@@ -2576,6 +2799,8 @@ class ProxyStorage:
         self, guild_id: int, inverted: bool
     ) -> GuildSettings:
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -2593,6 +2818,8 @@ class ProxyStorage:
         self, guild_id: int, inverted: bool
     ) -> GuildSettings:
         with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -2611,6 +2838,8 @@ class ProxyStorage:
     ) -> bool:
         """指定ユーザーが指定難易度の神経衰弱をクリア済みかどうかを返す。"""
         with self._lock:
+            if self._closed:
+                return False
             row = self._conn.execute(
                 """
                 SELECT 1 FROM shinkei_records
@@ -2664,6 +2893,8 @@ class ProxyStorage:
         self, guild_id: int, difficulty: str, *, limit: int = 10
     ) -> list[tuple[int, float, int]]:
         with self._lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(
                 """
                 SELECT user_id, best_time_sec, moves
@@ -2684,6 +2915,8 @@ class ProxyStorage:
     ) -> tuple[int, float, int] | None:
         """指定ユーザーの神経衰弱クリア順位 (1始まり) と記録を返す。"""
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 """
                 SELECT best_time_sec, moves
@@ -2714,6 +2947,8 @@ class ProxyStorage:
         self, guild_id: int, role_id: int, weekly_cost: int
     ) -> None:
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 if weekly_cost <= 0:
                     self._conn.execute(
@@ -2755,6 +2990,94 @@ class ProxyStorage:
                     """,
                     (guild_id, user_id, role_id, int(next_billing_ts)),
                 )
+
+    def complete_sub_role_purchase(
+        self,
+        guild_id: int,
+        user_id: int,
+        role_id: int,
+        next_billing_ts: int,
+        *,
+        escrow_id: str | None = None,
+        refund_amount: int = 0,
+        price_paid: int = 0,
+    ) -> None:
+        """サブスクロール購入の確定（契約登録・エスクロー削除、または返金＋エスクロー削除）を単一トランザクションで原子的に実行する。"""
+        refund_val = int(refund_amount)
+        paid_val = int(price_paid)
+        with self._lock:
+            if self._closed:
+                return
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO user_role_subscriptions (guild_id, user_id, role_id, next_billing_ts)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(guild_id, user_id, role_id) DO UPDATE SET next_billing_ts = excluded.next_billing_ts
+                    """,
+                    (guild_id, user_id, int(role_id), int(next_billing_ts)),
+                )
+                if escrow_id:
+                    escrow_row = self._conn.execute(
+                        "SELECT amount FROM game_escrows WHERE escrow_id = ?",
+                        (escrow_id,),
+                    ).fetchone()
+                    if refund_val > 0:
+                        if escrow_row is not None:
+                            existing_amount = int(escrow_row["amount"])
+                            actual_refund = min(refund_val, max(0, existing_amount))
+                            if actual_refund > 0 and existing_amount > actual_refund:
+                                self._conn.execute(
+                                    "UPDATE game_escrows SET amount = amount - ? WHERE escrow_id = ?",
+                                    (actual_refund, escrow_id),
+                                )
+                            else:
+                                self._conn.execute(
+                                    "DELETE FROM game_escrows WHERE escrow_id = ?",
+                                    (escrow_id,),
+                                )
+                            if actual_refund > 0:
+                                bal_row = self._conn.execute(
+                                    "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                                    (guild_id, user_id),
+                                ).fetchone()
+                                current = int(bal_row["balance"]) if bal_row is not None else 0
+                                new_balance = max(0, min(_SQLITE_INT64_MAX, current + actual_refund))
+                                self._conn.execute(
+                                    """
+                                    INSERT INTO tadocoin_balances (guild_id, user_id, balance)
+                                    VALUES (?, ?, ?)
+                                    ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
+                                    """,
+                                    (guild_id, user_id, new_balance),
+                                )
+                    elif escrow_row is not None:
+                        existing_amount = int(escrow_row["amount"])
+                        if paid_val > 0 and existing_amount > paid_val:
+                            self._conn.execute(
+                                "UPDATE game_escrows SET amount = amount - ? WHERE escrow_id = ?",
+                                (paid_val, escrow_id),
+                            )
+                        else:
+                            self._conn.execute(
+                                "DELETE FROM game_escrows WHERE escrow_id = ?",
+                                (escrow_id,),
+                            )
+                elif refund_val > 0:
+                    bal_row = self._conn.execute(
+                        "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
+                        (guild_id, user_id),
+                    ).fetchone()
+                    current = int(bal_row["balance"]) if bal_row is not None else 0
+                    new_balance = max(0, min(_SQLITE_INT64_MAX, current + refund_val))
+                    self._conn.execute(
+                        """
+                        INSERT INTO tadocoin_balances (guild_id, user_id, balance)
+                        VALUES (?, ?, ?)
+                        ON CONFLICT(guild_id, user_id) DO UPDATE SET balance = excluded.balance
+                        """,
+                        (guild_id, user_id, new_balance),
+                    )
 
     def unsubscribe_user_role(
         self, guild_id: int, user_id: int, role_id: int
@@ -2993,6 +3316,8 @@ class ProxyStorage:
         self, guild_id: int, user_id: int, *, role_id: int | None = None
     ) -> bool:
         with self._lock:
+            if self._closed:
+                return False
             if role_id is None:
                 row = self._conn.execute(
                     "SELECT 1 FROM user_role_subscriptions WHERE guild_id = ? AND user_id = ? AND notify_muted = 1 LIMIT 1",
@@ -3015,6 +3340,8 @@ class ProxyStorage:
     ) -> None:
         val = 1 if muted else 0
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 if role_id is None:
                     self._conn.execute(
@@ -3029,6 +3356,8 @@ class ProxyStorage:
 
     def unmute_user_sub_notifications(self, user_id: int) -> int:
         with self._lock:
+            if self._closed:
+                return 0
             has_muted = self._conn.execute(
                 "SELECT 1 FROM user_role_subscriptions WHERE user_id = ? AND notify_muted = 1 LIMIT 1",
                 (user_id,),
@@ -3112,6 +3441,8 @@ class ProxyStorage:
         encrypted = self._cipher.encrypt(content)
         now = _now_jst_str()
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -3190,6 +3521,8 @@ class ProxyStorage:
         now = _now_jst_str()
         old_encrypted: bytes | None = None
         with self._lock:
+            if self._closed:
+                return (None, now)
             with self._immediate_tx_locked():
                 row = self._conn.execute(
                     "SELECT guild_id, content_enc FROM proxy_messages WHERE proxy_msg_id = ?",
@@ -3231,6 +3564,8 @@ class ProxyStorage:
     ) -> list[ProxyEditRecord]:
         """指定メッセージの編集履歴を新しい順で返す。"""
         with self._lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(
                 """
                 SELECT proxy_msg_id, old_content_enc, new_content_enc, edited_at
@@ -3254,6 +3589,8 @@ class ProxyStorage:
     def mark_proxy_message_deleted(self, proxy_msg_id: int) -> bool:
         now = _now_jst_str()
         with self._lock:
+            if self._closed:
+                return False
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
                     """
@@ -3267,6 +3604,8 @@ class ProxyStorage:
 
     def get_proxy_author_id(self, proxy_msg_id: int) -> int | None:
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 "SELECT author_id FROM proxy_messages WHERE proxy_msg_id = ?",
                 (proxy_msg_id,),
@@ -3275,6 +3614,8 @@ class ProxyStorage:
 
     def get_proxy_message(self, proxy_msg_id: int) -> ProxyMessageRecord | None:
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 "SELECT * FROM proxy_messages WHERE proxy_msg_id = ?",
                 (proxy_msg_id,),
@@ -3286,6 +3627,8 @@ class ProxyStorage:
     def get_replies_to_target(self, reply_target_id: int) -> list[tuple[int, int]]:
         """指定した返信先メッセージ ID を参照している未削除プロキシメッセージの (channel_id, proxy_msg_id) を返す。"""
         with self._lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(
                 """
                 SELECT channel_id, proxy_msg_id
@@ -3300,6 +3643,8 @@ class ProxyStorage:
         self, guild_id: int, *, limit: int = 10, offset: int = 0
     ) -> list[ProxyMessageRecord]:
         with self._lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(
                 """
                 SELECT * FROM proxy_messages
@@ -3313,6 +3658,8 @@ class ProxyStorage:
 
     def count_deleted_logs(self, guild_id: int) -> int:
         with self._lock:
+            if self._closed:
+                return 0
             row = self._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM proxy_messages WHERE guild_id = ? AND is_deleted = 1",
                 (guild_id,),
@@ -3342,6 +3689,8 @@ class ProxyStorage:
     ) -> tuple[str, str] | None:
         """本日（JST）すでにおみくじを引いていれば (結果名, 引いた日時) を返す。"""
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 """
                 SELECT drawn_date, result_name, drawn_at
@@ -3360,6 +3709,8 @@ class ProxyStorage:
         """おみくじ結果を保存し、引いた日時（JST）を返す。"""
         now = _now_jst_str()
         with self._lock:
+            if self._closed:
+                return now
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -3375,6 +3726,8 @@ class ProxyStorage:
     def reset_omikuji_cooldown(self, guild_id: int, user_id: int) -> bool:
         """デバッグ用：指定ユーザーのおみくじクールダウン（本日の記録）をリセットする。"""
         with self._lock:
+            if self._closed:
+                return False
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
                     "DELETE FROM omikuji_history WHERE guild_id = ? AND user_id = ?",
@@ -3396,6 +3749,8 @@ class ProxyStorage:
         description: str = "",
     ) -> RouletteRecord:
         with self._lock:
+            if self._closed:
+                return RouletteRecord(id=0, guild_id=guild_id, channel_id=channel_id, message_id=0, owner_id=owner_id, title=title, max_per_user=max_per_user, max_length=max_length, deadline_ts=deadline_ts, description=description, status='closed')
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
                     """
@@ -3423,6 +3778,8 @@ class ProxyStorage:
 
     def set_roulette_message_id(self, roulette_id: int, message_id: int) -> None:
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 self._conn.execute(
                     "UPDATE roulettes SET message_id = ? WHERE id = ?",
@@ -3431,6 +3788,8 @@ class ProxyStorage:
 
     def set_roulette_status(self, roulette_id: int, status: str) -> None:
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 self._conn.execute(
                     "UPDATE roulettes SET status = ? WHERE id = ?",
@@ -3448,6 +3807,8 @@ class ProxyStorage:
             return False
         placeholders = ",".join("?" for _ in expected_statuses)
         with self._lock:
+            if self._closed:
+                return False
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
                     f"""
@@ -3461,6 +3822,8 @@ class ProxyStorage:
 
     def get_roulette(self, roulette_id: int) -> RouletteRecord | None:
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 "SELECT * FROM roulettes WHERE id = ?",
                 (roulette_id,),
@@ -3485,6 +3848,8 @@ class ProxyStorage:
         self, guild_id: int, *, status: str | None = None
     ) -> list[RouletteRecord]:
         with self._lock:
+            if self._closed:
+                return []
             if status is not None:
                 rows = self._conn.execute(
                     "SELECT * FROM roulettes WHERE guild_id = ? AND status = ? ORDER BY id DESC",
@@ -3514,6 +3879,8 @@ class ProxyStorage:
 
     def list_expired_open_roulettes(self, now_ts: int) -> list[RouletteRecord]:
         with self._lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(
                 "SELECT * FROM roulettes WHERE status = 'open' AND deadline_ts <= ?",
                 (now_ts,),
@@ -3538,6 +3905,8 @@ class ProxyStorage:
     def reset_running_elimination_roulettes(self) -> int:
         """再起動時に脱落選抜中で宙吊りになったルーレットを waiting_start へ復旧する。"""
         with self._lock:
+            if self._closed:
+                return 0
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
                     "UPDATE roulettes SET status = 'waiting_start' WHERE status = 'running_elimination'"
@@ -3546,6 +3915,8 @@ class ProxyStorage:
 
     def delete_roulette(self, roulette_id: int) -> bool:
         with self._lock:
+            if self._closed:
+                return False
             with self._immediate_tx_locked():
                 self._conn.execute(
                     "DELETE FROM roulette_candidates WHERE roulette_id = ?",
@@ -3561,6 +3932,8 @@ class ProxyStorage:
         self, roulette_id: int, user_id: int, text: str
     ) -> RouletteCandidateRecord:
         with self._lock:
+            if self._closed:
+                return RouletteCandidateRecord(id=0, roulette_id=roulette_id, user_id=user_id, text=text)
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
                     "INSERT INTO roulette_candidates (roulette_id, user_id, text) VALUES (?, ?, ?)",
@@ -3575,6 +3948,8 @@ class ProxyStorage:
         self, roulette_id: int, *, user_id: int | None = None
     ) -> list[RouletteCandidateRecord]:
         with self._lock:
+            if self._closed:
+                return []
             if user_id is not None:
                 rows = self._conn.execute(
                     "SELECT * FROM roulette_candidates WHERE roulette_id = ? AND user_id = ? ORDER BY id ASC",
@@ -3597,6 +3972,8 @@ class ProxyStorage:
 
     def delete_roulette_candidate(self, candidate_id: int) -> bool:
         with self._lock:
+            if self._closed:
+                return False
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
                     "DELETE FROM roulette_candidates WHERE id = ?",
@@ -3608,6 +3985,8 @@ class ProxyStorage:
 
     def get_bump_notify_settings(self, guild_id: int) -> BumpNotifySettings:
         with self._lock:
+            if self._closed:
+                return BumpNotifySettings(guild_id=guild_id)
             return self._get_bump_notify_settings_locked(guild_id)
 
     def _get_bump_notify_settings_locked(self, guild_id: int) -> BumpNotifySettings:
@@ -3671,6 +4050,8 @@ class ProxyStorage:
         dcafe_bot_id: int | None = None,
     ) -> BumpNotifySettings:
         with self._lock:
+            if self._closed:
+                return BumpNotifySettings(guild_id=guild_id)
             with self._immediate_tx_locked():
                 current = self._get_bump_notify_settings_locked(guild_id)
                 next_channel = (
@@ -3778,6 +4159,8 @@ class ProxyStorage:
     ) -> None:
         """最後に Bump/Up 通知を送信した時刻を記録する。"""
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -3794,6 +4177,8 @@ class ProxyStorage:
     ) -> float | None:
         """最後に Bump/Up 通知を送信した時刻を取得し、1回分消費して削除する。"""
         with self._lock:
+            if self._closed:
+                return None
             with self._immediate_tx_locked():
                 row = self._conn.execute(
                     """
@@ -3828,6 +4213,8 @@ class ProxyStorage:
         elapsed = max(0.0, raw_elapsed)
         now_ts = time.time()
         with self._lock:
+            if self._closed:
+                return (False, elapsed)
             with self._immediate_tx_locked():
                 row = self._conn.execute(
                     """
@@ -3872,6 +4259,8 @@ class ProxyStorage:
     ) -> list[tuple[int, float, str, int]]:
         """指定ギルドの Bump RTA 最速ランキングを返す。"""
         with self._lock:
+            if self._closed:
+                return []
             rows = self._conn.execute(
                 """
                 SELECT user_id, best_seconds, best_command_type, rta_count
@@ -3897,6 +4286,8 @@ class ProxyStorage:
     ) -> tuple[int, float, str, int] | None:
         """指定ユーザーの Bump RTA 順位 (1始まり) と記録を返す。"""
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 """
                 SELECT best_seconds, best_command_type, rta_count
@@ -3933,6 +4324,8 @@ class ProxyStorage:
     ) -> BumpReminderRecord:
         now_ts = float(created_at if created_at is not None else datetime.now(timezone.utc).timestamp())
         with self._lock:
+            if self._closed:
+                return BumpReminderRecord(guild_id=guild_id, command_type=command_type, channel_id=channel_id, user_id=user_id, notify_at=float(notify_at), created_at=now_ts)
             with self._immediate_tx_locked():
                 self._conn.execute(
                     """
@@ -3961,6 +4354,8 @@ class ProxyStorage:
         self, guild_id: int, command_type: str
     ) -> BumpReminderRecord | None:
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 """
                 SELECT guild_id, command_type, channel_id, user_id, notify_at, created_at
@@ -3984,6 +4379,8 @@ class ProxyStorage:
         self, guild_id: int | None = None
     ) -> list[BumpReminderRecord]:
         with self._lock:
+            if self._closed:
+                return []
             if guild_id is not None:
                 rows = self._conn.execute(
                     """
@@ -4022,6 +4419,8 @@ class ProxyStorage:
         expected_notify_at: float | None = None,
     ) -> bool:
         with self._lock:
+            if self._closed:
+                return False
             with self._immediate_tx_locked():
                 if expected_notify_at is not None:
                     cur = self._conn.execute(
@@ -4039,6 +4438,8 @@ class ProxyStorage:
 
     def set_proxy_launcher(self, channel_id: int, message_id: int | None) -> None:
         with self._lock:
+            if self._closed:
+                return
             with self._immediate_tx_locked():
                 if message_id is None:
                     self._conn.execute(
@@ -4057,6 +4458,8 @@ class ProxyStorage:
 
     def get_proxy_launcher(self, channel_id: int) -> int | None:
         with self._lock:
+            if self._closed:
+                return None
             row = self._conn.execute(
                 "SELECT message_id FROM proxy_launchers WHERE channel_id = ?",
                 (channel_id,),
@@ -4065,6 +4468,8 @@ class ProxyStorage:
 
     def get_all_proxy_launchers(self) -> dict[int, int]:
         with self._lock:
+            if self._closed:
+                return {}
             rows = self._conn.execute(
                 "SELECT channel_id, message_id FROM proxy_launchers"
             ).fetchall()

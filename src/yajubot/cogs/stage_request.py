@@ -290,15 +290,14 @@ class StageRequestView(discord.ui.View):
                     pass
                 return
             self._handled = True
+        succeeded = False
         try:
             await member.edit(
                 suppress=False,
                 reason=f"ステージスピーカーリクエスト承認 (by {interaction.user})",
             )
+            succeeded = True
         except discord.Forbidden:
-            async with self._lock:
-                if not self.is_finished():
-                    self._handled = False
             try:
                 await interaction.followup.send(
                     "Bot にステージでスピーカーを招待する権限（メンバーをミュート/移動）がないゾ。",
@@ -313,9 +312,6 @@ class StageRequestView(discord.ui.View):
             aiohttp.ClientError,
             TimeoutError,
         ) as exc:
-            async with self._lock:
-                if not self.is_finished():
-                    self._handled = False
             try:
                 await interaction.followup.send(
                     f"スピーカー招待の送信に失敗したゾ: {exc}",
@@ -324,6 +320,9 @@ class StageRequestView(discord.ui.View):
             except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                 pass
             return
+        finally:
+            if not succeeded and not self.is_finished():
+                self._handled = False
 
         self.stop()
         self.cog.clear_pending(self.guild_id, self.requester_id, expected_view=self)
@@ -416,13 +415,15 @@ class StageHandRaisePromptView(discord.ui.View):
             )
             return
 
-        member = (
-            interaction.guild.get_member(self.requester_id)
-            if interaction.guild is not None
-            else None
+        member: discord.Member | None = (
+            interaction.user
+            if isinstance(interaction.user, discord.Member)
+            else (
+                interaction.guild.get_member(self.requester_id)
+                if interaction.guild is not None
+                else None
+            )
         )
-        if member is None and isinstance(interaction.user, discord.Member):
-            member = interaction.user
         if (
             member is None
             or member.voice is None
@@ -690,7 +691,7 @@ class StageRequestCog(commands.Cog):
                     delete_after=15,
                 )
             except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
-                pass
+                view.stop()
             return
 
         # 申請確認プロンプトを投稿（60秒で自動消去）
@@ -734,9 +735,11 @@ class StageRequestCog(commands.Cog):
             )
             return
 
-        member = guild.get_member(interaction.user.id)
-        if member is None and isinstance(interaction.user, discord.Member):
-            member = interaction.user
+        member: discord.Member | None = (
+            interaction.user
+            if isinstance(interaction.user, discord.Member)
+            else guild.get_member(interaction.user.id)
+        )
         if (
             member is None
             or member.voice is None

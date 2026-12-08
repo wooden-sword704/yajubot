@@ -247,6 +247,11 @@ class PokerTable:
 
     def start_hand(self) -> None:
         """新しいハンドを開始する（チップ0のプレイヤーは除外済み前提）。"""
+        if self.dealer_idx >= 0:
+            eliminated_at_or_before = sum(
+                1 for i, p in enumerate(self.players) if i <= self.dealer_idx and p.chips <= 0
+            )
+            self.dealer_idx -= eliminated_at_or_before
         self.players = [p for p in self.players if p.chips > 0]
         if len(self.players) < 2:
             raise ValueError("チップを持つプレイヤーが2人未満のため開始できません")
@@ -309,12 +314,13 @@ class PokerTable:
         to_call = max(0, self.current_bet - cp.street_bet)
         can_check = to_call == 0
         max_total = cp.street_bet + cp.chips
-        # 最小レイズ先（ベット0なら BB、既存ベットがあれば + min_raise_increment）
-        min_raise_to = (
-            self.big_blind
-            if self.current_bet == 0
-            else self.current_bet + self.min_raise_increment
-        )
+        # 最小レイズ先（ベット0なら BB、プリフロップは BB ショートオールインでも BB 基準、それ以外は + min_raise_increment）
+        if self.current_bet == 0:
+            min_raise_to = self.big_blind
+        elif self.phase == "PREFLOP":
+            min_raise_to = max(self.current_bet, self.big_blind) + self.min_raise_increment
+        else:
+            min_raise_to = self.current_bet + self.min_raise_increment
         can_bet_or_raise = not cp.acted_this_street and cp.chips > to_call and max_total >= min_raise_to
         return LegalActions(
             can_check=can_check,
@@ -529,6 +535,10 @@ class PokerTable:
             self.players[(self.dealer_idx + 1 + i) % n].user_id for i in range(n)
         ]
 
+        # 同一の eligible 集合を持つ隣接スライスを合算してから勝者判定・端数分配する
+        merged_pots: list[tuple[int, list[PokerPlayer]]] = []
+        merged_keys: list[frozenset[int]] = []
+
         for level in levels:
             slice_amount = 0
             for p in self.players:
@@ -547,13 +557,22 @@ class PokerTable:
                 if not eligible:
                     continue
 
+            eligible_key = frozenset(p.user_id for p in eligible)
+            if merged_keys and merged_keys[-1] == eligible_key:
+                prev_amt, prev_eligible = merged_pots[-1]
+                merged_pots[-1] = (prev_amt + slice_amount, prev_eligible)
+            else:
+                merged_keys.append(eligible_key)
+                merged_pots.append((slice_amount, eligible))
+
+        for pot_amount, eligible in merged_pots:
             best_rank = max(hand_ranks[p.user_id] for p in eligible)
             winners = [
                 p.user_id for p in eligible if hand_ranks[p.user_id] == best_rank
             ]
             winners_ordered = [uid for uid in seat_order if uid in winners]
 
-            share, remainder = divmod(slice_amount, len(winners_ordered))
+            share, remainder = divmod(pot_amount, len(winners_ordered))
             payout_map: dict[int, int] = {}
             for idx, uid in enumerate(winners_ordered):
                 amt = share + (1 if idx < remainder else 0)
@@ -565,7 +584,7 @@ class PokerTable:
 
             pot_payouts.append(
                 PotPayout(
-                    pot_amount=slice_amount,
+                    pot_amount=pot_amount,
                     winner_ids=tuple(winners_ordered),
                     payouts=payout_map,
                 )

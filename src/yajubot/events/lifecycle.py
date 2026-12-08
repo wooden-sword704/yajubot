@@ -36,12 +36,18 @@ class LifecycleEvents(commands.Cog):
     def __init__(self, bot: YajuBot) -> None:
         self.bot = bot
         self._initialized = False
+        self._escrow_recovery_task: asyncio.Task[tuple[int, int, int]] | None = None
 
     async def cog_unload(self) -> None:
         if self._status_task.is_running():
             self._status_task.cancel()
         if self._daily_backup_task.is_running():
             self._daily_backup_task.cancel()
+        if (
+            self._escrow_recovery_task is not None
+            and not self._escrow_recovery_task.done()
+        ):
+            self._escrow_recovery_task.cancel()
 
     async def _update_presence(self) -> None:
         uptime = format_status_uptime(self.bot.started_at)
@@ -116,6 +122,17 @@ class LifecycleEvents(commands.Cog):
                 self._status_task.start()
             if not self._daily_backup_task.is_running():
                 self._daily_backup_task.start()
+
+        if (
+            self._escrow_recovery_task is None
+            or self._escrow_recovery_task.done()
+        ):
+            recover_fn = getattr(
+                self.bot, "recover_pending_role_purchase_escrows", None
+            )
+            if callable(recover_fn):
+                self._escrow_recovery_task = asyncio.create_task(recover_fn())
+                self.bot._escrow_recovery_task = self._escrow_recovery_task
 
     @commands.Cog.listener()
     async def on_guild_join(self, guild: discord.Guild) -> None:

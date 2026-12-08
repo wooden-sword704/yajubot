@@ -40,6 +40,8 @@ MINOR_LANGUAGE_POOL: tuple[str, ...] = (
 DEFAULT_RELAY_COUNT: int = 4
 
 DEFAULT_TIMEOUT_SECONDS: float = 10.0
+DEFAULT_GABAGABA_TIMEOUT_SECONDS: float = 25.0
+MAX_INTERMEDIATE_CHARS: int = 2000
 MYMEMORY_MAX_QUERY_CHARS: int = 500
 MAX_RESPONSE_BYTES: int = 512 * 1024  # 512 KiB 上限
 
@@ -165,7 +167,7 @@ class MyMemoryTranslator:
             raise TranslationError("MyMemory API の無料枠上限に達しました。")
 
         status = payload.get("responseStatus")
-        if status != 200:
+        if str(status) != "200":
             details = payload.get("responseDetails", "")
             raise TranslationError(
                 f"MyMemory API エラー (status={status}): {details}"
@@ -301,6 +303,7 @@ async def gabagaba_translate(
     *,
     route: Sequence[str] | None = None,
     preprocess: bool = True,
+    timeout_seconds: float | None = DEFAULT_GABAGABA_TIMEOUT_SECONDS,
 ) -> str:
     """指定された言語ルート（省略時はランダム）に沿って多段階逆翻訳を実行する。"""
     cleaned = text.strip()
@@ -311,13 +314,25 @@ async def gabagaba_translate(
     if len(active_route) < 2:
         raise ValueError("route には少なくとも2つの言語コード（開始・終了）が必要です。")
 
-    current = (
-        await asyncio.to_thread(preprocess_for_gabagaba, cleaned)
-        if preprocess
-        else cleaned
-    )
-    for source, target in zip(active_route, active_route[1:]):
-        if source == target:
-            continue
-        current = await backend.translate(current, source, target)
-    return current
+    async def _run_hops() -> str:
+        current = (
+            await asyncio.to_thread(preprocess_for_gabagaba, cleaned)
+            if preprocess
+            else cleaned
+        )
+        if len(current) > MAX_INTERMEDIATE_CHARS:
+            current = current[:MAX_INTERMEDIATE_CHARS]
+        for source, target in zip(active_route, active_route[1:]):
+            if source == target:
+                continue
+            current = await backend.translate(current, source, target)
+            if len(current) > MAX_INTERMEDIATE_CHARS:
+                current = current[:MAX_INTERMEDIATE_CHARS]
+        return current
+
+    if timeout_seconds is not None:
+        try:
+            return await asyncio.wait_for(_run_hops(), timeout=timeout_seconds)
+        except TimeoutError as exc:
+            raise TranslationError("ガバガバ翻訳がタイムアウトしました。") from exc
+    return await _run_hops()

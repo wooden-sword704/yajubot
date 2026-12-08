@@ -386,11 +386,13 @@ class AuditFixesV3Test(unittest.IsolatedAsyncioTestCase):
             players=[10, 20],
             started_as_multiplayer=True,
         )
-        self.assertFalse(game.has_time_limit)
+        self.assertTrue(game.has_time_limit)
+        orig_started = game.started_at
         outcome = game.forfeit_player(20)
         self.assertEqual(outcome, "forfeited")
         self.assertEqual(game.players, [10])
         self.assertTrue(game.has_time_limit)
+        self.assertEqual(game.started_at, orig_started)
 
     async def test_tadocoin_chat_reward_excludes_thread_under_excluded_category(self) -> None:
         from yajubot.cogs.tadocoin import TadocoinCog

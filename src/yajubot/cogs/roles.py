@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -625,6 +626,35 @@ class SelfRoleToggleView(_RoleBaseView):
             # 途中失敗時に先行成功ロールの履歴・表示が壊れないよう1ロールずつ処理する
             try:
                 for role in to_add:
+                    latest_settings = self.bot.storage.get_guild_settings(guild.id)
+                    latest_privileged_ids = _get_privileged_role_ids(latest_settings)
+                    latest_purchased_ids = self.bot.storage.get_user_purchased_roles(
+                        guild.id, member.id
+                    )
+                    latest_sub_plan_ids = set(
+                        self.bot.storage.get_sub_role_plans(guild.id).keys()
+                    )
+                    latest_active_sub_ids = set(
+                        self.bot.storage.get_user_subscriptions(
+                            guild.id, member.id
+                        ).keys()
+                    )
+                    latest_candidate_ids = set(
+                        latest_settings.self_assignable_role_ids
+                    ) | (latest_purchased_ids & latest_sub_plan_ids)
+                    latest_blocked_sub_ids = (
+                        latest_sub_plan_ids | latest_active_sub_ids
+                    ) - latest_purchased_ids
+                    latest_role = guild.get_role(role.id)
+                    if (
+                        latest_role is None
+                        or role.id not in latest_candidate_ids
+                        or role.id in latest_privileged_ids
+                        or role.id in latest_blocked_sub_ids
+                        or inspect_self_role(latest_role, guild=guild).is_blocked
+                    ):
+                        continue
+                    role = latest_role
                     try:
                         await member.add_roles(role, reason="/role によるロール付与")
                     except (
@@ -1243,13 +1273,42 @@ class OneTimeRoleShopView(_RoleBaseView):
                     pass
                 return
 
-            escrow_id = f"rolebuy:{guild.id}:{member.id}:{rid}"
+            has_pending_fn = getattr(
+                self.bot.storage, "has_pending_role_purchase_escrow", None
+            )
+            if callable(has_pending_fn) and has_pending_fn(guild.id, member.id, rid):
+                try:
+                    await interaction.followup.send(
+                        f"{role.mention} の前回購入処理が確認待ちだゾ。自動確認が完了するまで少し待ってくれよな～",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                    TimeoutError,
+                ):
+                    pass
+                return
+
+            escrow_id = f"rolebuy:{guild.id}:{member.id}:{rid}:{uuid.uuid4().hex[:12]}"
             spend_escrow = getattr(self.bot.storage, "try_spend_and_upsert_escrow", None)
             use_escrow = callable(spend_escrow)
             if use_escrow:
-                ok, current = spend_escrow(
-                    guild.id, member.id, price, escrow_id, "role_purchase"
-                )
+                try:
+                    ok, current = spend_escrow(
+                        guild.id,
+                        member.id,
+                        price,
+                        escrow_id,
+                        "role_purchase",
+                        reject_if_pending_role_id=rid,
+                    )
+                except TypeError:
+                    ok, current = spend_escrow(
+                        guild.id, member.id, price, escrow_id, "role_purchase"
+                    )
             else:
                 ok, current = self.bot.storage.try_spend_tadocoin(
                     guild.id, member.id, price
@@ -1279,13 +1338,26 @@ class OneTimeRoleShopView(_RoleBaseView):
                     reason="/role 買い切りロール購入",
                     already_had_role=already_had_role,
                 )
+            except asyncio.CancelledError:
+                logger.warning(
+                    "買い切りロール付与処理がキャンセルされたためエスクローを保持します "
+                    "(guild=%s, user=%s, role=%s, escrow_id=%s)",
+                    guild.id,
+                    member.id,
+                    rid,
+                    escrow_id,
+                )
+                raise
             except Exception:
-                if use_escrow:
-                    self.bot.storage.refund_single_game_escrow(
-                        escrow_id, guild.id, member.id, price
-                    )
-                else:
-                    self.bot.storage.add_tadocoin(guild.id, member.id, price)
+                logger.warning(
+                    "買い切りロール付与処理中に予期しない例外が発生したため未付与確定までエスクローを保持します "
+                    "(guild=%s, user=%s, role=%s, escrow_id=%s)",
+                    guild.id,
+                    member.id,
+                    rid,
+                    escrow_id,
+                    exc_info=True,
+                )
                 raise
             if grant_status == "not_granted":
                 if use_escrow:
@@ -1297,6 +1369,81 @@ class OneTimeRoleShopView(_RoleBaseView):
                 try:
                     await interaction.followup.send(
                         "ロールの付与に失敗したためタドコインを返金したゾ（Bot権限・順位を確認してくれよな～）。",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                    TimeoutError,
+                ):
+                    pass
+                return
+            # grant_role_safely 完了後に設定変更・特権化・危険権限化が起きていないか再検証（TOCTOU対策）
+            post_settings = self.bot.storage.get_guild_settings(guild.id)
+            post_privileged_ids = _get_privileged_role_ids(post_settings)
+            post_role = guild.get_role(rid)
+            post_invalid = (
+                post_role is None
+                or rid not in post_settings.self_assignable_role_ids
+                or rid in post_privileged_ids
+                or inspect_self_role(post_role, guild=guild).is_blocked
+            )
+            if post_invalid:
+                rolled_back = False
+                if already_had_role or post_role is None:
+                    rolled_back = True
+                else:
+                    try:
+                        await member.remove_roles(
+                            post_role,
+                            reason="/role 買い切り購入中の設定変更・特権化による自動巻き戻し",
+                        )
+                        rolled_back = True
+                    except (
+                        discord.Forbidden,
+                        discord.HTTPException,
+                        aiohttp.ClientError,
+                        discord.RateLimited,
+                        TimeoutError,
+                    ) as exc:
+                        logger.error(
+                            "買い切りロール購入後の設定変更に伴う自動巻き戻しに失敗しました "
+                            "(guild=%s, user=%s, role=%s, escrow_id=%s): %s",
+                            guild.id,
+                            member.id,
+                            rid,
+                            escrow_id,
+                            exc,
+                        )
+                        rolled_back = False
+                if rolled_back:
+                    if use_escrow:
+                        self.bot.storage.refund_single_game_escrow(
+                            escrow_id, guild.id, member.id, price
+                        )
+                    else:
+                        self.bot.storage.add_tadocoin(guild.id, member.id, price)
+                    try:
+                        await interaction.followup.send(
+                            f"{role.mention} の販売設定が購入処理中に変更されたため、ロールを解除してタドコインを返金したゾ。",
+                            ephemeral=True,
+                        )
+                    except (
+                        discord.NotFound,
+                        discord.HTTPException,
+                        aiohttp.ClientError,
+                        discord.RateLimited,
+                        TimeoutError,
+                    ):
+                        pass
+                    return
+                # 巻き戻し失敗かつ元々未所持だった場合はエスクローを保持し、定期リカバリによる自動解除＋返金再試行に委ねる
+                try:
+                    await interaction.followup.send(
+                        f"{role.mention} の販売設定が購入処理中に変更されましたが、ロールの自動解除に一時失敗したため返金を保留したゾ。"
+                        "自動チェックで解除・返金を再試行するゾ（解消しない場合は管理者へ連絡してくれよな～）。",
                         ephemeral=True,
                     )
                 except (
