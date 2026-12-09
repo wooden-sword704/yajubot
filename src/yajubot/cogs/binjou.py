@@ -96,7 +96,7 @@ async def _fetch_or_create_binjou_webhook_unlocked(
     bot_user_id: int,
     ch_id: object,
 ) -> discord.Webhook:
-    webhooks = await channel.webhooks()
+    webhooks = await asyncio.wait_for(channel.webhooks(), timeout=20.0)
     for wh in webhooks:
         if wh.token is not None and wh.user is not None and wh.user.id == bot_user_id and wh.name == BINJOU_WEBHOOK_NAME:
             if isinstance(ch_id, int):
@@ -107,10 +107,13 @@ async def _fetch_or_create_binjou_webhook_unlocked(
 
     avatar_bytes = _get_binjou_avatar_bytes()
 
-    wh = await channel.create_webhook(
-        name=BINJOU_WEBHOOK_NAME,
-        avatar=avatar_bytes,
-        reason="便乗機能用 Webhook",
+    wh = await asyncio.wait_for(
+        channel.create_webhook(
+            name=BINJOU_WEBHOOK_NAME,
+            avatar=avatar_bytes,
+            reason="便乗機能用 Webhook",
+        ),
+        timeout=20.0,
     )
     if isinstance(ch_id, int):
         if len(_BINJOU_WEBHOOK_CACHE) >= 500:
@@ -228,16 +231,22 @@ class BinjouCog(commands.Cog):
         try:
             webhook = await _get_or_create_binjou_webhook(webhook_channel, bot_user_id)
             if image_path is not None:
-                await webhook.send(
-                    file=discord.File(image_path),
-                    username=BINJOU_WEBHOOK_NAME,
-                    thread=thread,
+                await asyncio.wait_for(
+                    webhook.send(
+                        file=discord.File(image_path),
+                        username=BINJOU_WEBHOOK_NAME,
+                        thread=thread,
+                    ),
+                    timeout=20.0,
                 )
             elif content is not None:
-                await webhook.send(
-                    content=content,
-                    username=BINJOU_WEBHOOK_NAME,
-                    thread=thread,
+                await asyncio.wait_for(
+                    webhook.send(
+                        content=content,
+                        username=BINJOU_WEBHOOK_NAME,
+                        thread=thread,
+                    ),
+                    timeout=20.0,
                 )
         except Exception as exc:
             if is_ratelimited_error(exc):

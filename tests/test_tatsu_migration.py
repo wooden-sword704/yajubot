@@ -179,7 +179,7 @@ class TatsuMigrationTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(bot.storage.get_tadocoin_balance(100, 42), 0)
                 self.assertFalse(bot.storage.has_tatsu_migrated(100, 42))
 
-            # 6. TOCTOU 対策: 確定時に 200pt に減っていたら 200pt だけ減算＆ 200*15=3000 付与
+            # 6. TOCTOU 対策: 確定時に 200pt に減っていたら 199pt + 1pt（センチネル分割）で 200pt 減算＆ 200*15=3000 付与
             with (
                 patch(
                     "yajubot.cogs.tadocoin.fetch_tatsu_guild_points",
@@ -187,7 +187,7 @@ class TatsuMigrationTest(unittest.IsolatedAsyncioTestCase):
                 ),
                 patch(
                     "yajubot.cogs.tadocoin.deduct_tatsu_guild_points",
-                    new=AsyncMock(return_value=0),
+                    new=AsyncMock(side_effect=[1, 0]),
                 ) as mock_deduct,
             ):
                 inter_ok = MagicMock(spec=discord.Interaction)
@@ -198,7 +198,9 @@ class TatsuMigrationTest(unittest.IsolatedAsyncioTestCase):
                 inter_ok.edit_original_response = AsyncMock()
                 await confirm_view.confirm_button.callback(inter_ok)
 
-                mock_deduct.assert_awaited_once_with("secret-key", 100, 42, 200)
+                self.assertEqual(mock_deduct.await_count, 2)
+                self.assertEqual(mock_deduct.await_args_list[0].args, ("secret-key", 100, 42, 199))
+                self.assertEqual(mock_deduct.await_args_list[1].args, ("secret-key", 100, 42, 1))
                 self.assertEqual(bot.storage.get_tadocoin_balance(100, 42), 3000)
                 self.assertTrue(bot.storage.has_tatsu_migrated(100, 42))
 

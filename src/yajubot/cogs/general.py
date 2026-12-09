@@ -145,6 +145,12 @@ class GeneralCog(commands.Cog):
             await interaction.response.send_message(msg, ephemeral=True)
             return None
 
+        if guild_id is not None and getattr(self.bot.storage, "is_closed", False):
+            await interaction.response.send_message(
+                "現在データ保存領域が停止中のため利用できないゾ。", ephemeral=True
+            )
+            return None
+
         if guild_id is not None:
             get_cd = getattr(self.bot.storage, "get_user_cooldown", None)
             if callable(get_cd):

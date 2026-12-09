@@ -57,6 +57,13 @@ class YajuCommandTree(app_commands.CommandTree):
     """全スラッシュコマンド共通のエラーハンドリングと権限チェックを備えた CommandTree。"""
 
     async def interaction_check(self, interaction: discord.Interaction, /) -> bool:
+        if getattr(self.client, "_resetting_storage", False) is True:
+            if interaction.type != discord.InteractionType.autocomplete:
+                await _send_ephemeral_error(
+                    interaction,
+                    "現在データリセット処理中だゾ。少し待ってからもう一度実行してくれよな～",
+                )
+            return False
         if interaction.guild_id is not None:
             storage = getattr(self.client, "storage", None)
             if not is_user_allowed_in_guild(
@@ -165,8 +172,22 @@ class YajuBot(commands.Bot):
 
         戻り値: (購入確定件数, 返金件数, 次回持ち越し件数)
         """
-        if getattr(self.storage, "is_closed", False):
+        if (
+            getattr(self.storage, "is_closed", False)
+            or getattr(self, "_closing", False) is True
+            or getattr(self, "_resetting_storage", False) is True
+        ):
             return (0, 0, 0)
+        reset_epoch = getattr(self, "_storage_reset_epoch", 0)
+
+        def _should_abort_recovery() -> bool:
+            return (
+                getattr(self.storage, "is_closed", False) is True
+                or getattr(self, "_closing", False) is True
+                or getattr(self, "_resetting_storage", False) is True
+                or getattr(self, "_storage_reset_epoch", 0) != reset_epoch
+            )
+
         get_pending = getattr(self.storage, "get_pending_role_purchase_escrows", None)
         if not callable(get_pending):
             return (0, 0, 0)
@@ -191,7 +212,7 @@ class YajuBot(commands.Bot):
         refunded = 0
         deferred = 0
         for escrow_id, gid, uid, amount, game_type in escrows:
-            if getattr(self.storage, "is_closed", False):
+            if _should_abort_recovery():
                 break
             parts = str(escrow_id).split(":")
             if len(parts) < 4 or parts[0] not in ("rolebuy", "subbuy"):
@@ -212,7 +233,7 @@ class YajuBot(commands.Bot):
                 continue
 
             async with _get_role_user_lock(gid, uid):
-                if getattr(self.storage, "is_closed", False):
+                if _should_abort_recovery():
                     break
                 if callable(get_escrow):
                     current_row = get_escrow(escrow_id)
@@ -239,8 +260,10 @@ class YajuBot(commands.Bot):
                     continue
 
                 try:
-                    member = await guild.fetch_member(uid)
+                    member = await asyncio.wait_for(guild.fetch_member(uid), timeout=15.0)
                 except discord.NotFound:
+                    if _should_abort_recovery():
+                        break
                     self.storage.refund_single_game_escrow(escrow_id, gid, uid, amount)
                     refunded += 1
                     continue
@@ -262,8 +285,10 @@ class YajuBot(commands.Bot):
                     deferred += 1
                     continue
 
-                if getattr(self.storage, "is_closed", False) is True or getattr(self, "_closing", False) is True:
+                if _should_abort_recovery():
                     break
+                if callable(get_escrow) and get_escrow(escrow_id) is None:
+                    continue
 
                 has_role = any(r.id == rid for r in member.roles)
                 if not has_role:
@@ -309,10 +334,17 @@ class YajuBot(commands.Bot):
                             )
                             refunded += 1
                             continue
+                        if _should_abort_recovery():
+                            break
+                        if callable(get_escrow) and get_escrow(escrow_id) is None:
+                            continue
                         try:
-                            await member.remove_roles(
-                                latest_role,
-                                reason="未精算買い切りロール購入の安全性再検証による巻き戻し",
+                            await asyncio.wait_for(
+                                member.remove_roles(
+                                    latest_role,
+                                    reason="未精算買い切りロール購入の安全性再検証による巻き戻し",
+                                ),
+                                timeout=15.0,
                             )
                         except (
                             discord.Forbidden,
@@ -333,6 +365,8 @@ class YajuBot(commands.Bot):
                             )
                             deferred += 1
                             continue
+                        if _should_abort_recovery():
+                            break
                         self.storage.refund_single_game_escrow(
                             escrow_id, gid, uid, amount
                         )
@@ -349,8 +383,11 @@ class YajuBot(commands.Bot):
                     )
                     completed += 1
                 elif game_type == "sub_purchase":
-                    # 既にサブスク契約済みの場合は重複課金エスクローとして返金する
-                    if rid in self.storage.get_user_subscriptions(gid, uid):
+                    # 既にサブスク契約済みまたは買い切り購入済みの場合は重複課金エスクローとして返金する
+                    if (
+                        rid in self.storage.get_user_subscriptions(gid, uid)
+                        or rid in self.storage.get_user_purchased_roles(gid, uid)
+                    ):
                         self.storage.refund_single_game_escrow(
                             escrow_id, gid, uid, amount
                         )
@@ -376,10 +413,17 @@ class YajuBot(commands.Bot):
                             )
                             refunded += 1
                             continue
+                        if _should_abort_recovery():
+                            break
+                        if callable(get_escrow) and get_escrow(escrow_id) is None:
+                            continue
                         try:
-                            await member.remove_roles(
-                                latest_role,
-                                reason="未精算サブスクロール購入の安全性再検証による巻き戻し",
+                            await asyncio.wait_for(
+                                member.remove_roles(
+                                    latest_role,
+                                    reason="未精算サブスクロール購入の安全性再検証による巻き戻し",
+                                ),
+                                timeout=15.0,
                             )
                         except (
                             discord.Forbidden,
@@ -400,6 +444,8 @@ class YajuBot(commands.Bot):
                             )
                             deferred += 1
                             continue
+                        if _should_abort_recovery():
+                            break
                         self.storage.refund_single_game_escrow(
                             escrow_id, gid, uid, amount
                         )
@@ -554,14 +600,18 @@ class YajuBot(commands.Bot):
             for attempt in range(1, max_attempts + 1):
                 try:
                     if guild is not None:
-                        synced = await self.tree.sync(guild=guild)
+                        synced = await asyncio.wait_for(
+                            self.tree.sync(guild=guild), timeout=30.0
+                        )
                         logger.info(
                             "サーバー (ID: %s) へ %d 件のスラッシュコマンドを同期しました。",
                             self.config.guild_id,
                             len(synced),
                         )
                     else:
-                        synced = await self.tree.sync()
+                        synced = await asyncio.wait_for(
+                            self.tree.sync(), timeout=30.0
+                        )
                         logger.info(
                             "グローバルへ %d 件のスラッシュコマンドを同期しました。",
                             len(synced),

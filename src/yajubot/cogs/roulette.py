@@ -1052,7 +1052,11 @@ class RouletteModeSelectView(discord.ui.View):
                     pass
                 return
             roulette = fresh_roulette
-            rollback_status = roulette.status
+            rollback_status = (
+                "waiting_start"
+                if roulette.status == "open" and int(time.time()) >= roulette.deadline_ts
+                else roulette.status
+            )
             claimed = self.cog.bot.storage.try_claim_roulette_status(
                 self.roulette_id, ("open", "waiting_start"), "closed"
             )
@@ -1116,7 +1120,7 @@ class RouletteModeSelectView(discord.ui.View):
                     pass
                 return
             try:
-                await channel.send(embed=embed, view=export_view)
+                await asyncio.wait_for(channel.send(embed=embed, view=export_view), timeout=15.0)
             except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                 export_view.stop()
                 self.cog.bot.storage.set_roulette_status(
@@ -1288,7 +1292,11 @@ class RouletteEliminationCountView(discord.ui.View):
                     pass
                 return
             roulette = fresh_roulette
-            rollback_status = roulette.status
+            rollback_status = (
+                "waiting_start"
+                if roulette.status == "open" and int(time.time()) >= roulette.deadline_ts
+                else roulette.status
+            )
             claimed = self.cog.bot.storage.try_claim_roulette_status(
                 self.roulette_id, ("open", "waiting_start"), "running_elimination"
             )
@@ -1349,8 +1357,9 @@ class RouletteEliminationCountView(discord.ui.View):
                     pass
                 return
             try:
-                sent = await channel.send(
-                    embed=view.build_status_embed(), view=view
+                sent = await asyncio.wait_for(
+                    channel.send(embed=view.build_status_embed(), view=view),
+                    timeout=15.0,
                 )
                 view._message = sent
             except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
@@ -1603,7 +1612,10 @@ class RouletteEliminationStepView(discord.ui.View):
                     self.elimination_log,
                 )
                 try:
-                    await interaction.followup.send(embed=embed, view=export_view)
+                    await asyncio.wait_for(
+                        interaction.followup.send(embed=embed, view=export_view),
+                        timeout=15.0,
+                    )
                 except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                     export_view.stop()
                     self.remaining = prev_remaining
@@ -1617,9 +1629,13 @@ class RouletteEliminationStepView(discord.ui.View):
                         pass
                     return
                 try:
-                    await interaction.edit_original_response(view=None)
+                    await asyncio.wait_for(interaction.edit_original_response(view=None), timeout=15.0)
                 except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
-                    pass
+                    if self._message is not None:
+                        try:
+                            await asyncio.wait_for(self._message.edit(view=None), timeout=15.0)
+                        except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                            pass
                 self._closed = True
                 self.stop()
                 await self.cog._close_and_delete_roulette_locked(self.roulette.id)
@@ -1648,22 +1664,31 @@ class RouletteEliminationStepView(discord.ui.View):
                 try:
                     if messageable_channel is not None:
                         try:
-                            new_msg = await messageable_channel.send(
-                                embed=status_embed,
-                                view=next_view,
+                            new_msg = await asyncio.wait_for(
+                                messageable_channel.send(
+                                    embed=status_embed,
+                                    view=next_view,
+                                ),
+                                timeout=15.0,
                             )
                         except discord.Forbidden:
-                            sent_wh = await interaction.followup.send(
-                                embed=status_embed,
-                                view=next_view,
-                                wait=True,
+                            sent_wh = await asyncio.wait_for(
+                                interaction.followup.send(
+                                    embed=status_embed,
+                                    view=next_view,
+                                    wait=True,
+                                ),
+                                timeout=15.0,
                             )
                             new_msg = messageable_channel.get_partial_message(sent_wh.id)
                     else:
-                        sent_wh = await interaction.followup.send(
-                            embed=status_embed,
-                            view=next_view,
-                            wait=True,
+                        sent_wh = await asyncio.wait_for(
+                            interaction.followup.send(
+                                embed=status_embed,
+                                view=next_view,
+                                wait=True,
+                            ),
+                            timeout=15.0,
                         )
                         new_msg = sent_wh
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
@@ -1684,11 +1709,11 @@ class RouletteEliminationStepView(discord.ui.View):
                 self._closed = True
                 self.stop()
                 try:
-                    await interaction.edit_original_response(view=None)
+                    await asyncio.wait_for(interaction.edit_original_response(view=None), timeout=15.0)
                 except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                     if self._message is not None:
                         try:
-                            await self._message.edit(view=None)
+                            await asyncio.wait_for(self._message.edit(view=None), timeout=15.0)
                         except (discord.NotFound, discord.Forbidden, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                             pass
 
@@ -1803,27 +1828,30 @@ class RouletteCog(commands.Cog):
 
     async def refresh_roulette_message(self, roulette_id: int) -> None:
         async with self._get_roulette_lock(roulette_id):
-            roulette = self.bot.storage.get_roulette(roulette_id)
-            if roulette is None or roulette.message_id == 0:
-                return
-            channel = await self._resolve_channel(roulette.channel_id)
-            if not isinstance(channel, _ROULETTE_MESSAGEABLE_CHANNEL_TYPES):
-                return
-            candidates = self.bot.storage.list_roulette_candidates(roulette_id)
-            partial_msg = channel.get_partial_message(roulette.message_id)
-            pub_view = build_roulette_public_view(
-                roulette.id, is_open=(roulette.status == "open")
+            await self._refresh_roulette_message_locked(roulette_id)
+
+    async def _refresh_roulette_message_locked(self, roulette_id: int) -> None:
+        roulette = self.bot.storage.get_roulette(roulette_id)
+        if roulette is None or roulette.message_id == 0:
+            return
+        channel = await self._resolve_channel(roulette.channel_id)
+        if not isinstance(channel, _ROULETTE_MESSAGEABLE_CHANNEL_TYPES):
+            return
+        candidates = self.bot.storage.list_roulette_candidates(roulette_id)
+        partial_msg = channel.get_partial_message(roulette.message_id)
+        pub_view = build_roulette_public_view(
+            roulette.id, is_open=(roulette.status == "open")
+        )
+        try:
+            await safe_discord_call(
+                lambda: partial_msg.edit(
+                    embed=build_roulette_embed(roulette, candidates),
+                    view=pub_view,
+                ),
+                context="roulette.refresh_edit",
             )
-            try:
-                await safe_discord_call(
-                    lambda: partial_msg.edit(
-                        embed=build_roulette_embed(roulette, candidates),
-                        view=pub_view,
-                    ),
-                    context="roulette.refresh_edit",
-                )
-            finally:
-                pub_view.stop()
+        finally:
+            pub_view.stop()
 
     async def close_and_delete_roulette(self, roulette_id: int) -> None:
         async with self._get_roulette_lock(roulette_id):
@@ -1838,7 +1866,7 @@ class RouletteCog(commands.Cog):
                 elim_msg = getattr(elim_view, "_message", None)
                 if elim_msg is not None:
                     try:
-                        await elim_msg.edit(view=None)
+                        await asyncio.wait_for(elim_msg.edit(view=None), timeout=15.0)
                     except (
                         discord.NotFound,
                         discord.Forbidden,
@@ -1867,10 +1895,13 @@ class RouletteCog(commands.Cog):
                         status="closed",
                     )
                     try:
-                        msg = await channel.fetch_message(roulette.message_id)
-                        await msg.edit(
-                            embed=build_roulette_embed(closed_roulette, candidates),
-                            view=None,
+                        msg = await asyncio.wait_for(channel.fetch_message(roulette.message_id), timeout=15.0)
+                        await asyncio.wait_for(
+                            msg.edit(
+                                embed=build_roulette_embed(closed_roulette, candidates),
+                                view=None,
+                            ),
+                            timeout=15.0,
                         )
                     except (
                         discord.NotFound,
@@ -1908,36 +1939,37 @@ class RouletteCog(commands.Cog):
             now_ts = int(time.time())
             expired = self.bot.storage.list_expired_open_roulettes(now_ts)
             for roulette in expired:
-                if not self.bot.storage.try_claim_roulette_status(
-                    roulette.id, ("open",), "waiting_start"
-                ):
-                    continue
-                await self.refresh_roulette_message(roulette.id)
-                current = self.bot.storage.get_roulette(roulette.id)
-                if current is None or current.status != "waiting_start":
-                    continue
-                channel = await self._resolve_channel(current.channel_id)
-                if isinstance(channel, _ROULETTE_MESSAGEABLE_CHANNEL_TYPES):
-                    view = discord.ui.View(timeout=None)
-                    view.add_item(
-                        discord.ui.Button(
-                            label="ルーレット開始",
-                            emoji="🎲",
-                            style=discord.ButtonStyle.success,
-                            custom_id=f"roulette:start:{current.id}",
+                async with self._get_roulette_lock(roulette.id):
+                    if not self.bot.storage.try_claim_roulette_status(
+                        roulette.id, ("open",), "waiting_start"
+                    ):
+                        continue
+                    await self._refresh_roulette_message_locked(roulette.id)
+                    current = self.bot.storage.get_roulette(roulette.id)
+                    if current is None or current.status != "waiting_start":
+                        continue
+                    channel = await self._resolve_channel(current.channel_id)
+                    if isinstance(channel, _ROULETTE_MESSAGEABLE_CHANNEL_TYPES):
+                        view = discord.ui.View(timeout=None)
+                        view.add_item(
+                            discord.ui.Button(
+                                label="ルーレット開始",
+                                emoji="🎲",
+                                style=discord.ButtonStyle.success,
+                                custom_id=f"roulette:start:{current.id}",
+                            )
                         )
-                    )
-                    try:
-                        await safe_discord_call(
-                            lambda: channel.send(
-                                content=f"<@{current.owner_id}> ルーレット #{current.id} の募集時間が終了しました！開始ボタンを押してルーレットを回してくれよな～頼むよ～",
-                                view=view,
-                            ),
-                            context="roulette.deadline_send",
-                            retry_network_errors=False,
-                        )
-                    finally:
-                        view.stop()
+                        try:
+                            await safe_discord_call(
+                                lambda: channel.send(
+                                    content=f"<@{current.owner_id}> ルーレット #{current.id} の募集時間が終了しました！開始ボタンを押してルーレットを回してくれよな～頼むよ～",
+                                    view=view,
+                                ),
+                                context="roulette.deadline_send",
+                                retry_network_errors=False,
+                            )
+                        finally:
+                            view.stop()
         except Exception:
             logger.exception("ルーレット締切監視ループでエラーが発生しました。")
 

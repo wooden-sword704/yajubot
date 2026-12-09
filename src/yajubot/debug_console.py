@@ -390,7 +390,7 @@ class DebugConsoleController:
         return self._run_coro(_send())
 
     def _action_sync_commands(self) -> str:
-        synced = self._run_coro(self.bot.sync_commands(force=True))
+        synced = self._run_coro(self.bot.sync_commands(force=True), timeout=120.0)
         return f"スラッシュコマンドを {len(synced)} 件強制再同期しました。"
 
     def _action_show_status(self) -> str:
@@ -506,6 +506,15 @@ class DebugConsoleController:
                 container = getattr(stage_cog, attr, None)
                 if isinstance(container, dict):
                     container.clear()
+            hand_raise_views = getattr(stage_cog, "_hand_raise_views", None)
+            if hand_raise_views is not None:
+                for prompt_v in list(hand_raise_views):
+                    if hasattr(prompt_v, "stop"):
+                        try:
+                            prompt_v.stop()
+                        except Exception:
+                            pass
+                hand_raise_views.clear()
 
         tadocoin_cog = cogs.get("TadocoinCog")
         if tadocoin_cog is not None:
@@ -536,32 +545,45 @@ class DebugConsoleController:
                 workers.clear()
 
         try:
-            from yajubot.cogs.poker import _ACTIVE_POKER_LOBBIES, _ACTIVE_POKER_TABLES
+            from yajubot.cogs.poker import (
+                _ACTIVE_POKER_AUX_VIEWS,
+                _ACTIVE_POKER_LOBBIES,
+                _ACTIVE_POKER_TABLES,
+            )
             for lobby in list(_ACTIVE_POKER_LOBBIES):
                 if lobby.bot is self.bot and not lobby.is_closed:
                     lobby.is_closed = True
                     lobby.players.clear()
                     lobby.stop()
             for table_view in list(_ACTIVE_POKER_TABLES):
-                if table_view.bot is self.bot and not table_view.is_closed:
+                if table_view.bot is self.bot:
                     for task_attr in ("_turn_timer_task", "_resync_task"):
                         task = getattr(table_view, task_attr, None)
                         if isinstance(task, asyncio.Task) and not task.done():
                             cancelled_tasks.append(task)
                     table_view.is_closed = True
                     table_view.stop()
+            for aux in list(_ACTIVE_POKER_AUX_VIEWS):
+                if getattr(aux, "bot", None) in (None, self.bot):
+                    if hasattr(aux, "is_closed"):
+                        aux.is_closed = True
+                    aux.stop()
         except Exception:
             pass
 
         try:
-            from yajubot.cogs.othello import _ACTIVE_OTHELLO_BOARDS, _ACTIVE_OTHELLO_LOBBIES
+            from yajubot.cogs.othello import (
+                _ACTIVE_OTHELLO_AUX_VIEWS,
+                _ACTIVE_OTHELLO_BOARDS,
+                _ACTIVE_OTHELLO_LOBBIES,
+            )
             for lobby in list(_ACTIVE_OTHELLO_LOBBIES):
                 if lobby.bot is self.bot and not lobby.is_closed:
                     lobby.is_closed = True
                     lobby.players.clear()
                     lobby.stop()
             for board in list(_ACTIVE_OTHELLO_BOARDS):
-                if board.bot is self.bot and not board.game.is_aborted:
+                if board.bot is self.bot:
                     for task_attr in ("_turn_timer_task", "_resync_task"):
                         task = getattr(board, task_attr, None)
                         if isinstance(task, asyncio.Task) and not task.done():
@@ -569,11 +591,16 @@ class DebugConsoleController:
                     board.game.is_aborted = True
                     board._payout_done = True
                     board.stop()
+            for aux in list(_ACTIVE_OTHELLO_AUX_VIEWS):
+                if getattr(aux, "bot", None) in (None, self.bot):
+                    if hasattr(aux, "is_closed"):
+                        aux.is_closed = True
+                    aux.stop()
         except Exception:
             pass
 
         try:
-            from yajubot.cogs.shinkei import _ACTIVE_SHINKEI_BOARDS
+            from yajubot.cogs.shinkei import _ACTIVE_SHINKEI_AUX_VIEWS, _ACTIVE_SHINKEI_BOARDS
             for board in list(_ACTIVE_SHINKEI_BOARDS):
                 board_bot = getattr(board, "_bot", None)
                 if board_bot is None or board_bot is self.bot:
@@ -583,6 +610,11 @@ class DebugConsoleController:
                             cancelled_tasks.append(task)
                     board.game.is_aborted = True
                     board.stop()
+            for aux in list(_ACTIVE_SHINKEI_AUX_VIEWS):
+                if getattr(aux, "bot", None) in (None, self.bot):
+                    if hasattr(aux, "is_closed"):
+                        aux.is_closed = True
+                    aux.stop()
         except Exception:
             pass
 
@@ -715,6 +747,7 @@ class DebugConsoleController:
             return "Bot またはストレージが終了処理中または既にクローズされているため実行できません。"
         if not self._billing_lock.acquire(blocking=False):
             return "サブスク引き落とし処理が実行中のため、完了を待ってから再実行してください。"
+        lock_handed_off = False
         try:
             from yajubot.cogs import tadocoin
 
@@ -798,7 +831,41 @@ class DebugConsoleController:
                                         rem_dt.add_done_callback(_restart_daily_after_cancel)
                     return True
 
-                if not self._run_coro(_clear_on_loop(), timeout=10.0):
+                async def _tracked_clear_on_loop() -> bool:
+                    current_task = asyncio.current_task()
+                    if current_task is not None:
+                        self._pending_tasks.add(current_task)
+                    try:
+                        return await _clear_on_loop()
+                    finally:
+                        if current_task is not None:
+                            self._pending_tasks.discard(current_task)
+
+                coro = _tracked_clear_on_loop()
+                with self._pending_futures_lock:
+                    if (
+                        self.should_exit
+                        or getattr(self.bot, "_closing", False) is True
+                        or self.bot.is_closed() is True
+                    ):
+                        coro.close()
+                        return "Bot が終了処理中のため全データリセットを実行できません。"
+                    try:
+                        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+                    except BaseException:
+                        coro.close()
+                        raise
+                    self._pending_futures.add(fut)
+                    lock_handed_off = True
+                fut.add_done_callback(self._untrack_future)
+                fut.add_done_callback(lambda _f: self._billing_lock.release())
+                try:
+                    cleared = fut.result(timeout=25.0)
+                except TimeoutError as exc:
+                    raise TimeoutError(
+                        "全データリセット処理が 25 秒以内に完了しませんでした（安全のため完了まで再実行はロックされます）。"
+                    ) from exc
+                if not cleared:
                     return "サブスク引き落とし処理または Tatsu ポイント移行処理が実行中のため、完了を待ってから再実行してください。"
             else:
                 billing_lock = tadocoin._get_sub_billing_run_lock(self.bot)
@@ -810,7 +877,8 @@ class DebugConsoleController:
             self.cursor_stack = [0]
             return "💥 全データを完全に初期化しました（DB・設定・タドコイン・ログ等）。"
         finally:
-            self._billing_lock.release()
+            if not lock_handed_off:
+                self._billing_lock.release()
 
     def _action_cancel_reset(self) -> str:
         self.menu_stack = ["root"]

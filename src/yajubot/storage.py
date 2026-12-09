@@ -262,6 +262,8 @@ def is_user_allowed_in_guild(
     if getattr(storage, "is_closed", False):
         return False
     settings = storage.get_guild_settings(guild_id)
+    if getattr(storage, "is_closed", False):
+        return False
     if settings.allow_general_users:
         return True
     return is_guild_bot_admin(user, storage, guild_id)
@@ -1527,7 +1529,7 @@ class ProxyStorage:
                     INSERT OR IGNORE INTO user_purchased_roles (guild_id, user_id, role_id, price_paid, purchased_at)
                     VALUES (?, ?, ?, ?, ?)
                     """,
-                    (guild_id, user_id, int(role_id), int(price_paid), now_str),
+                    (guild_id, user_id, int(role_id), max(0, min(_SQLITE_INT64_MAX, int(price_paid))), now_str),
                 )
                 inserted = cur.rowcount or 0
             if inserted > 0:
@@ -1761,7 +1763,7 @@ class ProxyStorage:
             existing_p.add(rid)
             purchased_map[uid_key] = sorted(existing_p)
 
-        tmp_path = self._role_backup_path.with_suffix(".json.tmp")
+        tmp_path = self._role_backup_path.with_name(f"{self._role_backup_path.name}.{uuid.uuid4().hex[:8]}.tmp")
         try:
             self._role_backup_path.parent.mkdir(parents=True, exist_ok=True)
             tmp_path.write_text(
@@ -1925,6 +1927,7 @@ class ProxyStorage:
                                         or rid_int not in active_self_roles
                                     ):
                                         continue
+                                    price_int = min(_SQLITE_INT64_MAX, price_int)
                                     self._conn.execute(
                                         """
                                         INSERT OR IGNORE INTO self_role_purchase_prices (guild_id, role_id, price)
@@ -2076,7 +2079,7 @@ class ProxyStorage:
         amount: int,
         game_type: str,
     ) -> None:
-        val = int(amount)
+        val = min(_SQLITE_INT64_MAX, int(amount))
         now_str = _now_jst_str()
         with self._lock:
             if self._closed:
@@ -2110,8 +2113,8 @@ class ProxyStorage:
                 )
 
     def delete_game_escrows_by_prefix(self, prefix: str) -> None:
-        if not prefix:
-            raise ValueError("escrow prefix must not be empty")
+        if not prefix or not prefix.endswith(":"):
+            raise ValueError("escrow prefix must not be empty and must end with ':'")
         escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         with self._lock:
             if self._closed:
@@ -2155,7 +2158,7 @@ class ProxyStorage:
                 guild_id, user_id, role_id
             )
 
-    def try_spend_and_upsert_escrow(
+    def try_spend_and_upsert_escrow_status(
         self,
         guild_id: int,
         user_id: int,
@@ -2164,13 +2167,13 @@ class ProxyStorage:
         game_type: str,
         *,
         reject_if_pending_role_id: int | None = None,
-    ) -> tuple[bool, int]:
-        """残高減算とゲーム賭け金エスクロー登録を単一トランザクションで原子的に実行する。"""
+    ) -> tuple[str, int]:
+        """残高減算とゲーム賭け金エスクロー登録を単一トランザクションで原子的に実行し詳細ステータスを返す。"""
         cost = int(amount)
         now_str = _now_jst_str()
         with self._lock:
             if self._closed:
-                return False, 0
+                return "closed", 0
             with self._immediate_tx_locked():
                 row = self._conn.execute(
                     "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
@@ -2180,9 +2183,11 @@ class ProxyStorage:
                 if reject_if_pending_role_id is not None and self._has_pending_role_purchase_escrow_locked(
                     guild_id, user_id, int(reject_if_pending_role_id)
                 ):
-                    return False, current
-                if cost <= 0 or current < cost:
-                    return False, current
+                    return "pending_escrow", current
+                if cost <= 0:
+                    return "invalid", current
+                if current < cost:
+                    return "insufficient", current
                 existing_escrow = self._conn.execute(
                     "SELECT amount, guild_id, user_id FROM game_escrows WHERE escrow_id = ?",
                     (escrow_id,),
@@ -2191,10 +2196,10 @@ class ProxyStorage:
                     int(existing_escrow["guild_id"]) != guild_id
                     or int(existing_escrow["user_id"]) != user_id
                 ):
-                    return False, current
+                    return "conflict", current
                 prev_escrow_amount = int(existing_escrow["amount"]) if existing_escrow is not None else 0
                 if prev_escrow_amount + cost > _SQLITE_INT64_MAX:
-                    return False, current
+                    return "overflow", current
                 new_balance = current - cost
                 self._conn.execute(
                     """
@@ -2222,7 +2227,28 @@ class ProxyStorage:
                         prev_escrow_amount + cost,
                     ),
                 )
-                return True, new_balance
+                return "ok", new_balance
+
+    def try_spend_and_upsert_escrow(
+        self,
+        guild_id: int,
+        user_id: int,
+        amount: int,
+        escrow_id: str,
+        game_type: str,
+        *,
+        reject_if_pending_role_id: int | None = None,
+    ) -> tuple[bool, int]:
+        """残高減算とゲーム賭け金エスクロー登録を単一トランザクションで原子的に実行する。"""
+        status, bal = self.try_spend_and_upsert_escrow_status(
+            guild_id,
+            user_id,
+            amount,
+            escrow_id,
+            game_type,
+            reject_if_pending_role_id=reject_if_pending_role_id,
+        )
+        return status == "ok", bal
 
     def refund_single_game_escrow(
         self,
@@ -2286,8 +2312,8 @@ class ProxyStorage:
         entries: list[tuple[str, int, int, int, str]],
     ) -> None:
         """プレフィックス配下の全エスクローを単一トランザクションで原子的に置換する。"""
-        if not prefix:
-            raise ValueError("escrow prefix must not be empty")
+        if not prefix or not prefix.endswith(":"):
+            raise ValueError("escrow prefix must not be empty and must end with ':'")
         escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         now_str = _now_jst_str()
         with self._lock:
@@ -2299,7 +2325,7 @@ class ProxyStorage:
                     (f"{escaped}%",),
                 )
                 for escrow_id, gid, uid, amt, gtype in entries:
-                    val = int(amt)
+                    val = min(_SQLITE_INT64_MAX, int(amt))
                     if val <= 0:
                         continue
                     self._conn.execute(
@@ -2314,21 +2340,21 @@ class ProxyStorage:
         self,
         prefix: str,
         payouts: list[tuple[int, int, int]],
-    ) -> None:
+    ) -> bool:
         """プレフィックス配下のエスクロー全削除と複数ユーザーへの配当付与を単一トランザクションで実行する。"""
-        if not prefix:
-            raise ValueError("escrow prefix must not be empty")
+        if not prefix or not prefix.endswith(":"):
+            raise ValueError("escrow prefix must not be empty and must end with ':'")
         escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         with self._lock:
             if self._closed:
-                return
+                return False
             with self._immediate_tx_locked():
                 cur = self._conn.execute(
                     "DELETE FROM game_escrows WHERE escrow_id LIKE ? ESCAPE '\\'",
                     (f"{escaped}%",),
                 )
                 if (cur.rowcount or 0) == 0:
-                    return
+                    return False
                 for gid, uid, amt in payouts:
                     delta = int(amt)
                     if delta <= 0:
@@ -2347,6 +2373,7 @@ class ProxyStorage:
                         """,
                         (gid, uid, new_balance),
                     )
+            return True
 
     def try_play_slot_atomic_status(
         self,
@@ -2701,7 +2728,7 @@ class ProxyStorage:
         now_ts: float | None = None,
     ) -> tuple[bool, int]:
         """クールダウン確認・残高加算・クールダウン記録を単一トランザクションで原子的に実行する。"""
-        val = int(reward)
+        val = max(0, min(_SQLITE_INT64_MAX, int(reward)))
         current_now = time.time() if now_ts is None else float(now_ts)
         until_val = float(cooldown_until_ts)
         if not math.isfinite(current_now) or not math.isfinite(until_val):
@@ -2795,7 +2822,7 @@ class ProxyStorage:
                 ORDER BY balance DESC, user_id ASC
                 LIMIT ?
                 """,
-                (guild_id, limit),
+                (guild_id, max(1, min(1000, int(limit)))),
             ).fetchall()
         return [(int(r["user_id"]), int(r["balance"])) for r in rows]
 
@@ -2937,7 +2964,7 @@ class ProxyStorage:
                 ORDER BY best_time_sec ASC, moves ASC
                 LIMIT ?
                 """,
-                (guild_id, difficulty, limit),
+                (guild_id, difficulty, max(1, min(1000, int(limit)))),
             ).fetchall()
         return [
             (int(r["user_id"]), float(r["best_time_sec"]), int(r["moves"]))
@@ -3121,15 +3148,16 @@ class ProxyStorage:
 
     def unsubscribe_user_role(
         self, guild_id: int, user_id: int, role_id: int
-    ) -> None:
+    ) -> bool:
         with self._lock:
             if self._closed:
-                return
+                return False
             with self._immediate_tx_locked():
                 self._conn.execute(
                     "DELETE FROM user_role_subscriptions WHERE guild_id = ? AND user_id = ? AND role_id = ?",
                     (guild_id, user_id, role_id),
                 )
+            return True
 
     def get_user_subscriptions(self, guild_id: int, user_id: int) -> dict[int, int]:
         with self._lock:
@@ -3622,7 +3650,7 @@ class ProxyStorage:
                 ORDER BY id DESC
                 LIMIT ?
                 """,
-                (proxy_msg_id, limit),
+                (proxy_msg_id, max(1, min(1000, int(limit)))),
             ).fetchall()
         return [
             ProxyEditRecord(
@@ -3700,7 +3728,7 @@ class ProxyStorage:
                 ORDER BY deleted_at DESC, proxy_msg_id DESC
                 LIMIT ? OFFSET ?
                 """,
-                (guild_id, limit, offset),
+                (guild_id, max(1, min(1000, int(limit))), max(0, int(offset))),
             ).fetchall()
         return [self._row_to_record(r) for r in rows]
 

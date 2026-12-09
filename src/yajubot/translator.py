@@ -96,7 +96,7 @@ async def _read_json_limited(
     if isinstance(content, aiohttp.StreamReader):
         buf = bytearray()
         while True:
-            chunk = await content.readany()
+            chunk = await content.read(8192)
             if not chunk:
                 break
             buf.extend(chunk)
@@ -144,7 +144,7 @@ class MyMemoryTranslator:
         }
         try:
             async with session.get(
-                self.ENDPOINT, params=params, timeout=self._timeout
+                self.ENDPOINT, params=params, timeout=self._timeout, allow_redirects=False
             ) as resp:
                 if resp.status != 200:
                     raise TranslationError(
@@ -218,6 +218,7 @@ class GoogleUnofficialTranslator:
                 params=params,
                 data={"q": text},
                 timeout=self._timeout,
+                allow_redirects=False,
             ) as resp:
                 if resp.status != 200:
                     raise TranslationError(

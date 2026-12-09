@@ -200,7 +200,7 @@ async def _fetch_or_create_mur_webhook_unlocked(
     ch_id: object,
 ) -> discord.Webhook:
     assert bot.user is not None
-    webhooks = await channel.webhooks()
+    webhooks = await asyncio.wait_for(channel.webhooks(), timeout=20.0)
     for wh in webhooks:
         if (
             wh.token is not None
@@ -216,10 +216,13 @@ async def _fetch_or_create_mur_webhook_unlocked(
 
     avatar_bytes = _get_mur_avatar_bytes()
 
-    wh = await channel.create_webhook(
-        name=MUR_WEBHOOK_NAME,
-        avatar=avatar_bytes,
-        reason="MURはんがきめる Webhook",
+    wh = await asyncio.wait_for(
+        channel.create_webhook(
+            name=MUR_WEBHOOK_NAME,
+            avatar=avatar_bytes,
+            reason="MURはんがきめる Webhook",
+        ),
+        timeout=20.0,
     )
     if isinstance(ch_id, int):
         if len(_MUR_WEBHOOK_CACHE) >= 500:

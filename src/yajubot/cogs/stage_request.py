@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+import weakref
 
 import aiohttp
 import discord
@@ -116,43 +117,55 @@ class StageRejectTimeoutView(discord.ui.View):
         ):
             return
 
+        reject_state = "ok"
         async with rv._lock:
             if rv.is_finished():
                 self.stop()
-                try:
-                    await interaction.edit_original_response(
+                reject_state = "finished"
+            elif rv._handled:
+                reject_state = "busy"
+            else:
+                rv._handled = True
+                rv.stop()
+                self.stop()
+                rv.cog.clear_pending(rv.guild_id, rv.requester_id, expected_view=rv)
+
+        if reject_state == "finished":
+            try:
+                await asyncio.wait_for(
+                    interaction.edit_original_response(
                         content="このリクエストはすでに対応済みまたは期限切れだゾ。",
                         view=None,
-                    )
-                except (
-                    discord.NotFound,
-                    discord.HTTPException,
-                    discord.RateLimited,
-                    aiohttp.ClientError,
-                    TimeoutError,
-                ):
-                    pass
-                return
-            if rv._handled:
-                try:
-                    await interaction.followup.send(
+                    ),
+                    timeout=15.0,
+                )
+            except (
+                discord.NotFound,
+                discord.HTTPException,
+                discord.RateLimited,
+                aiohttp.ClientError,
+                TimeoutError,
+            ):
+                pass
+            return
+        if reject_state == "busy":
+            try:
+                await asyncio.wait_for(
+                    interaction.followup.send(
                         "他のモデレーターがこのリクエストを処理中だゾ。少し待ってから確認してくれよな～",
                         ephemeral=True,
-                    )
-                except (
-                    discord.NotFound,
-                    discord.HTTPException,
-                    discord.RateLimited,
-                    aiohttp.ClientError,
-                    TimeoutError,
-                ):
-                    pass
-                return
-
-            rv._handled = True
-            rv.stop()
-            self.stop()
-            rv.cog.clear_pending(rv.guild_id, rv.requester_id, expected_view=rv)
+                    ),
+                    timeout=15.0,
+                )
+            except (
+                discord.NotFound,
+                discord.HTTPException,
+                discord.RateLimited,
+                aiohttp.ClientError,
+                TimeoutError,
+            ):
+                pass
+            return
 
         timeout_note = ""
         if self.selected_seconds > 0 and self.selected_label is not None:
@@ -278,40 +291,63 @@ class StageRequestView(discord.ui.View):
             await interaction.response.defer()
         except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
             return
-        expired_reason: str | None = None
-        async with self._lock:
-            if self._handled or self.is_finished():
-                return
-            if not can_moderate_stage(interaction.user, self.cog.bot, self.guild_id):
+        if not can_moderate_stage(interaction.user, self.cog.bot, self.guild_id):
+            try:
+                await interaction.followup.send(
+                    "この操作はステージモデレーターまたは管理者のみ実行できるゾ。",
+                    ephemeral=True,
+                )
+            except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                pass
+            return
+
+        fetched_member: discord.Member | None = None
+        fetch_not_found = False
+        fetch_member_fn = getattr(guild, "fetch_member", None)
+        if callable(fetch_member_fn):
+            try:
+                fetched_member = await asyncio.wait_for(
+                    fetch_member_fn(self.requester_id), timeout=15.0
+                )
+            except discord.NotFound:
+                fetched_member = None
+                fetch_not_found = True
+            except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                 try:
                     await interaction.followup.send(
-                        "この操作はステージモデレーターまたは管理者のみ実行できるゾ。",
+                        "メンバー情報の一時取得に失敗したゾ。少し待ってから再度お試しください。",
                         ephemeral=True,
                     )
                 except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                     pass
                 return
-            cached_member = guild.get_member(self.requester_id)
-            fetched_member: discord.Member | None = None
-            fetch_member_fn = getattr(guild, "fetch_member", None)
-            if callable(fetch_member_fn):
-                try:
-                    fetched_member = await fetch_member_fn(self.requester_id)
-                except discord.NotFound:
-                    fetched_member = None
-                    cached_member = None
-                except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
-                    try:
-                        await interaction.followup.send(
-                            "メンバー情報の一時取得に失敗したゾ。少し待ってから再度お試しください。",
-                            ephemeral=True,
-                        )
-                    except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
-                        pass
-                    return
-                if self.is_finished() or self._handled:
-                    return
-            else:
+
+        expired_reason: str | None = None
+        no_perm = False
+        async with self._lock:
+            if self._handled or self.is_finished():
+                return
+            if not can_moderate_stage(interaction.user, self.cog.bot, self.guild_id):
+                no_perm = True
+        if no_perm:
+            try:
+                await asyncio.wait_for(
+                    interaction.followup.send(
+                        "この操作はステージモデレーターまたは管理者のみ実行できるゾ。",
+                        ephemeral=True,
+                    ),
+                    timeout=15.0,
+                )
+            except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                pass
+            return
+        async with self._lock:
+            if self._handled or self.is_finished():
+                return
+            if not can_moderate_stage(interaction.user, self.cog.bot, self.guild_id):
+                return
+            cached_member = None if fetch_not_found else guild.get_member(self.requester_id)
+            if not callable(fetch_member_fn):
                 fetched_member = cached_member
             member = cached_member or fetched_member
             perm_member = fetched_member or cached_member
@@ -366,16 +402,22 @@ class StageRequestView(discord.ui.View):
         succeeded = False
         reopen_handled = True
         try:
-            await member.edit(
-                suppress=False,
-                reason=f"ステージスピーカーリクエスト承認 (by {interaction.user})",
+            await asyncio.wait_for(
+                member.edit(
+                    suppress=False,
+                    reason=f"ステージスピーカーリクエスト承認 (by {interaction.user})",
+                ),
+                timeout=15.0,
             )
             succeeded = True
         except discord.Forbidden:
             try:
-                await interaction.followup.send(
-                    "Bot にステージでスピーカーを招待する権限（メンバーをミュート/移動）がないゾ。",
-                    ephemeral=True,
+                await asyncio.wait_for(
+                    interaction.followup.send(
+                        "Bot にステージでスピーカーを招待する権限（メンバーをミュート/移動）がないゾ。",
+                        ephemeral=True,
+                    ),
+                    timeout=15.0,
                 )
             except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                 pass
@@ -399,68 +441,80 @@ class StageRequestView(discord.ui.View):
             )
             if left_or_moved or already_speaker:
                 reopen_handled = False
-                self.stop()
-                self.cog.clear_pending(self.guild_id, self.requester_id, expected_view=self)
+                async with self._lock:
+                    self.stop()
+                    self.cog.clear_pending(self.guild_id, self.requester_id, expected_view=self)
                 status_text = "失効" if left_or_moved else "承認済み"
                 status_color = discord.Color.light_grey() if left_or_moved else discord.Color.green()
                 mod_id = interaction.user.id if left_or_moved else None
                 try:
-                    await interaction.edit_original_response(
-                        embed=self._build_embed(status_text, status_color, mod_id),
-                        view=None,
+                    await asyncio.wait_for(
+                        interaction.edit_original_response(
+                            embed=self._build_embed(status_text, status_color, mod_id),
+                            view=None,
+                        ),
+                        timeout=15.0,
                     )
                 except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                     pass
                 return
             try:
-                await interaction.followup.send(
-                    f"スピーカー招待の送信に失敗したゾ: {exc}",
-                    ephemeral=True,
+                await asyncio.wait_for(
+                    interaction.followup.send(
+                        f"スピーカー招待の送信に失敗したゾ: {exc}",
+                        ephemeral=True,
+                    ),
+                    timeout=15.0,
                 )
             except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                 pass
             return
         finally:
             if not succeeded and reopen_handled:
-                if self.is_finished():
-                    # member.edit 待機中に View がタイムアウトした場合、_pending_requests 永久残留を防止する
-                    self.cog.clear_pending(self.guild_id, self.requester_id, expected_view=self)
+                final_embed: discord.Embed | None = None
+                async with self._lock:
+                    if self.is_finished():
+                        # member.edit 待機中に View がタイムアウトした場合、_pending_requests 永久残留を防止する
+                        self.cog.clear_pending(self.guild_id, self.requester_id, expected_view=self)
+                        final_embed = self._build_embed("期限切れ", discord.Color.light_grey())
+                    else:
+                        fresh_member = guild.get_member(self.requester_id) or member
+                        left_now = (
+                            fresh_member.voice is None
+                            or fresh_member.voice.channel is None
+                            or fresh_member.voice.channel.id != self.stage_channel_id
+                        )
+                        already_spk_now = not left_now and not getattr(fresh_member.voice, "suppress", True)
+                        if left_now or already_spk_now:
+                            self.stop()
+                            self.cog.clear_pending(self.guild_id, self.requester_id, expected_view=self)
+                            st_text = "失効" if left_now else "承認済み"
+                            st_color = discord.Color.light_grey() if left_now else discord.Color.green()
+                            final_embed = self._build_embed(st_text, st_color)
+                        else:
+                            self._handled = False
+                if final_embed is not None:
                     try:
-                        await interaction.edit_original_response(
-                            embed=self._build_embed("期限切れ", discord.Color.light_grey()),
-                            view=None,
+                        await asyncio.wait_for(
+                            interaction.edit_original_response(
+                                embed=final_embed,
+                                view=None,
+                            ),
+                            timeout=15.0,
                         )
                     except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                         pass
-                else:
-                    fresh_member = guild.get_member(self.requester_id) or member
-                    left_now = (
-                        fresh_member.voice is None
-                        or fresh_member.voice.channel is None
-                        or fresh_member.voice.channel.id != self.stage_channel_id
-                    )
-                    already_spk_now = not left_now and not getattr(fresh_member.voice, "suppress", True)
-                    if left_now or already_spk_now:
-                        self.stop()
-                        self.cog.clear_pending(self.guild_id, self.requester_id, expected_view=self)
-                        st_text = "失効" if left_now else "承認済み"
-                        st_color = discord.Color.light_grey() if left_now else discord.Color.green()
-                        try:
-                            await interaction.edit_original_response(
-                                embed=self._build_embed(st_text, st_color),
-                                view=None,
-                            )
-                        except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
-                            pass
-                    else:
-                        self._handled = False
 
-        self.stop()
-        self.cog.clear_pending(self.guild_id, self.requester_id, expected_view=self)
+        async with self._lock:
+            self.stop()
+            self.cog.clear_pending(self.guild_id, self.requester_id, expected_view=self)
         try:
-            await interaction.edit_original_response(
-                embed=self._build_embed("承認済み", discord.Color.green(), interaction.user.id),
-                view=None,
+            await asyncio.wait_for(
+                interaction.edit_original_response(
+                    embed=self._build_embed("承認済み", discord.Color.green(), interaction.user.id),
+                    view=None,
+                ),
+                timeout=15.0,
             )
         except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
             pass
@@ -602,10 +656,10 @@ class StageHandRaisePromptView(discord.ui.View):
         # defer()/delete() 前に先行予約し、コマンド申請との同時送信による二重発行を防止する
         self.cog.add_pending(self.guild_id, self.requester_id, None)
         try:
-            await interaction.response.defer(ephemeral=True)
+            await asyncio.wait_for(interaction.response.defer(ephemeral=True), timeout=10.0)
             if interaction.message is not None:
                 try:
-                    await interaction.message.delete()
+                    await asyncio.wait_for(interaction.message.delete(), timeout=15.0)
                 except (discord.NotFound, discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                     pass
 
@@ -635,11 +689,14 @@ class StageHandRaisePromptView(discord.ui.View):
                 if key in self.cog._pending_requests and self.cog._pending_requests[key] is None:
                     self.cog.clear_pending(self.guild_id, self.requester_id)
                 try:
-                    await interaction.followup.send(
-                        "ステージから退出したか状態が変わったため、スピーカーリクエストを取り消したゾ。",
-                        ephemeral=True,
+                    await asyncio.wait_for(
+                        interaction.followup.send(
+                            "ステージから退出したか状態が変わったため、スピーカーリクエストを取り消したゾ。",
+                            ephemeral=True,
+                        ),
+                        timeout=15.0,
                     )
-                except (discord.HTTPException, discord.RateLimited, TimeoutError):
+                except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                     pass
                 return
 
@@ -656,11 +713,14 @@ class StageHandRaisePromptView(discord.ui.View):
                 if key in self.cog._pending_requests and self.cog._pending_requests[key] is None:
                     self.cog.clear_pending(self.guild_id, self.requester_id)
                 try:
-                    await interaction.followup.send(
-                        "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
-                        ephemeral=True,
+                    await asyncio.wait_for(
+                        interaction.followup.send(
+                            "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
+                            ephemeral=True,
+                        ),
+                        timeout=15.0,
                     )
-                except (discord.HTTPException, discord.RateLimited, TimeoutError):
+                except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
                     pass
                 return
         except BaseException:
@@ -670,8 +730,11 @@ class StageHandRaisePromptView(discord.ui.View):
             raise
 
         try:
-            await interaction.followup.send("ん、おかのした", ephemeral=True)
-        except (discord.HTTPException, discord.RateLimited):
+            await asyncio.wait_for(
+                interaction.followup.send("ん、おかのした", ephemeral=True),
+                timeout=15.0,
+            )
+        except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
             pass
 
     @discord.ui.button(label="無視", emoji="🗑️", style=discord.ButtonStyle.secondary)
@@ -704,6 +767,16 @@ class StageRequestCog(commands.Cog):
         self._pending_requests: dict[tuple[int, int], StageRequestView | None] = {}
         self._request_timeouts: dict[tuple[int, int], float] = {}
         self._hand_raise_cooldowns: dict[tuple[int, int], float] = {}
+        self._hand_raise_views: weakref.WeakSet[StageHandRaisePromptView] = weakref.WeakSet()
+
+    async def cog_unload(self) -> None:
+        for view in list(self._pending_requests.values()):
+            if view is not None:
+                view.stop()
+        self._pending_requests.clear()
+        for prompt_view in list(self._hand_raise_views):
+            prompt_view.stop()
+        self._hand_raise_views.clear()
 
     def is_pending(self, guild_id: int, user_id: int) -> bool:
         return (guild_id, user_id) in self._pending_requests
@@ -791,22 +864,22 @@ class StageRequestCog(commands.Cog):
         self.add_pending(guild_id, requester_id, view)
         embed = view._build_embed("承認待ち", discord.Color.blurple())
         try:
-            sent_msg = await channel.send(
-                content=mention_text,
-                embed=embed,
-                view=view,
-                allowed_mentions=allowed_mentions,
+            sent_msg = await asyncio.wait_for(
+                channel.send(
+                    content=mention_text,
+                    embed=embed,
+                    view=view,
+                    allowed_mentions=allowed_mentions,
+                ),
+                timeout=15.0,
             )
         except BaseException:
             view.stop()
             self.clear_pending(guild_id, requester_id, expected_view=view)
             raise
         view._message = sent_msg
-        if view._handled or view.is_finished():
-            if view._terminal_status is not None:
-                await view._edit_status_message(view._terminal_status[0], view._terminal_status[1])
-            else:
-                await view._edit_status_message("失効", discord.Color.light_grey())
+        if (view._handled or view.is_finished()) and view._terminal_status is not None:
+            await view._edit_status_message(view._terminal_status[0], view._terminal_status[1])
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -828,16 +901,16 @@ class StageRequestCog(commands.Cog):
             became_speaker = not left_stage and not after.suppress
             if left_stage or became_speaker:
                 should_edit = False
+                st_text = "失効" if left_stage else "承認済み"
+                st_color = discord.Color.light_grey() if left_stage else discord.Color.green()
                 async with pending_view._lock:
                     if not pending_view._handled and not pending_view.is_finished():
                         pending_view._handled = True
+                        pending_view._terminal_status = (st_text, st_color)
                         pending_view.stop()
                         self.clear_pending(guild_id, member.id, expected_view=pending_view)
                         should_edit = True
                 if should_edit:
-                    st_text = "失効" if left_stage else "承認済み"
-                    st_color = discord.Color.light_grey() if left_stage else discord.Color.green()
-                    pending_view._terminal_status = (st_text, st_color)
                     await pending_view._edit_status_message(st_text, st_color)
         if not isinstance(after.channel, discord.StageChannel):
             return
@@ -892,6 +965,7 @@ class StageRequestCog(commands.Cog):
             stage_channel_id=after.channel.id,
             requester_id=member.id,
         )
+        self._hand_raise_views.add(view)
         try:
             await after.channel.send(
                 content=f"<@{member.id}> モデレーターへスピーカーリクエストを送れるゾ！ドウスッペ...",
@@ -976,7 +1050,7 @@ class StageRequestCog(commands.Cog):
         # defer() 前に先行予約し、異クライアント同時送信による二重発行を防止する
         self.add_pending(guild.id, interaction.user.id, None)
         try:
-            await interaction.response.defer(ephemeral=True)
+            await asyncio.wait_for(interaction.response.defer(ephemeral=True), timeout=10.0)
             fresh_member = guild.get_member(interaction.user.id) or (
                 interaction.user if isinstance(interaction.user, discord.Member) else None
             )
@@ -1001,10 +1075,16 @@ class StageRequestCog(commands.Cog):
             ):
                 if key in self._pending_requests and self._pending_requests[key] is None:
                     self.clear_pending(guild.id, interaction.user.id)
-                await interaction.followup.send(
-                    "ステージから退出したか状態が変わったため、スピーカーリクエストを取り消したゾ。",
-                    ephemeral=True,
-                )
+                try:
+                    await asyncio.wait_for(
+                        interaction.followup.send(
+                            "ステージから退出したか状態が変わったため、スピーカーリクエストを取り消したゾ。",
+                            ephemeral=True,
+                        ),
+                        timeout=15.0,
+                    )
+                except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                    pass
                 return
             try:
                 await self.send_speaker_request(
@@ -1018,19 +1098,31 @@ class StageRequestCog(commands.Cog):
                 key = (guild.id, interaction.user.id)
                 if key in self._pending_requests and self._pending_requests[key] is None:
                     self.clear_pending(guild.id, interaction.user.id)
-                await interaction.followup.send(
-                    "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
-                    ephemeral=True,
-                )
+                try:
+                    await asyncio.wait_for(
+                        interaction.followup.send(
+                            "スピーカーリクエストの送信に失敗したゾ（Bot のチャンネル送信権限を確認してくれよな～）。",
+                            ephemeral=True,
+                        ),
+                        timeout=15.0,
+                    )
+                except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                    pass
                 return
         except BaseException:
             key = (guild.id, interaction.user.id)
             if key in self._pending_requests and self._pending_requests[key] is None:
                 self.clear_pending(guild.id, interaction.user.id)
             raise
-        await interaction.followup.send(
-            "スピーカーリクエストを送信したゾ！", ephemeral=True
-        )
+        try:
+            await asyncio.wait_for(
+                interaction.followup.send(
+                    "スピーカーリクエストを送信したゾ！", ephemeral=True
+                ),
+                timeout=15.0,
+            )
+        except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+            pass
 
 
 async def setup(bot: YajuBot) -> None:

@@ -71,7 +71,7 @@ class AuditFixesTest(unittest.IsolatedAsyncioTestCase):
             member.roles = []
             member.guild_permissions = discord.Permissions.none()
 
-            # 1) 150,000pt -> 100,000 + 50,000 に分割減算
+            # 1) 150,000pt -> 100,000 + 49,999 + 1 に分割減算（センチネル残置）
             view = TatsuMigrateConfirmView(bot, 100, 42)
             with (
                 patch(
@@ -80,7 +80,7 @@ class AuditFixesTest(unittest.IsolatedAsyncioTestCase):
                 ),
                 patch(
                     "yajubot.cogs.tadocoin.deduct_tatsu_guild_points",
-                    new=AsyncMock(side_effect=[50_000, 0]),
+                    new=AsyncMock(side_effect=[50_000, 1, 0]),
                 ) as mock_deduct,
             ):
                 inter = MagicMock(spec=discord.Interaction)
@@ -91,15 +91,16 @@ class AuditFixesTest(unittest.IsolatedAsyncioTestCase):
                 inter.edit_original_response = AsyncMock()
                 await view.confirm_button.callback(inter)
 
-                self.assertEqual(mock_deduct.await_count, 2)
+                self.assertEqual(mock_deduct.await_count, 3)
                 self.assertEqual(mock_deduct.await_args_list[0].args, ("secret", 100, 42, 100_000))
-                self.assertEqual(mock_deduct.await_args_list[1].args, ("secret", 100, 42, 50_000))
+                self.assertEqual(mock_deduct.await_args_list[1].args, ("secret", 100, 42, 49_999))
+                self.assertEqual(mock_deduct.await_args_list[2].args, ("secret", 100, 42, 1))
                 self.assertEqual(
                     bot.storage.get_tadocoin_balance(100, 42),
                     150_000 * TATSU_MIGRATE_MULTIPLIER,
                 )
 
-            # 2) PATCH 通信断だがサーバー側で 1000->0 になっていた場合、再GETで救済して付与する
+            # 2) PATCH 通信断だがサーバー側で 1000->1（センチネル残置）になっていた場合、再GETで救済して残り1ptも減算し付与する
             member2 = MagicMock(spec=discord.Member)
             member2.id = 43
             member2.roles = []
@@ -108,11 +109,16 @@ class AuditFixesTest(unittest.IsolatedAsyncioTestCase):
             with (
                 patch(
                     "yajubot.cogs.tadocoin.fetch_tatsu_guild_points",
-                    new=AsyncMock(side_effect=[1000, 0]),
+                    new=AsyncMock(side_effect=[1000, 1]),
                 ),
                 patch(
                     "yajubot.cogs.tadocoin.deduct_tatsu_guild_points",
-                    new=AsyncMock(side_effect=TatsuApiError("timeout", is_transport_error=True)),
+                    new=AsyncMock(
+                        side_effect=[
+                            TatsuApiError("timeout", is_transport_error=True),
+                            0,
+                        ]
+                    ),
                 ),
             ):
                 inter2 = MagicMock(spec=discord.Interaction)
