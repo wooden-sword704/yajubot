@@ -34,6 +34,7 @@ from yajubot.storage import JST
 logger = logging.getLogger(__name__)
 _SLOT_SYMBOLS_CACHE: dict[tuple[int, str, tuple[str, ...]], list[str]] = {}
 _get_sub_role_lock = _get_role_user_lock
+_ACTIVE_TATSU_MIGRATION_TASKS: set[asyncio.Task[object]] = set()
 
 CHAT_REWARD_AMOUNT = 2
 CHAT_REWARD_COOLDOWN_SECONDS = 15.0
@@ -1284,7 +1285,7 @@ async def process_sub_role_billing(
                 if sub_gid not in guild_disallowed_rids:
                     disallowed_set: set[int] = set()
                     g = bot.get_guild(sub_gid)
-                    if g is not None:
+                    if g is not None and getattr(g, "unavailable", False) is not True:
                         gs = bot.storage.get_guild_settings(sub_gid)
                         priv_ids = (
                             set(gs.admin_role_ids)
@@ -1317,16 +1318,20 @@ async def process_sub_role_billing(
         for gid, uid, rid, _next_ts in targets:
             lock = _get_sub_role_lock(gid, uid)
             async with lock:
+                if getattr(bot.storage, "is_closed", False):
+                    break
                 subs = bot.storage.get_user_subscriptions(gid, uid)
                 if rid not in subs:
                     continue
                 current_next_ts = subs[rid]
+                if getattr(bot.storage, "is_closed", False):
+                    break
                 plans = bot.storage.get_sub_role_plans(gid)
                 cost = plans.get(rid)
                 is_orphaned_plan = cost is None or cost <= 0
 
                 guild = bot.get_guild(gid)
-                if guild is None:
+                if guild is None or getattr(guild, "unavailable", False) is True:
                     if not force and not is_orphaned_plan and current_next_ts > now_ts:
                         continue
                     skipped += 1
@@ -1369,10 +1374,34 @@ async def process_sub_role_billing(
                     skipped += 1
                     continue
 
+                if getattr(bot.storage, "is_closed", False):
+                    break
+
                 if member is None:
                     bot.storage.unsubscribe_user_role(gid, uid, rid)
                     revoked += 1
                     continue
+
+                # fetch_member 待機中のプラン削除・価格変更・特権化・危険権限化を再検証（TOCTOU対策）
+                plans = bot.storage.get_sub_role_plans(gid)
+                cost = plans.get(rid)
+                is_orphaned_plan = cost is None or cost <= 0
+                role = guild.get_role(rid)
+                if role is None:
+                    bot.storage.unsubscribe_user_role(gid, uid, rid)
+                    revoked += 1
+                    continue
+                guild_settings = bot.storage.get_guild_settings(gid)
+                privileged_ids = (
+                    set(guild_settings.admin_role_ids)
+                    | set(guild_settings.stage_mod_role_ids)
+                    | set(guild_settings.proxy_role_ids)
+                )
+                is_disallowed_role = inspect_self_role(role, guild=guild).is_blocked or (
+                    rid in privileged_ids
+                )
+                if getattr(bot.storage, "is_closed", False):
+                    break
 
                 if is_orphaned_plan or is_disallowed_role:
                     if any(r.id == rid for r in member.roles):
@@ -1420,6 +1449,7 @@ async def process_sub_role_billing(
                         cost,
                         new_next_ts,
                         expected_next_billing_ts=current_next_ts,
+                        verify_plan=True,
                     )
                 else:
                     ok_legacy, new_bal = bot.storage.try_renew_subscription_billing(
@@ -1499,7 +1529,9 @@ async def revoke_deleted_sub_role(
     if getattr(bot.storage, "is_closed", False):
         return
     guild = bot.get_guild(guild_id)
-    role = guild.get_role(role_id) if guild is not None else None
+    if guild is None or getattr(guild, "unavailable", False) is True:
+        return
+    role = guild.get_role(role_id)
     for gid, uid, rid, _next_ts in bot.storage.get_all_subscriptions(guild_id=guild_id):
         if rid != role_id:
             continue
@@ -1514,7 +1546,7 @@ async def revoke_deleted_sub_role(
             subs = bot.storage.get_user_subscriptions(gid, uid)
             if rid not in subs:
                 continue
-            if guild is None:
+            if guild is None or getattr(guild, "unavailable", False) is True:
                 continue
             if role is None:
                 bot.storage.unsubscribe_user_role(gid, uid, rid)
@@ -1531,6 +1563,8 @@ async def revoke_deleted_sub_role(
                 TimeoutError,
             ):
                 continue
+            if getattr(bot.storage, "is_closed", False) is True or getattr(bot, "_closing", False) is True:
+                return
             if role_id in bot.storage.get_sub_role_plans(gid):
                 return
             if any(r.id == rid for r in member.roles):
@@ -2146,7 +2180,17 @@ class SubRoleView(discord.ui.View):
                     except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                         pass
                     return
-                # grant_role_safely 待機中にプラン削除・特権化が起きた場合は即巻き戻して返金する
+                # DBクローズ中は誤剥奪・未返金応答不整合を避け、次回起動時のエスクローリカバリへ委ねる
+                if getattr(self.bot.storage, "is_closed", False):
+                    try:
+                        await interaction.followup.send(
+                            "ボット終了処理中のためサブスク購入確定を中断したゾ。再起動後に自動精算されるゾ。",
+                            ephemeral=True,
+                        )
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                        pass
+                    return
+                # grant_role_safely 待機中にプラン削除・特権化・ロール削除が起きた場合は即巻き戻して返金する
                 post_plans = self.bot.storage.get_sub_role_plans(interaction.guild.id)
                 post_settings = self.bot.storage.get_guild_settings(interaction.guild.id)
                 post_priv = (
@@ -2154,23 +2198,25 @@ class SubRoleView(discord.ui.View):
                     | set(post_settings.stage_mod_role_ids)
                     | set(post_settings.proxy_role_ids)
                 )
+                post_role = interaction.guild.get_role(rid)
                 post_invalid = (
-                    rid not in post_plans
+                    post_role is None
+                    or rid not in post_plans
                     or rid in post_priv
-                    or inspect_self_role(role, guild=interaction.guild).is_blocked
+                    or inspect_self_role(post_role, guild=interaction.guild).is_blocked
                 )
                 if post_invalid:
                     rolled_back = False
-                    if not already_had_role:
+                    if already_had_role or post_role is None:
+                        rolled_back = True
+                    else:
                         try:
                             await member.remove_roles(
-                                role, reason="サブスク加入中のプラン削除・特権化による自動巻き戻し"
+                                post_role, reason="サブスク加入中のプラン削除・特権化による自動巻き戻し"
                             )
                             rolled_back = True
                         except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                             rolled_back = False
-                    else:
-                        rolled_back = True
                     if rolled_back:
                         if use_escrow:
                             self.bot.storage.refund_single_game_escrow(
@@ -2186,7 +2232,17 @@ class SubRoleView(discord.ui.View):
                         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                             pass
                         return
-                if not post_invalid and grant_status == "uncertain" and use_escrow:
+                    # ロール解除に失敗した場合は即時返金せずエスクローを保持し、定期リカバリで解除成功後に返金する
+                    try:
+                        await interaction.followup.send(
+                            f"{role.mention} の設定が加入処理中に変更されたが、ロール解除が一時失敗したため初回引き落とし分を保留しているゾ。"
+                            "自動再試行でロール解除が完了し次第返金されるゾ。",
+                            ephemeral=True,
+                        )
+                    except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                        pass
+                    return
+                if grant_status == "uncertain" and use_escrow:
                     # 通信断継続で付与成否が確認できない場合はエスクローを保持し、定期リカバリで実所持を確認して確定または返金する
                     note = (
                         f"通信エラーにより {role.mention} の付与完了を確認できなかったゾ"
@@ -2194,44 +2250,37 @@ class SubRoleView(discord.ui.View):
                         "数分以内に自動確認され、付与済みなら契約確定・未付与なら自動返金されるゾ。"
                     )
                 else:
-                    next_ts = (
-                        int(time.time())
-                        if post_invalid
-                        else int(time.time()) + SUB_ROLE_BILLING_SECONDS
-                    )
+                    next_ts = int(time.time()) + SUB_ROLE_BILLING_SECONDS
                     complete_sub = getattr(
                         self.bot.storage, "complete_sub_role_purchase", None
                     )
                     if callable(complete_sub):
-                        complete_sub(
+                        res_sub = complete_sub(
                             interaction.guild.id,
                             member.id,
                             rid,
                             next_ts,
                             escrow_id=(escrow_id if use_escrow else None),
-                            refund_amount=(cost if post_invalid else 0),
-                            price_paid=(0 if post_invalid else cost),
+                            refund_amount=0,
+                            price_paid=cost,
                         )
+                        if res_sub is False:
+                            try:
+                                await interaction.followup.send(
+                                    "ボット終了処理中のため購入確定を完了できなかったゾ。再起動後に自動精算されるゾ。",
+                                    ephemeral=True,
+                                )
+                            except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
+                                pass
+                            return
                     else:
                         self.bot.storage.subscribe_user_role(
                             interaction.guild.id, member.id, rid, next_ts
                         )
-                        if post_invalid:
-                            if use_escrow:
-                                self.bot.storage.refund_single_game_escrow(
-                                    escrow_id, interaction.guild.id, member.id, cost
-                                )
-                            else:
-                                self.bot.storage.add_tadocoin(
-                                    interaction.guild.id, member.id, cost
-                                )
-                        elif use_escrow:
+                        if use_escrow:
                             self.bot.storage.delete_game_escrow(escrow_id)
-                    if post_invalid:
-                        note = (
-                            f"{role.mention} の設定が加入処理中に変更されたため初回引き落とし分を返金したゾ。"
-                            "ロール解除は一時失敗したが、まもなく自動チェックで再解除されるゾ。"
-                        )
+                    if False:
+                        note = ""
                     else:
                         if grant_status == "uncertain":
                             note = (
@@ -2340,10 +2389,14 @@ class TatsuMigrateConfirmView(discord.ui.View):
                 return
             self._in_progress = True
             try:
-                if getattr(self.bot.storage, "is_closed", False):
+                if (
+                    getattr(self.bot, "_closing", False) is True
+                    or getattr(self.bot, "_resetting_storage", False) is True
+                    or getattr(self.bot.storage, "is_closed", False) is True
+                ):
                     self.stop()
                     await interaction.edit_original_response(
-                        content="ボット終了処理中のため Tatsu ポイント移行を中断したゾ。",
+                        content="ボット終了またはリセット処理中のため Tatsu ポイント移行を中断したゾ。",
                         embed=None,
                         view=None,
                     )
@@ -2382,15 +2435,38 @@ class TatsuMigrateConfirmView(discord.ui.View):
                     )
                     return
 
+                cur_task = asyncio.current_task()
+                if cur_task is not None:
+                    _ACTIVE_TATSU_MIGRATION_TASKS.add(cur_task)
                 try:
                     latest_points = await fetch_tatsu_guild_points(
                         api_key, guild.id, self.user_id
                     )
                 except TatsuApiError as exc:
+                    if cur_task is not None:
+                        _ACTIVE_TATSU_MIGRATION_TASKS.discard(cur_task)
                     await interaction.followup.send(exc.message, ephemeral=True)
+                    return
+                except BaseException:
+                    if cur_task is not None:
+                        _ACTIVE_TATSU_MIGRATION_TASKS.discard(cur_task)
+                    raise
+                if (
+                    getattr(self.bot, "_closing", False) is True
+                    or getattr(self.bot, "_resetting_storage", False) is True
+                    or getattr(self.bot.storage, "is_closed", False) is True
+                ):
+                    if cur_task is not None:
+                        _ACTIVE_TATSU_MIGRATION_TASKS.discard(cur_task)
+                    await interaction.followup.send(
+                        "ボット終了またはリセット処理中のため Tatsu ポイント移行を中止したゾ（ポイントは減算されていないゾ）。",
+                        ephemeral=True,
+                    )
                     return
 
                 if latest_points <= 0:
+                    if cur_task is not None:
+                        _ACTIVE_TATSU_MIGRATION_TASKS.discard(cur_task)
                     self.stop()
                     await interaction.edit_original_response(
                         content="移行可能な Tatsu サーバーポイントが 0 pt のため中止したゾ（実行権は消費されていないゾ）。",
@@ -2411,7 +2487,11 @@ class TatsuMigrateConfirmView(discord.ui.View):
                   for _ in range(max_chunks):
                     if remaining <= 0 or current_before <= 0:
                         break
-                    if getattr(self.bot.storage, "is_closed", False):
+                    if (
+                        getattr(self.bot, "_closing", False) is True
+                        or getattr(self.bot, "_resetting_storage", False) is True
+                        or getattr(self.bot.storage, "is_closed", False) is True
+                    ):
                         storage_closed = True
                         break
                     chunk = min(remaining, TATSU_MAX_DEDUCT_PER_REQUEST)
@@ -2419,6 +2499,13 @@ class TatsuMigrateConfirmView(discord.ui.View):
                     recovered_transport = False
                     retry_delays = (1.5, 3.0)
                     for attempt in range(len(retry_delays) + 1):
+                        if (
+                            getattr(self.bot, "_closing", False) is True
+                            or getattr(self.bot, "_resetting_storage", False) is True
+                            or getattr(self.bot.storage, "is_closed", False) is True
+                        ):
+                            storage_closed = True
+                            break
                         try:
                             after_points = await deduct_tatsu_guild_points(
                                 api_key, guild.id, self.user_id, chunk
@@ -2427,6 +2514,13 @@ class TatsuMigrateConfirmView(discord.ui.View):
                         except TatsuApiError as exc:
                             if exc.status_code == 429 and attempt < len(retry_delays):
                                 await asyncio.sleep(retry_delays[attempt])
+                                if (
+                                    getattr(self.bot, "_closing", False) is True
+                                    or getattr(self.bot, "_resetting_storage", False) is True
+                                    or getattr(self.bot.storage, "is_closed", False) is True
+                                ):
+                                    storage_closed = True
+                                    break
                                 continue
                             last_error = exc
                             if exc.is_transport_error:
@@ -2434,14 +2528,27 @@ class TatsuMigrateConfirmView(discord.ui.View):
                                     checked_points = await fetch_tatsu_guild_points(
                                         api_key, guild.id, self.user_id
                                     )
-                                    recovered = max(
-                                        0, min(chunk, current_before - checked_points)
-                                    )
-                                    if recovered > 0:
-                                        total_deducted += recovered
-                                        current_before = checked_points
-                                        remaining = max(0, remaining - recovered)
-                                        recovered_transport = True
+                                    expected_min_after_t = max(0, current_before - chunk)
+                                    if checked_points < expected_min_after_t:
+                                        uncertain_transport = True
+                                        logger.error(
+                                            "Tatsu ポイント移行の通信断再確認中に外部要因による残高減少を検知したため中断します "
+                                            "(guild=%s, user=%s, before=%s, chunk=%s, checked=%s)",
+                                            guild.id,
+                                            self.user_id,
+                                            current_before,
+                                            chunk,
+                                            checked_points,
+                                        )
+                                    else:
+                                        recovered = max(
+                                            0, min(chunk, current_before - checked_points)
+                                        )
+                                        if recovered > 0:
+                                            total_deducted += recovered
+                                            current_before = checked_points
+                                            remaining = max(0, remaining - recovered)
+                                            recovered_transport = True
                                 except TatsuApiError:
                                     uncertain_transport = True
                                     logger.error(
@@ -2463,19 +2570,23 @@ class TatsuMigrateConfirmView(discord.ui.View):
 
                     expected_min_after = max(0, current_before - chunk)
                     if after_points < expected_min_after:
-                        logger.warning(
-                            "Tatsu ポイント移行中に外部要因による残高減少を検知しました "
-                            "(guild=%s, user=%s, before=%s, chunk=%s, after=%s)",
+                        uncertain_transport = True
+                        logger.error(
+                            "Tatsu ポイント移行中に外部要因による残高減少を検知したため二重計上防止のため移行を中断しました "
+                            "(guild=%s, user=%s, before=%s, chunk=%s, expected_min_after=%s, after=%s, total_deducted=%s)",
                             guild.id,
                             self.user_id,
                             current_before,
                             chunk,
+                            expected_min_after,
                             after_points,
+                            total_deducted,
                         )
+                        break
                     actual_delta = max(0, min(chunk, current_before - after_points))
                     total_deducted += actual_delta
                     current_before = after_points
-                    remaining = max(0, remaining - actual_delta)
+                    remaining = max(0, min(remaining - actual_delta, current_before))
                     if actual_delta == 0 or after_points <= 0:
                         break
                 except BaseException:
@@ -2496,6 +2607,9 @@ class TatsuMigrateConfirmView(discord.ui.View):
                             granted_abort,
                         )
                     raise
+                finally:
+                    if cur_task is not None:
+                        _ACTIVE_TATSU_MIGRATION_TASKS.discard(cur_task)
 
                 if total_deducted <= 0:
                     if storage_closed:

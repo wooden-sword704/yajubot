@@ -70,6 +70,10 @@ class OthelloMoveSelect(discord.ui.Select):
         )
 
 
+class _StaleBoardRender(Exception):
+    """より新しい盤面描画が開始されたため旧編集リトライを中断するための内部例外。"""
+
+
 class OthelloBoardView(discord.ui.View):
     """進行中のオセロ盤面 View（画像＋ドロップダウン操作）。"""
 
@@ -84,7 +88,7 @@ class OthelloBoardView(discord.ui.View):
         ai_difficulty: str = "normal",
         escrow_prefix: str | None = None,
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=None)
         self.bot = bot
         self.guild_id = guild_id
         self.game = game
@@ -95,10 +99,13 @@ class OthelloBoardView(discord.ui.View):
         self.lock = asyncio.Lock()
         self._edit_lock = asyncio.Lock()
         self._render_seq: int = 0
+        self._last_synced_seq: int = 0
+        self._resync_needed: bool = False
         self.last_note: str = "置きたいマスを下のドロップダウンから選んでくれよな〜"
         self._payout_done = False
         self._turn_seq: int = 0
         self._turn_timer_task: asyncio.Task[None] | None = None
+        self._resync_task: asyncio.Task[None] | None = None
         self._board_message: discord.Message | None = None
         _ACTIVE_OTHELLO_BOARDS.add(self)
 
@@ -145,8 +152,85 @@ class OthelloBoardView(discord.ui.View):
             return
         await self.on_timeout(expected_seq=expected_seq)
 
+    def _cancel_resync_task(self) -> None:
+        current = asyncio.current_task()
+        if (
+            self._resync_task is not None
+            and not self._resync_task.done()
+            and self._resync_task is not current
+        ):
+            self._resync_task.cancel()
+        self._resync_task = None
+
+    def _schedule_resync(self) -> None:
+        if self._board_message is None:
+            return
+        self._resync_needed = True
+        if self._resync_task is not None and not self._resync_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._resync_task = loop.create_task(self._resync_worker())
+
+    async def _resync_worker(self) -> None:
+        delays = (1.5, 3.0, 6.0)
+        stale_retries = 0
+        fail_idx = 0
+        try:
+            while fail_idx < len(delays):
+                self._resync_needed = False
+                await asyncio.sleep(0.5 if stale_retries > 0 else delays[fail_idx])
+                async with self.lock:
+                    png_bytes = await asyncio.to_thread(render_board_png, self.game)
+                    embed, _ = self.build_embed_and_file(png_bytes)
+                    self._render_seq += 1
+                    seq = self._render_seq
+                    view_arg: discord.ui.View | None = (
+                        None if (self.is_finished() or self.game.is_finished or self.game.is_aborted) else self
+                    )
+                sync_state = await self._sync_board_message(
+                    None,
+                    embed,
+                    png_bytes,
+                    view_arg,
+                    target_seq=seq,
+                    context="othello.board_resync",
+                    schedule_retry=False,
+                    max_attempts=2,
+                    max_wait=5.0,
+                )
+                if sync_state == "synced":
+                    return
+                if sync_state == "stale":
+                    stale_retries += 1
+                    if stale_retries >= 5:
+                        if self._last_synced_seq >= self._render_seq:
+                            return
+                        stale_retries = 0
+                    continue
+                stale_retries = 0
+                fail_idx += 1
+            # 複数回再同期しても復旧不能な場合は無過失プレイヤーの敗北を防ぐため双方返金で安全中断
+            async with self.lock:
+                if not self.game.is_finished and not self.game.is_aborted:
+                    self.game.is_aborted = True
+                    self.game.aborted_by = None
+                    self.last_note = "通信エラーにより盤面を更新できなかったため、対局を安全中断して賭け金を返金したゾ。"
+                    self._settle_bets_if_needed()
+                    self.stop()
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._resync_task is asyncio.current_task():
+                self._resync_task = None
+                if self._resync_needed and self._last_synced_seq < self._render_seq:
+                    self._schedule_resync()
+
     def stop(self) -> None:
         self._cancel_turn_timer()
+        self._cancel_resync_task()
         _ACTIVE_OTHELLO_BOARDS.discard(self)
         super().stop()
 
@@ -168,12 +252,16 @@ class OthelloBoardView(discord.ui.View):
         *,
         target_seq: int,
         context: str = "othello.board_edit",
-    ) -> None:
+        schedule_retry: bool = True,
+        max_attempts: int = 3,
+        max_wait: float = 15.0,
+    ) -> str:
         """盤面メッセージを順序保証付きで self.lock の外から更新し、メッセージ消失時は即中断返金する。"""
         message_missing = False
+        synced = False
         async with self._edit_lock:
             if target_seq < self._render_seq:
-                return
+                return "stale"
             if interaction is not None:
                 try:
                     await interaction.edit_original_response(
@@ -181,34 +269,53 @@ class OthelloBoardView(discord.ui.View):
                         attachments=[discord.File(io.BytesIO(png_bytes), filename="othello.png")],
                         view=view_arg,
                     )
-                    return
+                    synced = True
                 except discord.NotFound as exc:
                     logger.warning("オセロ盤面の更新に失敗したゾ: %s", exc)
-                    if getattr(exc, "code", None) == 10008 or self._board_message is None:
+                    if getattr(exc, "code", None) == 10008:
                         message_missing = True
                 except (discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError) as exc:
                     logger.warning("オセロ盤面の更新に失敗したゾ: %s", exc)
 
-            if not message_missing and self._board_message is not None:
+            if not synced and not message_missing and self._board_message is not None:
+                async def _do_fb_edit() -> object:
+                    if target_seq < self._render_seq:
+                        raise _StaleBoardRender()
+                    return await self._board_message.edit(  # type: ignore[union-attr]
+                        embed=embed,
+                        attachments=[
+                            discord.File(io.BytesIO(png_bytes), filename="othello.png")
+                        ],
+                        view=view_arg,
+                    )
                 try:
                     await retry_on_ratelimit(
-                        lambda: self._board_message.edit(  # type: ignore[union-attr]
-                            embed=embed,
-                            attachments=[
-                                discord.File(io.BytesIO(png_bytes), filename="othello.png")
-                            ],
-                            view=view_arg,
-                        ),
+                        _do_fb_edit,
                         context=context,
+                        max_attempts=max_attempts,
+                        max_wait=max_wait,
                     )
+                    synced = True
+                except _StaleBoardRender:
+                    return "stale"
                 except discord.NotFound:
                     message_missing = True
                 except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError) as fb_exc:
                     logger.warning("オセロ盤面のフォールバック更新に失敗したゾ: %s", fb_exc)
 
+        if synced:
+            self._last_synced_seq = max(self._last_synced_seq, target_seq)
+            if self._last_synced_seq >= self._render_seq:
+                self._resync_needed = False
+                self._cancel_resync_task()
+            return "synced"
         if message_missing:
             async with self.lock:
                 self._abort_on_missing_message()
+            return "failed"
+        if schedule_retry:
+            self._schedule_resync()
+        return "failed"
 
     async def on_timeout(self, *, expected_seq: int | None = None) -> None:
         embed: discord.Embed | None = None
@@ -225,11 +332,11 @@ class OthelloBoardView(discord.ui.View):
                 else:
                     self.last_note = "時間切れのため対局を終了したゾ。"
                 self._settle_bets_if_needed()
+                self._render_seq += 1
+                seq = self._render_seq
                 self._rebuild_controls()
                 png_bytes = await asyncio.to_thread(render_board_png, self.game)
                 embed, _ = self.build_embed_and_file(png_bytes)
-                self._render_seq += 1
-                seq = self._render_seq
                 self.stop()
             else:
                 self.stop()
@@ -264,7 +371,6 @@ class OthelloBoardView(discord.ui.View):
             return getattr(self, "_payout_summary", "")
         if self.bet <= 0 or self.is_practice:
             return ""
-        self._payout_done = True
         total_pot = self.bet * 2
         settle = getattr(self.bot.storage, "settle_game_escrows", None)
 
@@ -278,6 +384,7 @@ class OthelloBoardView(discord.ui.View):
                         del_esc(self._escrow_prefix)
                 for gid, uid, amt in payouts:
                     self.bot.storage.add_tadocoin(gid, uid, amt)
+            self._payout_done = True
 
         if self.game.is_aborted and self.game.aborted_by is not None:
             winner_id = (
@@ -455,13 +562,16 @@ class OthelloBoardView(discord.ui.View):
         png_bytes: bytes | None = None
         view_arg: discord.ui.View | None = None
         seq = 0
+        trigger_resync = False
         async with self.lock:
-            self._board_message = interaction.message
+            if interaction.message is not None:
+                self._board_message = interaction.message
             if expected_turn_seq is not None and self._turn_seq != expected_turn_seq:
                 error_notice = (
                     "局面が進んだため、この選択はキャンセルされたゾ。最新の盤面から選び直してくれよな～",
                     "othello.stale_turn_followup",
                 )
+                trigger_resync = not self.game.is_finished and not self.game.is_aborted
             elif self.game.is_finished or self.game.is_aborted:
                 error_notice = (
                     "この対局はすでに終了しているゾ。",
@@ -484,6 +594,8 @@ class OthelloBoardView(discord.ui.View):
                         self.last_note += "\n相手に置ける場所がないためパスされました。"
 
                     self._turn_seq += 1
+                    self._render_seq += 1
+                    seq = self._render_seq
                     self._run_cpu_turns()
                     self._rebuild_controls()
                     ended = self.game.is_finished or self.game.is_aborted
@@ -495,8 +607,6 @@ class OthelloBoardView(discord.ui.View):
 
                     png_bytes = await asyncio.to_thread(render_board_png, self.game)
                     embed, _ = self.build_embed_and_file(png_bytes)
-                    self._render_seq += 1
-                    seq = self._render_seq
                     ended_after = (
                         self.game.is_finished
                         or self.game.is_aborted
@@ -505,6 +615,8 @@ class OthelloBoardView(discord.ui.View):
                     view_arg = None if ended_after else self
 
         if error_notice is not None:
+            if trigger_resync:
+                self._schedule_resync()
             msg_text, ctx = error_notice
             await safe_discord_call(
                 lambda: interaction.followup.send(msg_text, ephemeral=True),
@@ -533,7 +645,8 @@ class OthelloBoardView(discord.ui.View):
         png_bytes: bytes | None = None
         seq = 0
         async with self.lock:
-            self._board_message = interaction.message
+            if interaction.message is not None:
+                self._board_message = interaction.message
             if self.game.is_finished or self.game.is_aborted:
                 error_notice = (
                     "この対局はすでに終了しているゾ。",
@@ -549,12 +662,12 @@ class OthelloBoardView(discord.ui.View):
                 self.game.aborted_by = interaction.user.id
                 self.last_note = f"<@{interaction.user.id}> が投了したゾ。"
                 self._settle_bets_if_needed()
+                self._render_seq += 1
+                seq = self._render_seq
                 self._rebuild_controls()
                 self.stop()
                 png_bytes = await asyncio.to_thread(render_board_png, self.game)
                 embed, _ = self.build_embed_and_file(png_bytes)
-                self._render_seq += 1
-                seq = self._render_seq
 
         if error_notice is not None:
             msg_text, ctx = error_notice
@@ -1071,9 +1184,11 @@ class OthelloModeSelectView(discord.ui.View):
                 embed=lobby.build_embed(), view=lobby
             )
         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
-            lobby.is_closed = True
-            lobby._refund_all_players()
-            lobby.stop()
+            async with lobby.lock:
+                if not lobby.is_closed:
+                    lobby.is_closed = True
+                    lobby._refund_all_players()
+                    lobby.stop()
 
     @discord.ui.button(label="AI対戦", style=discord.ButtonStyle.success)
     async def ai_btn(
@@ -1228,24 +1343,30 @@ class OthelloCog(commands.Cog):
         for lobby in list(_ACTIVE_OTHELLO_LOBBIES):
             if lobby.bot is not self.bot:
                 continue
-            async with lobby.lock:
-                if lobby.is_closed:
-                    continue
-                lobby.is_closed = True
-                lobby._refund_all_players()
-                lobby.stop()
+            try:
+                async with lobby.lock:
+                    if lobby.is_closed:
+                        continue
+                    lobby.is_closed = True
+                    lobby._refund_all_players()
+                    lobby.stop()
+            except Exception:
+                logger.exception("オセロロビーのアンロード終了処理に失敗しました。")
         for board in list(_ACTIVE_OTHELLO_BOARDS):
             if board.bot is not self.bot:
                 continue
-            async with board.lock:
-                if board._payout_done:
+            try:
+                async with board.lock:
+                    if board._payout_done:
+                        board.stop()
+                        continue
+                    if not board.game.is_finished and not board.game.is_aborted:
+                        board.game.is_aborted = True
+                        board.game.aborted_by = None
+                        board._settle_bets_if_needed()
                     board.stop()
-                    continue
-                if not board.game.is_finished and not board.game.is_aborted:
-                    board.game.is_aborted = True
-                    board.game.aborted_by = None
-                    board._settle_bets_if_needed()
-                board.stop()
+            except Exception:
+                logger.exception("オセロ対局のアンロード終了処理に失敗しました。")
 
     @app_commands.command(
         name="othello",

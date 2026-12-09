@@ -104,9 +104,10 @@ async def retry_on_ratelimit(
 ) -> T:
     """Discord API 呼び出しを実行し、レート制限・一時エラー時に待機して再試行する。"""
     attempts = max(1, max_attempts)
+    op_timeout = max(max_wait + 15.0, 30.0)
     for attempt in range(1, attempts + 1):
         try:
-            return await op()
+            return await asyncio.wait_for(op(), timeout=op_timeout)
         except (
             discord.RateLimited,
             discord.HTTPException,

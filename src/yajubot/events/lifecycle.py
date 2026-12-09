@@ -36,18 +36,36 @@ class LifecycleEvents(commands.Cog):
     def __init__(self, bot: YajuBot) -> None:
         self.bot = bot
         self._initialized = False
+        self._unloaded = False
         self._escrow_recovery_task: asyncio.Task[tuple[int, int, int]] | None = None
 
     async def cog_unload(self) -> None:
+        self._unloaded = True
+        tasks_to_wait: list[asyncio.Task[object]] = []
         if self._status_task.is_running():
+            t = self._status_task.get_task()
             self._status_task.cancel()
+            if t is not None and not t.done():
+                tasks_to_wait.append(t)
         if self._daily_backup_task.is_running():
+            t = self._daily_backup_task.get_task()
             self._daily_backup_task.cancel()
+            if t is not None and not t.done():
+                tasks_to_wait.append(t)
         if (
             self._escrow_recovery_task is not None
             and not self._escrow_recovery_task.done()
         ):
             self._escrow_recovery_task.cancel()
+            tasks_to_wait.append(self._escrow_recovery_task)
+        if tasks_to_wait:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks_to_wait, return_exceptions=True),
+                    timeout=5.0,
+                )
+            except TimeoutError:
+                logger.warning("LifecycleEvents のバックグラウンドタスク終了待機がタイムアウトしました。")
 
     async def _update_presence(self) -> None:
         uptime = format_status_uptime(self.bot.started_at)
@@ -85,7 +103,13 @@ class LifecycleEvents(commands.Cog):
     @commands.Cog.listener()
     async def on_ready(self) -> None:
         user = self.bot.user
-        if user is None:
+        if (
+            user is None
+            or self.bot.is_closed() is True
+            or getattr(self.bot, "_closing", False) is True
+            or getattr(self.bot, "_resetting_storage", False) is True
+            or self._unloaded
+        ):
             return
 
         if not self._initialized:
@@ -111,6 +135,13 @@ class LifecycleEvents(commands.Cog):
                     joined,
                 )
             await self._update_presence()
+            if (
+                self.bot.is_closed() is True
+                or getattr(self.bot, "_closing", False) is True
+                or getattr(self.bot, "_resetting_storage", False) is True
+                or self._unloaded
+            ):
+                return
             if not self._status_task.is_running():
                 self._status_task.start()
             if not self._daily_backup_task.is_running():
@@ -118,11 +149,25 @@ class LifecycleEvents(commands.Cog):
         else:
             logger.info("Gateway に再接続しました: %s", user)
             await self._update_presence()
+            if (
+                self.bot.is_closed() is True
+                or getattr(self.bot, "_closing", False) is True
+                or getattr(self.bot, "_resetting_storage", False) is True
+                or self._unloaded
+            ):
+                return
             if not self._status_task.is_running():
                 self._status_task.start()
             if not self._daily_backup_task.is_running():
                 self._daily_backup_task.start()
 
+        if (
+            self.bot.is_closed() is True
+            or getattr(self.bot, "_closing", False) is True
+            or getattr(self.bot, "_resetting_storage", False) is True
+            or self._unloaded
+        ):
+            return
         if (
             self._escrow_recovery_task is None
             or self._escrow_recovery_task.done()
@@ -131,7 +176,15 @@ class LifecycleEvents(commands.Cog):
                 self.bot, "recover_pending_role_purchase_escrows", None
             )
             if callable(recover_fn):
-                self._escrow_recovery_task = asyncio.create_task(recover_fn())
+                async def _run_escrow_recovery() -> None:
+                    try:
+                        await recover_fn()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        logger.exception("ロール購入エスクロー自動リカバリの実行中に予期しないエラーが発生しました。")
+
+                self._escrow_recovery_task = asyncio.create_task(_run_escrow_recovery())
                 self.bot._escrow_recovery_task = self._escrow_recovery_task
 
     @commands.Cog.listener()

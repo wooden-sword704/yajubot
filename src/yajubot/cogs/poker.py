@@ -130,6 +130,10 @@ class PokerRaiseModal(discord.ui.Modal, title="ベット / レイズ額の入力
         )
 
 
+class _StalePokerRender(Exception):
+    """より新しい盤面描画が開始されたため旧編集リトライを中断するための内部例外。"""
+
+
 class PokerTableView(discord.ui.View):
     """進行中のポーカーテーブル View。"""
 
@@ -157,7 +161,11 @@ class PokerTableView(discord.ui.View):
         self.lock = asyncio.Lock()
         self._edit_lock = asyncio.Lock()
         self._render_seq: int = 0
+        self._last_synced_seq: int = 0
+        self._resync_needed: bool = False
+        self._escrow_sync_dirty: bool = False
         self._turn_timer_task: asyncio.Task[None] | None = None
+        self._resync_task: asyncio.Task[None] | None = None
         self._turn_seq: int = 0
         self.is_closed = False
         self._cashed_out_ids: set[int] = set()
@@ -210,8 +218,79 @@ class PokerTableView(discord.ui.View):
             return False
         return True
 
+    def _cancel_resync_task(self) -> None:
+        current = asyncio.current_task()
+        if (
+            self._resync_task is not None
+            and not self._resync_task.done()
+            and self._resync_task is not current
+        ):
+            self._resync_task.cancel()
+        self._resync_task = None
+
+    def _schedule_resync(self) -> None:
+        if self._board_message is None:
+            return
+        self._resync_needed = True
+        if self._resync_task is not None and not self._resync_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._resync_task = loop.create_task(self._resync_worker())
+
+    async def _resync_worker(self) -> None:
+        delays = (1.5, 3.0, 6.0)
+        stale_retries = 0
+        fail_idx = 0
+        try:
+            while fail_idx < len(delays):
+                self._resync_needed = False
+                await asyncio.sleep(0.5 if stale_retries > 0 else delays[fail_idx])
+                async with self.lock:
+                    self._render_seq += 1
+                    seq = self._render_seq
+                    embed = self.build_embed()
+                    view_arg: discord.ui.View | None = None if self.is_closed else self
+                sync_state = await self._sync_board_message(
+                    None,
+                    embed,
+                    view_arg,
+                    target_seq=seq,
+                    schedule_retry=False,
+                    max_attempts=2,
+                    max_wait=5.0,
+                )
+                if sync_state == "synced":
+                    return
+                if sync_state == "stale":
+                    stale_retries += 1
+                    if stale_retries >= 5:
+                        if self._last_synced_seq >= self._render_seq:
+                            return
+                        stale_retries = 0
+                    continue
+                stale_retries = 0
+                fail_idx += 1
+            # SHOWDOWN 等で盤面更新が完全に不能になった場合は資金ロックを防ぐため全員精算して安全終了
+            async with self.lock:
+                if not self.is_closed:
+                    self.table.last_action_text = (
+                        "通信エラーにより盤面を更新できなかったため、テーブルを終了して全員精算したゾ。"
+                    )
+                    self._close_and_cashout_all()
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._resync_task is asyncio.current_task():
+                self._resync_task = None
+                if self._resync_needed and self._last_synced_seq < self._render_seq:
+                    self._schedule_resync()
+
     def stop(self) -> None:
         self._cancel_turn_timer()
+        self._cancel_resync_task()
         _ACTIVE_POKER_TABLES.discard(self)
         super().stop()
 
@@ -222,16 +301,20 @@ class PokerTableView(discord.ui.View):
         view_arg: discord.ui.View | None,
         *,
         target_seq: int,
-    ) -> None:
+        schedule_retry: bool = True,
+        max_attempts: int = 3,
+        max_wait: float = 15.0,
+    ) -> str:
         """盤面メッセージを順序保証付きで self.lock の外から更新し、メッセージ消失時は即精算終了する。"""
         message_missing = False
+        synced = False
         async with self._edit_lock:
             if target_seq < self._render_seq:
-                return
+                return "stale"
             if interaction is not None:
                 try:
                     await interaction.edit_original_response(embed=embed, view=view_arg)
-                    return
+                    synced = True
                 except discord.NotFound as exc:
                     logger.warning("ポーカー盤面の更新に失敗したゾ: %s", exc)
                     if getattr(exc, "code", None) == 10008:
@@ -239,17 +322,32 @@ class PokerTableView(discord.ui.View):
                 except (discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError) as exc:
                     logger.warning("ポーカー盤面の更新に失敗したゾ: %s", exc)
 
-            if not message_missing and self._board_message is not None:
+            if not synced and not message_missing and self._board_message is not None:
+                async def _do_fb_edit() -> object:
+                    if target_seq < self._render_seq:
+                        raise _StalePokerRender()
+                    return await self._board_message.edit(embed=embed, view=view_arg)  # type: ignore[union-attr]
                 try:
                     await retry_on_ratelimit(
-                        lambda: self._board_message.edit(embed=embed, view=view_arg),  # type: ignore[union-attr]
+                        _do_fb_edit,
                         context="poker.board_edit",
+                        max_attempts=max_attempts,
+                        max_wait=max_wait,
                     )
+                    synced = True
+                except _StalePokerRender:
+                    return "stale"
                 except discord.NotFound:
                     message_missing = True
                 except (discord.Forbidden, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError) as exc:
                     logger.warning("ポーカー盤面のフォールバック更新に失敗したゾ: %s", exc)
 
+        if synced:
+            self._last_synced_seq = max(self._last_synced_seq, target_seq)
+            if self._last_synced_seq >= self._render_seq:
+                self._resync_needed = False
+                self._cancel_resync_task()
+            return "synced"
         if message_missing:
             async with self.lock:
                 if not self.is_closed:
@@ -257,6 +355,10 @@ class PokerTableView(discord.ui.View):
                         "盤面メッセージが削除されたため、テーブルを終了して全員精算したゾ。"
                     )
                     self._close_and_cashout_all()
+            return "failed"
+        if schedule_retry:
+            self._schedule_resync()
+        return "failed"
 
     async def on_timeout(self) -> None:
         embed: discord.Embed | None = None
@@ -321,6 +423,9 @@ class PokerTableView(discord.ui.View):
         seq = 0
         async with self.lock:
             if self.is_closed or self.table.phase in ("WAITING", "SHOWDOWN"):
+                return
+            if self._resync_task is not None and not self._resync_task.done():
+                self._restart_turn_timer()
                 return
             cp = self.table.current_player
             if (
@@ -387,7 +492,9 @@ class PokerTableView(discord.ui.View):
     def _refund_player(self, user_id: int, chips: int) -> None:
         if user_id in self._cashed_out_ids:
             return
-        self._cashed_out_ids.add(user_id)
+        if self._escrow_sync_dirty:
+            self._sync_table_escrows()
+            self._escrow_sync_dirty = False
         refund_single = getattr(self.bot.storage, "refund_single_game_escrow", None)
         if self._escrow_prefix and callable(refund_single):
             refund_single(
@@ -396,6 +503,7 @@ class PokerTableView(discord.ui.View):
                 user_id,
                 chips if self.is_real_tadocoin else 0,
             )
+            self._cashed_out_ids.add(user_id)
             return
         if self._escrow_prefix:
             del_esc = getattr(self.bot.storage, "delete_game_escrow", None)
@@ -403,19 +511,16 @@ class PokerTableView(discord.ui.View):
                 del_esc(f"{self._escrow_prefix}{user_id}")
         if self.is_real_tadocoin and chips > 0:
             self.bot.storage.add_tadocoin(self.guild_id, user_id, chips)
+        self._cashed_out_ids.add(user_id)
 
     def _close_and_cashout_all(self) -> None:
-        self.is_closed = True
         in_active_hand = self.table.phase not in ("WAITING", "SHOWDOWN")
         payouts: list[tuple[int, int, int]] = []
+        pending_ids: list[int] = []
         for p in self.table.players:
             refund = p.chips + (p.total_bet if in_active_hand else 0)
-            if in_active_hand:
-                p.chips = refund
-                p.total_bet = 0
-                p.street_bet = 0
             if p.user_id not in self._cashed_out_ids:
-                self._cashed_out_ids.add(p.user_id)
+                pending_ids.append(p.user_id)
                 if self.is_real_tadocoin and refund > 0:
                     payouts.append((self.guild_id, p.user_id, refund))
         settle = getattr(self.bot.storage, "settle_game_escrows", None)
@@ -428,7 +533,14 @@ class PokerTableView(discord.ui.View):
                     del_prefix(self._escrow_prefix)
             for gid, uid, amt in payouts:
                 self.bot.storage.add_tadocoin(gid, uid, amt)
+        self.is_closed = True
+        for uid in pending_ids:
+            self._cashed_out_ids.add(uid)
         if in_active_hand:
+            for p in self.table.players:
+                p.chips = p.chips + p.total_bet
+                p.total_bet = 0
+                p.street_bet = 0
             self.table.pot = 0
         self.stop()
 
@@ -440,7 +552,12 @@ class PokerTableView(discord.ui.View):
             if len(survivors) < MIN_POKER_PLAYERS:
                 self._close_and_cashout_all()
             else:
-                self._sync_table_escrows()
+                try:
+                    self._sync_table_escrows()
+                    self._escrow_sync_dirty = False
+                except Exception:
+                    self._escrow_sync_dirty = True
+                    logger.exception("ポーカーエスクロー同期に失敗しました（次回精算前に再同期します）。")
         self._build_controls()
         self._restart_turn_timer()
 
@@ -710,9 +827,11 @@ class PokerTableView(discord.ui.View):
         embed: discord.Embed | None = None
         view_arg: discord.ui.View | None = None
         seq = 0
+        trigger_resync = False
         async with self.lock:
             if self.is_closed or self.table.phase in ("WAITING", "SHOWDOWN"):
                 error_notice = ("このハンドはすでに終了しているゾ。", "poker.ended_followup")
+                trigger_resync = not self.is_closed
             elif (
                 (expected_hand is not None and self.table.hand_number != expected_hand)
                 or (expected_phase is not None and self.table.phase != expected_phase)
@@ -722,6 +841,7 @@ class PokerTableView(discord.ui.View):
                     "入力中に局面が進んだため、このベット／レイズはキャンセルされたゾ。もう一度操作してくれよな～",
                     "poker.stale_phase_followup",
                 )
+                trigger_resync = not self.is_closed
             else:
                 cp = self.table.current_player
                 if cp is None or interaction.user.id != cp.user_id:
@@ -744,6 +864,8 @@ class PokerTableView(discord.ui.View):
                         view_arg = None if self.is_closed else self
 
         if error_notice is not None:
+            if trigger_resync:
+                self._schedule_resync()
             msg_text, ctx = error_notice
             await safe_discord_call(
                 lambda: interaction.followup.send(msg_text, ephemeral=True),
@@ -1523,9 +1645,11 @@ class PokerModeSelectView(discord.ui.View):
                 embed=lobby.build_embed(), view=lobby
             )
         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
-            lobby.is_closed = True
-            lobby._refund_all_players()
-            lobby.stop()
+            async with lobby.lock:
+                if not lobby.is_closed:
+                    lobby.is_closed = True
+                    lobby._refund_all_players()
+                    lobby.stop()
 
     @discord.ui.button(label="1人練習（Bot相手・無料）", style=discord.ButtonStyle.success)
     async def practice_btn(
@@ -1577,19 +1701,25 @@ class PokerCog(commands.Cog):
         for lobby in list(_ACTIVE_POKER_LOBBIES):
             if lobby.bot is not self.bot:
                 continue
-            async with lobby.lock:
-                if lobby.is_closed:
-                    continue
-                lobby.is_closed = True
-                lobby._refund_all_players()
-                lobby.stop()
+            try:
+                async with lobby.lock:
+                    if lobby.is_closed:
+                        continue
+                    lobby.is_closed = True
+                    lobby._refund_all_players()
+                    lobby.stop()
+            except Exception:
+                logger.exception("ポーカーロビーのアンロード終了処理に失敗しました。")
         for table_view in list(_ACTIVE_POKER_TABLES):
             if table_view.bot is not self.bot:
                 continue
-            async with table_view.lock:
-                if table_view.is_closed:
-                    continue
-                table_view._close_and_cashout_all()
+            try:
+                async with table_view.lock:
+                    if table_view.is_closed:
+                        continue
+                    table_view._close_and_cashout_all()
+            except Exception:
+                logger.exception("ポーカーテーブルのアンロード終了処理に失敗しました。")
 
     @app_commands.command(
         name="poker",

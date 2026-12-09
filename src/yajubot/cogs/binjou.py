@@ -276,6 +276,7 @@ class BinjouCog(commands.Cog):
                 task.cancel()
                 tasks_to_cancel.append(task)
         self._active_workers.clear()
+        _BINJOU_WEBHOOK_CACHE.clear()
         if tasks_to_cancel:
             try:
                 await asyncio.wait_for(

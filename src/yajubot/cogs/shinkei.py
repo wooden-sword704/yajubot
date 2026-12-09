@@ -345,6 +345,19 @@ class ShinkeiGame:
         if idx < self.turn_index:
             self.turn_index -= 1
         elif idx == self.turn_index:
+            if self.first_pick is not None and self.second_pick is None:
+                self.moves += 1
+                forced_interval = self.difficulty.forced_shuffle_interval
+                if (
+                    forced_interval > 0
+                    and self.moves % forced_interval == 0
+                ):
+                    self.shuffle_unmatched()
+                elif (
+                    self.difficulty.shuffle_chance > 0
+                    and random.random() < self.difficulty.shuffle_chance
+                ):
+                    self.shuffle_unmatched()
             self.first_pick = None
             self.second_pick = None
             self.turn_index %= len(self.players)
@@ -507,8 +520,23 @@ class ShinkeiBoardView(discord.ui.View):
                 or self.game.current_player_id != expected_player_id
             ):
                 return
+            had_first_pick = self.game.first_pick is not None
             self.game.first_pick = None
             self.game.second_pick = None
+            shuffled_on_timeout = False
+            if had_first_pick:
+                self.game.moves += 1
+                forced_interval = self.game.difficulty.forced_shuffle_interval
+                if (
+                    forced_interval > 0
+                    and self.game.moves % forced_interval == 0
+                ):
+                    shuffled_on_timeout = self.game.shuffle_unmatched()
+                elif (
+                    self.game.difficulty.shuffle_chance > 0
+                    and random.random() < self.game.difficulty.shuffle_chance
+                ):
+                    shuffled_on_timeout = self.game.shuffle_unmatched()
             count = self._consecutive_timeouts.get(expected_player_id, 0) + 1
             self._consecutive_timeouts[expected_player_id] = count
             if count >= 2:
@@ -529,6 +557,8 @@ class ShinkeiBoardView(discord.ui.View):
                 self.game.advance_turn()
                 self._restart_turn_timer()
                 note = f"⏰ <@{expected_player_id}> が時間切れのため手番をスキップしたゾ。次は <@{self.game.current_player_id}> の手番だゾ！（次回時間切れで自動離脱）"
+            if shuffled_on_timeout:
+                note = "🌪️ **時間切れペナルティで未取得カードがシャッフルされたゾ！**\n" + note
             self._rebuild_buttons()
             self._render_seq += 1
             render_seq = self._render_seq
@@ -546,6 +576,7 @@ class ShinkeiBoardView(discord.ui.View):
         ):
             self._deadline_task.cancel()
         self._cancel_turn_timer()
+        self._cancel_resync_task()
         _ACTIVE_SHINKEI_BOARDS.discard(self)
         super().stop()
 
@@ -595,26 +626,115 @@ class ShinkeiBoardView(discord.ui.View):
             self.game.is_busy = False
             self.stop()
 
+    def _cancel_resync_task(self) -> None:
+        task = getattr(self, "_resync_task", None)
+        if task is not None and not task.done():
+            if task is not asyncio.current_task():
+                task.cancel()
+        self._resync_task = None
+
+    def _schedule_resync(self) -> None:
+        if self._board_message is None:
+            return
+        self._resync_needed = True
+        task = getattr(self, "_resync_task", None)
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._resync_task = loop.create_task(self._resync_worker())
+
+    async def _resync_worker(self) -> None:
+        delays = (1.5, 3.0, 6.0)
+        stale_retries = 0
+        fail_idx = 0
+        try:
+            while fail_idx < len(delays):
+                self._resync_needed = False
+                await asyncio.sleep(0.5 if stale_retries > 0 else delays[fail_idx])
+                async with self.game.lock:
+                    if self._board_message is None:
+                        return
+                    self._rebuild_buttons()
+                    self._render_seq += 1
+                    seq = self._render_seq
+                    embed = getattr(self, "_last_rendered_embed", None) or self.build_embed()
+                    view_arg: discord.ui.View | None = (
+                        None if (self.is_finished() or self.game.is_aborted or self.game.is_finished) else self
+                    )
+                ok = await self._sync_board_message(
+                    None,
+                    embed,
+                    target_seq=seq,
+                    schedule_retry=False,
+                    max_attempts=2,
+                    max_wait=5.0,
+                    view_override=view_arg,
+                )
+                last_synced = getattr(self, "_last_synced_seq", 0)
+                if last_synced >= seq:
+                    return
+                if ok:
+                    stale_retries += 1
+                    if stale_retries >= 5:
+                        if last_synced >= self._render_seq:
+                            return
+                        stale_retries = 0
+                    continue
+                stale_retries = 0
+                fail_idx += 1
+        except asyncio.CancelledError:
+            return
+        finally:
+            if getattr(self, "_resync_task", None) is asyncio.current_task():
+                self._resync_task = None
+                if getattr(self, "_resync_needed", False) and getattr(self, "_last_synced_seq", 0) < self._render_seq:
+                    self._schedule_resync()
+
     async def _sync_board_message(
         self,
         interaction: discord.Interaction | None,
         embed: discord.Embed,
         *,
         target_seq: int | None = None,
+        schedule_retry: bool = True,
+        max_attempts: int = 3,
+        max_wait: float = 15.0,
+        view_override: object = ...,
     ) -> bool:
         """盤面メッセージをレート制限リトライ付きで安全に更新する。"""
+        effective_view: discord.ui.View | None = (
+            self if view_override is ... else view_override  # type: ignore[assignment]
+        )
         missing_message = False
+        synced = False
+
+        class _StaleShinkeiRender(Exception):
+            pass
+
         async with self._edit_lock:
             if target_seq is not None and target_seq < self._render_seq:
                 return True
+            if getattr(self, "_last_rendered_embed", None) is None:
+                self._last_rendered_embed = embed
             if interaction is not None and interaction.response.is_done():
+                async def _do_orig_edit() -> object:
+                    if target_seq is not None and target_seq < self._render_seq:
+                        raise _StaleShinkeiRender()
+                    return await interaction.edit_original_response(
+                        embed=embed, view=effective_view
+                    )
                 try:
                     await retry_on_ratelimit(
-                        lambda: interaction.edit_original_response(
-                            embed=embed, view=self
-                        ),
+                        _do_orig_edit,
                         context="shinkei.edit_original_response",
+                        max_attempts=max_attempts,
+                        max_wait=max_wait,
                     )
+                    synced = True
+                except _StaleShinkeiRender:
                     return True
                 except discord.NotFound as exc:
                     if getattr(exc, "code", None) == 10008:
@@ -627,12 +747,20 @@ class ShinkeiBoardView(discord.ui.View):
                     TimeoutError,
                 ):
                     pass
-            if not missing_message and self._board_message is not None:
+            if not synced and not missing_message and self._board_message is not None:
+                async def _do_fb_edit() -> object:
+                    if target_seq is not None and target_seq < self._render_seq:
+                        raise _StaleShinkeiRender()
+                    return await self._board_message.edit(embed=embed, view=effective_view)  # type: ignore[union-attr]
                 try:
                     await retry_on_ratelimit(
-                        lambda: self._board_message.edit(embed=embed, view=self),  # type: ignore[union-attr]
+                        _do_fb_edit,
                         context="shinkei.board_message.edit",
+                        max_attempts=max_attempts,
+                        max_wait=max_wait,
                     )
+                    synced = True
+                except _StaleShinkeiRender:
                     return True
                 except discord.NotFound:
                     missing_message = True
@@ -643,9 +771,19 @@ class ShinkeiBoardView(discord.ui.View):
                     aiohttp.ClientError,
                     TimeoutError,
                 ):
-                    return False
+                    pass
+        if synced:
+            if target_seq is not None:
+                self._last_synced_seq = max(getattr(self, "_last_synced_seq", 0), target_seq)
+            if target_seq is None or getattr(self, "_last_synced_seq", 0) >= self._render_seq:
+                self._resync_needed = False
+                self._cancel_resync_task()
+            return True
         if missing_message:
             await self._abort_on_missing_message()
+            return False
+        if schedule_retry:
+            self._schedule_resync()
         return False
 
     async def _expire_game(self, reason: str) -> None:
@@ -737,11 +875,13 @@ class ShinkeiBoardView(discord.ui.View):
         diff = self.game.difficulty
         if self.game.is_aborted:
             prefix = f"{status_note}\n" if status_note else "ゲームが途中閉廷されました。"
-            return discord.Embed(
+            embed = discord.Embed(
                 title=f"神経衰弱 閉廷（{diff.label}）",
                 description=f"{prefix}（獲得ペア: **{self.game.matched_pairs} / {diff.required_pairs}** / 手数: **{self.game.moves}手**）",
                 color=discord.Color.dark_grey(),
             )
+            self._last_rendered_embed = embed
+            return embed
         if self.game.is_finished:
             elapsed = time.monotonic() - self.game.started_at
             embed = discord.Embed(
@@ -764,6 +904,7 @@ class ShinkeiBoardView(discord.ui.View):
                 embed.add_field(
                     name="報酬・記録", value=reward_note, inline=False
                 )
+            self._last_rendered_embed = embed
             return embed
 
         embed = discord.Embed(
@@ -803,6 +944,7 @@ class ShinkeiBoardView(discord.ui.View):
                 value=f"<@{self.game.current_player_id}>",
                 inline=True,
             )
+        self._last_rendered_embed = embed
         return embed
 
     async def _handle_quit_click(self, interaction: discord.Interaction) -> None:
@@ -822,11 +964,12 @@ class ShinkeiBoardView(discord.ui.View):
         confirm_view = ShinkeiQuitConfirmView(self, interaction.message)
         await interaction.response.send_message(msg, view=confirm_view, ephemeral=True)
 
-    async def _safe_defer(self, interaction: discord.Interaction) -> None:
+    async def _safe_defer(self, interaction: discord.Interaction) -> bool:
         if interaction.response.is_done():
-            return
+            return True
         try:
             await interaction.response.defer()
+            return True
         except (
             discord.NotFound,
             discord.RateLimited,
@@ -834,7 +977,7 @@ class ShinkeiBoardView(discord.ui.View):
             aiohttp.ClientError,
             TimeoutError,
         ):
-            pass
+            return False
 
     async def _handle_card_click(
         self, interaction: discord.Interaction, card_index: int
@@ -842,7 +985,8 @@ class ShinkeiBoardView(discord.ui.View):
         if self._board_message is None and interaction.message is not None:
             self._board_message = interaction.message
         # 3秒タイムアウト防止のためロック取得前に先行 defer する
-        await self._safe_defer(interaction)
+        if not await self._safe_defer(interaction):
+            return
 
         action_kind = "noop"
         action_embed: discord.Embed | None = None
@@ -880,7 +1024,6 @@ class ShinkeiBoardView(discord.ui.View):
                 if card.is_center or card.matched_by is not None:
                     return
                 if self.game.first_pick is None:
-                    self._consecutive_timeouts.pop(interaction.user.id, None)
                     self.game.first_pick = card_index
                     if self.game.is_multiplayer and len(self.game.players) > 1:
                         self._restart_turn_timer()
@@ -989,7 +1132,7 @@ class ShinkeiBoardView(discord.ui.View):
         try:
             if action_embed is not None:
                 synced = await self._sync_board_message(
-                    interaction, action_embed, target_seq=render_seq
+                    interaction, action_embed, target_seq=render_seq, schedule_retry=False
                 )
                 if not synced:
                     # 公開表示に失敗した場合は即座にリセットして次の操作を受け付ける
@@ -1188,29 +1331,15 @@ class ShinkeiQuitConfirmView(discord.ui.View):
 
         target_message = self.board_message or self.board_view._board_message
         if target_message is not None and board_embed is not None:
-            missing_board = False
-            async with self.board_view._edit_lock:
-                if render_seq >= self.board_view._render_seq:
-                    try:
-                        await retry_on_ratelimit(
-                            lambda: target_message.edit(
-                                embed=board_embed,
-                                view=None if outcome == "aborted" else self.board_view,
-                            ),
-                            context="shinkei.quit_board_edit",
-                        )
-                    except discord.NotFound:
-                        missing_board = True
-                    except (
-                        discord.Forbidden,
-                        discord.RateLimited,
-                        discord.HTTPException,
-                        aiohttp.ClientError,
-                        TimeoutError,
-                    ):
-                        pass
-            if missing_board and outcome != "aborted":
-                await self.board_view._abort_on_missing_message()
+            if self.board_view._board_message is None:
+                self.board_view._board_message = target_message
+            await self.board_view._sync_board_message(
+                None,
+                board_embed,
+                target_seq=render_seq,
+                schedule_retry=True,
+                view_override=(None if outcome == "aborted" else self.board_view),
+            )
 
         msg = (
             "ゲームを途中閉廷したゾ"
@@ -1798,6 +1927,9 @@ class ShinkeiCog(commands.Cog):
     async def cog_unload(self) -> None:
         for board in list(_ACTIVE_SHINKEI_BOARDS):
             if board._bot is None or board._bot is self.bot:
+                board.game.is_aborted = True
+                board.game.is_busy = False
+                board._cancel_resync_task()
                 board.stop()
 
     @app_commands.command(

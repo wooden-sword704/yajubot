@@ -331,6 +331,12 @@ class BumpNotifyCog(commands.Cog):
         retry_deadline: float | None = None,
     ) -> None:
         key = (reminder.guild_id, reminder.command_type)
+        sent_ok = False
+        effective_deadline = (
+            retry_deadline
+            if retry_deadline is not None
+            else (reminder.notify_at + REMINDER_RETRY_MAX_AGE_SECONDS)
+        )
         try:
             if min_delay > 0:
                 await asyncio.sleep(min_delay)
@@ -442,6 +448,57 @@ class BumpNotifyCog(commands.Cog):
                 reminder.guild_id,
                 reminder.command_type,
             )
+            if (
+                not sent_ok
+                and not self.bot.is_closed()
+                and not getattr(self.bot.storage, "is_closed", False)
+                and time.time() >= effective_deadline
+            ):
+                try:
+                    self.bot.storage.delete_bump_reminder(
+                        reminder.guild_id,
+                        reminder.command_type,
+                        expected_notify_at=reminder.notify_at,
+                    )
+                except Exception:
+                    pass
+            elif (
+                not sent_ok
+                and not self.bot.is_closed()
+                and not getattr(self.bot.storage, "is_closed", False)
+                and time.time() < effective_deadline
+            ):
+                try:
+                    latest_err = self.bot.storage.get_bump_reminder(
+                        reminder.guild_id, reminder.command_type
+                    )
+                    settings_err = self.bot.storage.get_bump_notify_settings(
+                        reminder.guild_id
+                    )
+                    if (
+                        latest_err is not None
+                        and abs(latest_err.notify_at - reminder.notify_at) <= 1e-6
+                        and _is_command_enabled(settings_err, reminder.command_type)
+                    ):
+                        target_ch_id = settings_err.channel_id or latest_err.channel_id
+                        retry_reminder = self.bot.storage.upsert_bump_reminder(
+                            reminder.guild_id,
+                            reminder.command_type,
+                            target_ch_id,
+                            latest_err.user_id,
+                            time.time() + 60.0,
+                            created_at=latest_err.created_at,
+                        )
+                        self._schedule_task(
+                            retry_reminder, retry_deadline=effective_deadline
+                        )
+                except Exception:
+                    logger.warning(
+                        "Bump/Up リマインダー例外後の再スケジュールに失敗しました (guild=%s, type=%s)",
+                        reminder.guild_id,
+                        reminder.command_type,
+                        exc_info=True,
+                    )
         finally:
             if self._tasks.get(key) is asyncio.current_task():
                 self._tasks.pop(key, None)
@@ -453,10 +510,25 @@ class BumpNotifyCog(commands.Cog):
                 channel = await self.bot.fetch_channel(reminder.channel_id)
             except (discord.NotFound, discord.Forbidden):
                 return True
-            except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+            except discord.HTTPException as exc:
+                if 400 <= getattr(exc, "status", 0) < 500 and getattr(exc, "status", 0) != 429:
+                    return True
+                return False
+            except (discord.RateLimited, aiohttp.ClientError, TimeoutError):
                 return False
 
         if not hasattr(channel, "send"):
+            return True
+        ch_guild = getattr(channel, "guild", None)
+        actual_gid = getattr(ch_guild, "id", None)
+        if ch_guild is None or (isinstance(actual_gid, int) and actual_gid != reminder.guild_id):
+            logger.warning(
+                "Bump/Up リマインダー通知先チャンネルのギルドが一致しないため破棄します "
+                "(expected_guild=%s, actual_guild=%s, channel=%s)",
+                reminder.guild_id,
+                getattr(ch_guild, "id", None),
+                reminder.channel_id,
+            )
             return True
 
         settings = self.bot.storage.get_bump_notify_settings(reminder.guild_id)
@@ -517,8 +589,27 @@ class BumpNotifyCog(commands.Cog):
                 exc,
             )
             return True
+        except discord.HTTPException as exc:
+            status = getattr(exc, "status", 0)
+            if 400 <= status < 500 and status != 429:
+                logger.warning(
+                    "Bump/Up リマインダー通知の送信が恒久エラー（HTTP %s）のため再試行を打ち切ります "
+                    "(guild=%s, channel=%s, type=%s): %s",
+                    status,
+                    reminder.guild_id,
+                    reminder.channel_id,
+                    reminder.command_type,
+                    exc,
+                )
+                return True
+            logger.warning(
+                "Bump/Up リマインダー通知の送信に一時失敗しました (guild=%s, type=%s): %s",
+                reminder.guild_id,
+                reminder.command_type,
+                exc,
+            )
+            return False
         except (
-            discord.HTTPException,
             discord.RateLimited,
             aiohttp.ClientError,
             TimeoutError,

@@ -18,7 +18,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from yajubot.config import BotConfig
-from yajubot.ratelimit import extract_retry_after
+from yajubot.ratelimit import MAX_WAITABLE_RETRY_AFTER, extract_retry_after
 from yajubot.storage import ProxyStorage, is_user_allowed_in_guild, set_configured_owner_user_id
 
 logger = logging.getLogger(__name__)
@@ -144,6 +144,7 @@ class YajuBot(commands.Bot):
             # 1GB RAM / 9000人規模環境向けにメモリ消費を抑制
             max_messages=200,
             chunk_guilds_at_startup=False,
+            max_ratelimit_timeout=MAX_WAITABLE_RETRY_AFTER,
         )
         self.config = config
         set_configured_owner_user_id(config.owner_user_id)
@@ -154,6 +155,7 @@ class YajuBot(commands.Bot):
         self.debug_next_shinkei_result: str | None = None
         self.debug_restart_requested: bool = False
         self._sync_lock = asyncio.Lock()
+        self._closing: bool = False
         self._escrow_recovery_task: asyncio.Task[tuple[int, int, int]] | None = None
 
     async def recover_pending_role_purchase_escrows(
@@ -226,7 +228,7 @@ class YajuBot(commands.Bot):
                     amount = still_pending[str(escrow_id)]
 
                 guild = self.get_guild(gid)
-                if guild is None:
+                if guild is None or getattr(guild, "unavailable", False) is True:
                     deferred += 1
                     continue
 
@@ -260,8 +262,17 @@ class YajuBot(commands.Bot):
                     deferred += 1
                     continue
 
+                if getattr(self.storage, "is_closed", False) is True or getattr(self, "_closing", False) is True:
+                    break
+
                 has_role = any(r.id == rid for r in member.roles)
                 if not has_role:
+                    if (
+                        game_type == "role_purchase"
+                        and rid not in self.storage.get_user_purchased_roles(gid, uid)
+                        and rid in self.storage.get_user_toggleable_roles(gid, uid)
+                    ):
+                        self.storage.remove_user_toggleable_roles(gid, uid, [rid])
                     self.storage.refund_single_game_escrow(escrow_id, gid, uid, amount)
                     refunded += 1
                     continue
@@ -347,15 +358,19 @@ class YajuBot(commands.Bot):
                         continue
                     plans = self.storage.get_sub_role_plans(gid)
                     plan_cost = plans.get(rid)
-                    is_invalid = (
+                    is_dangerous = (
                         latest_role is None
-                        or plan_cost is None
-                        or plan_cost <= 0
                         or rid in privileged_ids
                         or inspect_self_role(latest_role, guild=guild).is_blocked
                     )
+                    is_invalid = (
+                        is_dangerous
+                        or plan_cost is None
+                        or plan_cost <= 0
+                    )
                     if is_invalid:
-                        if latest_role is None:
+                        purchased_ids = self.storage.get_user_purchased_roles(gid, uid)
+                        if latest_role is None or (not is_dangerous and rid in purchased_ids):
                             self.storage.refund_single_game_escrow(
                                 escrow_id, gid, uid, amount
                             )
@@ -375,7 +390,7 @@ class YajuBot(commands.Bot):
                         ) as exc:
                             logger.error(
                                 "未精算サブスクロール購入の不適合ロール巻き戻しに失敗したため、"
-                                "即時期限契約を登録して返金し定期課金ループの自動剥奪に委ねます "
+                                "エスクローを保持して次回再試行・管理者確認対象とします "
                                 "(escrow_id=%s, guild=%s, user=%s, role=%s): %s",
                                 escrow_id,
                                 gid,
@@ -383,15 +398,7 @@ class YajuBot(commands.Bot):
                                 rid,
                                 exc,
                             )
-                            self.storage.complete_sub_role_purchase(
-                                gid,
-                                uid,
-                                rid,
-                                int(time.time()),
-                                escrow_id=escrow_id,
-                                refund_amount=amount,
-                            )
-                            refunded += 1
+                            deferred += 1
                             continue
                         self.storage.refund_single_game_escrow(
                             escrow_id, gid, uid, amount
@@ -422,6 +429,7 @@ class YajuBot(commands.Bot):
         return (completed, refunded, deferred)
 
     async def close(self) -> None:
+        self._closing = True
         try:
             try:
                 debug_console = getattr(self, "debug_console", None)
@@ -468,8 +476,26 @@ class YajuBot(commands.Bot):
                 _ADMIN_BACKGROUND_TASKS.clear()
             except Exception:
                 pass
+            try:
+                from yajubot.cogs.tadocoin import _ACTIVE_TATSU_MIGRATION_TASKS
+                tatsu_tasks = [t for t in list(_ACTIVE_TATSU_MIGRATION_TASKS) if not t.done()]
+                if tatsu_tasks:
+                    _, pending_tatsu = await asyncio.wait(tatsu_tasks, timeout=25.0)
+                    if pending_tatsu:
+                        logger.warning("Tatsu ポイント移行処理の完了待機（HTTP クローズ前）がタイムアウトしました。")
+            except Exception:
+                pass
             await super().close()
         finally:
+            try:
+                from yajubot.cogs.tadocoin import _ACTIVE_TATSU_MIGRATION_TASKS
+                tatsu_tasks = [t for t in list(_ACTIVE_TATSU_MIGRATION_TASKS) if not t.done()]
+                if tatsu_tasks:
+                    _, pending_tatsu = await asyncio.wait(tatsu_tasks, timeout=5.0)
+                    if pending_tatsu:
+                        logger.warning("Tatsu ポイント移行処理の完了待機（ストレージクローズ前）がタイムアウトしました。")
+            except Exception:
+                pass
             try:
                 self.storage.close()
             except Exception:

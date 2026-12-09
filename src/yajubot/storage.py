@@ -10,6 +10,7 @@ import math
 import os
 import sqlite3
 import threading
+import uuid
 import time
 import zlib
 from collections.abc import Iterator
@@ -352,6 +353,22 @@ class ProxyMessageRecord:
     deleted_at: str | None
 
 
+_SHARED_BACKUP_IO_LOCKS: dict[Path, threading.Lock] = {}
+_SHARED_BACKUP_IO_LOCKS_GUARD = threading.Lock()
+
+
+def _get_shared_backup_io_lock(path: Path | None) -> threading.Lock:
+    if path is None:
+        return threading.Lock()
+    resolved = path.resolve()
+    with _SHARED_BACKUP_IO_LOCKS_GUARD:
+        lock = _SHARED_BACKUP_IO_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _SHARED_BACKUP_IO_LOCKS[resolved] = lock
+        return lock
+
+
 class ProxyStorage:
     """1GB RAM 環境向けに最適化された SQLite ベースの永続化ストア。"""
 
@@ -385,7 +402,7 @@ class ProxyStorage:
         self._guild_settings_cache: dict[int, GuildSettings] = {}
         self._bump_settings_cache: dict[int, BumpNotifySettings] = {}
         self._lock = threading.Lock()
-        self._backup_io_lock = threading.Lock()
+        self._backup_io_lock = _get_shared_backup_io_lock(self._role_backup_path)
         self._closed = False
         self._conn = sqlite3.connect(self._db_path_str, check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
@@ -402,7 +419,8 @@ class ProxyStorage:
     def _immediate_tx_locked(self) -> Iterator[None]:
         """`self._lock` 保持下で SQLite の BEGIN IMMEDIATE トランザクションを実行する。"""
         if self._conn.in_transaction:
-            self._conn.commit()
+            logger.warning("想定外の残留トランザクションを検出したためロールバックします。")
+            self._conn.rollback()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             yield
@@ -1388,7 +1406,7 @@ class ProxyStorage:
         keep_count = max(1, int(retention_days))
         backup_dir = self._role_backup_path.parent / "role_toggle_backups"
         snapshot_path = backup_dir / f"role_toggle_backup_{target_date}.json"
-        tmp_path = backup_dir / f"role_toggle_backup_{target_date}.json.tmp"
+        tmp_path = backup_dir / f"role_toggle_backup_{target_date}.{uuid.uuid4().hex[:8]}.tmp"
 
         with self._lock:
             if self._closed:
@@ -1460,13 +1478,14 @@ class ProxyStorage:
                         (guild_id, int(role_id)),
                     )
                 else:
+                    clamped_price = min(_SQLITE_INT64_MAX, int(price))
                     self._conn.execute(
                         """
                         INSERT INTO self_role_purchase_prices (guild_id, role_id, price)
                         VALUES (?, ?, ?)
                         ON CONFLICT(guild_id, role_id) DO UPDATE SET price = excluded.price
                         """,
-                        (guild_id, int(role_id), int(price)),
+                        (guild_id, int(role_id), clamped_price),
                     )
             self._sync_role_toggle_backup_locked(
                 overwrite_purchase_prices_guild_id=guild_id
@@ -1523,19 +1542,27 @@ class ProxyStorage:
         price_paid: int = 0,
         unsubscribe_sub: bool = False,
         escrow_id: str | None = None,
-    ) -> None:
+    ) -> bool:
         """買い切りロール購入の確定（購入履歴記録・旧サブスク解除・エスクロー削除）を単一トランザクションで原子的に実行する。"""
         now_str = _now_jst_str()
         with self._lock:
             if self._closed:
-                return
+                return False
             with self._immediate_tx_locked():
+                escrow_row = None
+                if escrow_id:
+                    escrow_row = self._conn.execute(
+                        "SELECT amount FROM game_escrows WHERE escrow_id = ? AND guild_id = ? AND user_id = ?",
+                        (escrow_id, guild_id, user_id),
+                    ).fetchone()
+                    if escrow_row is None:
+                        return False
                 cur = self._conn.execute(
                     """
                     INSERT OR IGNORE INTO user_purchased_roles (guild_id, user_id, role_id, price_paid, purchased_at)
                     VALUES (?, ?, ?, ?, ?)
                     """,
-                    (guild_id, user_id, int(role_id), int(price_paid), now_str),
+                    (guild_id, user_id, int(role_id), max(0, min(_SQLITE_INT64_MAX, int(price_paid))), now_str),
                 )
                 inserted = cur.rowcount or 0
                 if unsubscribe_sub:
@@ -1543,26 +1570,22 @@ class ProxyStorage:
                         "DELETE FROM user_role_subscriptions WHERE guild_id = ? AND user_id = ? AND role_id = ?",
                         (guild_id, user_id, int(role_id)),
                     )
-                if escrow_id:
-                    escrow_row = self._conn.execute(
-                        "SELECT amount FROM game_escrows WHERE escrow_id = ?",
-                        (escrow_id,),
-                    ).fetchone()
-                    if escrow_row is not None:
-                        existing_amount = int(escrow_row["amount"])
-                        deduct_val = int(price_paid)
-                        if deduct_val > 0 and existing_amount > deduct_val:
-                            self._conn.execute(
-                                "UPDATE game_escrows SET amount = amount - ? WHERE escrow_id = ?",
-                                (deduct_val, escrow_id),
-                            )
-                        else:
-                            self._conn.execute(
-                                "DELETE FROM game_escrows WHERE escrow_id = ?",
-                                (escrow_id,),
-                            )
+                if escrow_id and escrow_row is not None:
+                    existing_amount = int(escrow_row["amount"])
+                    deduct_val = int(price_paid)
+                    if deduct_val > 0 and existing_amount > deduct_val:
+                        self._conn.execute(
+                            "UPDATE game_escrows SET amount = amount - ? WHERE escrow_id = ? AND guild_id = ? AND user_id = ?",
+                            (deduct_val, escrow_id, guild_id, user_id),
+                        )
+                    else:
+                        self._conn.execute(
+                            "DELETE FROM game_escrows WHERE escrow_id = ? AND guild_id = ? AND user_id = ?",
+                            (escrow_id, guild_id, user_id),
+                        )
             if inserted > 0:
                 self._sync_role_toggle_backup_locked()
+            return True
 
     def get_role_backup_guild_role_ids(self, guild_id: int) -> set[int]:
         """非暗号化ロールバックアップから指定サーバーで参照されている全ロールIDをスレッド安全に取得する。"""
@@ -2161,9 +2184,14 @@ class ProxyStorage:
                 if cost <= 0 or current < cost:
                     return False, current
                 existing_escrow = self._conn.execute(
-                    "SELECT amount FROM game_escrows WHERE escrow_id = ?",
+                    "SELECT amount, guild_id, user_id FROM game_escrows WHERE escrow_id = ?",
                     (escrow_id,),
                 ).fetchone()
+                if existing_escrow is not None and (
+                    int(existing_escrow["guild_id"]) != guild_id
+                    or int(existing_escrow["user_id"]) != user_id
+                ):
+                    return False, current
                 prev_escrow_amount = int(existing_escrow["amount"]) if existing_escrow is not None else 0
                 if prev_escrow_amount + cost > _SQLITE_INT64_MAX:
                     return False, current
@@ -2216,8 +2244,8 @@ class ProxyStorage:
                 return int(row["balance"]) if row is not None else 0
             with self._immediate_tx_locked():
                 escrow_row = self._conn.execute(
-                    "SELECT amount FROM game_escrows WHERE escrow_id = ?",
-                    (escrow_id,),
+                    "SELECT amount FROM game_escrows WHERE escrow_id = ? AND guild_id = ? AND user_id = ?",
+                    (escrow_id, guild_id, user_id),
                 ).fetchone()
                 row = self._conn.execute(
                     "SELECT balance FROM tadocoin_balances WHERE guild_id = ? AND user_id = ?",
@@ -2231,13 +2259,13 @@ class ProxyStorage:
                 remaining_amount = existing_amount - refund_val
                 if remaining_amount > 0:
                     self._conn.execute(
-                        "UPDATE game_escrows SET amount = ? WHERE escrow_id = ?",
-                        (remaining_amount, escrow_id),
+                        "UPDATE game_escrows SET amount = ? WHERE escrow_id = ? AND guild_id = ? AND user_id = ?",
+                        (remaining_amount, escrow_id, guild_id, user_id),
                     )
                 else:
                     self._conn.execute(
-                        "DELETE FROM game_escrows WHERE escrow_id = ?",
-                        (escrow_id,),
+                        "DELETE FROM game_escrows WHERE escrow_id = ? AND guild_id = ? AND user_id = ?",
+                        (escrow_id, guild_id, user_id),
                     )
                 if refund_val <= 0:
                     return current
@@ -2675,6 +2703,9 @@ class ProxyStorage:
         """クールダウン確認・残高加算・クールダウン記録を単一トランザクションで原子的に実行する。"""
         val = int(reward)
         current_now = time.time() if now_ts is None else float(now_ts)
+        until_val = float(cooldown_until_ts)
+        if not math.isfinite(current_now) or not math.isfinite(until_val):
+            return False, 1
         with self._lock:
             if self._closed:
                 return False, 0
@@ -2959,13 +2990,14 @@ class ProxyStorage:
                         (guild_id, role_id),
                     )
                 else:
+                    clamped_cost = min(_SQLITE_INT64_MAX, int(weekly_cost))
                     self._conn.execute(
                         """
                         INSERT INTO sub_role_plans (guild_id, role_id, weekly_cost)
                         VALUES (?, ?, ?)
                         ON CONFLICT(guild_id, role_id) DO UPDATE SET weekly_cost = excluded.weekly_cost
                         """,
-                        (guild_id, role_id, int(weekly_cost)),
+                        (guild_id, role_id, clamped_cost),
                     )
 
     def get_sub_role_plans(self, guild_id: int) -> dict[int, int]:
@@ -3004,14 +3036,22 @@ class ProxyStorage:
         escrow_id: str | None = None,
         refund_amount: int = 0,
         price_paid: int = 0,
-    ) -> None:
+    ) -> bool:
         """サブスクロール購入の確定（契約登録・エスクロー削除、または返金＋エスクロー削除）を単一トランザクションで原子的に実行する。"""
         refund_val = int(refund_amount)
         paid_val = int(price_paid)
         with self._lock:
             if self._closed:
-                return
+                return False
             with self._immediate_tx_locked():
+                escrow_row = None
+                if escrow_id:
+                    escrow_row = self._conn.execute(
+                        "SELECT amount FROM game_escrows WHERE escrow_id = ? AND guild_id = ? AND user_id = ?",
+                        (escrow_id, guild_id, user_id),
+                    ).fetchone()
+                    if escrow_row is None:
+                        return False
                 self._conn.execute(
                     """
                     INSERT INTO user_role_subscriptions (guild_id, user_id, role_id, next_billing_ts)
@@ -3021,23 +3061,19 @@ class ProxyStorage:
                     (guild_id, user_id, int(role_id), int(next_billing_ts)),
                 )
                 if escrow_id:
-                    escrow_row = self._conn.execute(
-                        "SELECT amount FROM game_escrows WHERE escrow_id = ?",
-                        (escrow_id,),
-                    ).fetchone()
                     if refund_val > 0:
                         if escrow_row is not None:
                             existing_amount = int(escrow_row["amount"])
                             actual_refund = min(refund_val, max(0, existing_amount))
                             if actual_refund > 0 and existing_amount > actual_refund:
                                 self._conn.execute(
-                                    "UPDATE game_escrows SET amount = amount - ? WHERE escrow_id = ?",
-                                    (actual_refund, escrow_id),
+                                    "UPDATE game_escrows SET amount = amount - ? WHERE escrow_id = ? AND guild_id = ? AND user_id = ?",
+                                    (actual_refund, escrow_id, guild_id, user_id),
                                 )
                             else:
                                 self._conn.execute(
-                                    "DELETE FROM game_escrows WHERE escrow_id = ?",
-                                    (escrow_id,),
+                                    "DELETE FROM game_escrows WHERE escrow_id = ? AND guild_id = ? AND user_id = ?",
+                                    (escrow_id, guild_id, user_id),
                                 )
                             if actual_refund > 0:
                                 bal_row = self._conn.execute(
@@ -3058,13 +3094,13 @@ class ProxyStorage:
                         existing_amount = int(escrow_row["amount"])
                         if paid_val > 0 and existing_amount > paid_val:
                             self._conn.execute(
-                                "UPDATE game_escrows SET amount = amount - ? WHERE escrow_id = ?",
-                                (paid_val, escrow_id),
+                                "UPDATE game_escrows SET amount = amount - ? WHERE escrow_id = ? AND guild_id = ? AND user_id = ?",
+                                (paid_val, escrow_id, guild_id, user_id),
                             )
                         else:
                             self._conn.execute(
-                                "DELETE FROM game_escrows WHERE escrow_id = ?",
-                                (escrow_id,),
+                                "DELETE FROM game_escrows WHERE escrow_id = ? AND guild_id = ? AND user_id = ?",
+                                (escrow_id, guild_id, user_id),
                             )
                 elif refund_val > 0:
                     bal_row = self._conn.execute(
@@ -3081,6 +3117,7 @@ class ProxyStorage:
                         """,
                         (guild_id, user_id, new_balance),
                     )
+            return True
 
     def unsubscribe_user_role(
         self, guild_id: int, user_id: int, role_id: int
@@ -3218,6 +3255,7 @@ class ProxyStorage:
         next_billing_ts: int,
         *,
         expected_next_billing_ts: int | None = None,
+        verify_plan: bool = False,
     ) -> tuple[str, int]:
         """残高減算と次回引き落とし日時更新を原子的に実行し、詳細ステータスを返す。
 
@@ -3255,6 +3293,13 @@ class ProxyStorage:
                     and int(sub_row["next_billing_ts"]) != int(expected_next_billing_ts)
                 ):
                     return "conflict", current
+                if verify_plan:
+                    plan_row = self._conn.execute(
+                        "SELECT weekly_cost FROM sub_role_plans WHERE guild_id = ? AND role_id = ?",
+                        (guild_id, role_id),
+                    ).fetchone()
+                    if plan_row is None or int(plan_row["weekly_cost"]) != spend:
+                        return "conflict", current
                 if current < spend:
                     return "insufficient", current
                 new_balance = current - spend

@@ -160,15 +160,14 @@ class DebugConsoleController:
     def current_cursor(self) -> int:
         return self.cursor_stack[-1]
 
+    def _untrack_future(self, done_fut: concurrent.futures.Future) -> None:
+        with self._pending_futures_lock:
+            self._pending_futures.discard(done_fut)
+
     def _track_future(self, fut: concurrent.futures.Future) -> None:
         with self._pending_futures_lock:
             self._pending_futures.add(fut)
-
-        def _cleanup(done_fut: concurrent.futures.Future) -> None:
-            with self._pending_futures_lock:
-                self._pending_futures.discard(done_fut)
-
-        fut.add_done_callback(_cleanup)
+        fut.add_done_callback(self._untrack_future)
 
     def wait_for_pending_tasks(self, timeout: float = 5.0) -> None:
         """デバッグコンソールから投入された実行中タスクの完了を待機する。"""
@@ -180,6 +179,13 @@ class DebugConsoleController:
 
     async def wait_closed(self, timeout: float = 5.0) -> None:
         """イベントループ上でデバッグコンソールから投入された実行中タスクの完了を待機し、超過分はキャンセル完了まで待つ。"""
+        with self._pending_futures_lock:
+            self.should_exit = True
+            stop_event = getattr(self, "_stop_event", None)
+            if stop_event is not None:
+                stop_event.set()
+        # 直前に run_coroutine_threadsafe で投入されたタスクが _pending_tasks に登録されるよう1ティック譲る
+        await asyncio.sleep(0)
         pending_tasks = [t for t in list(self._pending_tasks) if not t.done()]
         if pending_tasks:
             done_t, still_t = await asyncio.wait(pending_tasks, timeout=timeout)
@@ -195,20 +201,34 @@ class DebugConsoleController:
                         t.exception()
         with self._pending_futures_lock:
             pending = [f for f in self._pending_futures if not f.done()]
-        if not pending:
-            return
-        loop = asyncio.get_running_loop()
-        pairs = [(fut, asyncio.wrap_future(fut, loop=loop)) for fut in pending]
-        wrapped = [w for _, w in pairs]
-        done, pending_wrapped = await asyncio.wait(wrapped, timeout=0.05 if pending_tasks else timeout)
-        for wf in done:
-            if not wf.cancelled():
-                wf.exception()
-        if pending_wrapped:
-            for orig_fut, wf in pairs:
-                if wf in pending_wrapped:
-                    orig_fut.cancel()
-                    wf.cancel()
+        if pending:
+            loop = asyncio.get_running_loop()
+            pairs = [(fut, asyncio.wrap_future(fut, loop=loop)) for fut in pending]
+            wrapped = [w for _, w in pairs]
+            done, pending_wrapped = await asyncio.wait(
+                wrapped, timeout=0.05 if pending_tasks else timeout
+            )
+            for wf in done:
+                if not wf.cancelled():
+                    wf.exception()
+            if pending_wrapped:
+                for orig_fut, wf in pairs:
+                    if wf in pending_wrapped:
+                        orig_fut.cancel()
+                        wf.cancel()
+                done_c2, _ = await asyncio.wait(pending_wrapped, timeout=1.0)
+                for wf in done_c2:
+                    if not wf.cancelled():
+                        wf.exception()
+        # キャンセルされた run_coroutine_threadsafe 由来タスクの unwind 完了まで待機する
+        remaining_tasks = [t for t in list(self._pending_tasks) if not t.done()]
+        if remaining_tasks:
+            for t in remaining_tasks:
+                t.cancel()
+            done_rem, _ = await asyncio.wait(remaining_tasks, timeout=1.0)
+            for t in done_rem:
+                if not t.cancelled():
+                    t.exception()
 
     def _run_coro(self, coro, *, timeout: float = 15.0, cancel_on_timeout: bool = True):
         loop = getattr(self.bot, "loop", None)
@@ -225,14 +245,23 @@ class DebugConsoleController:
                 if task is not None:
                     self._pending_tasks.discard(task)
 
-        wrapped_coro = _tracked_coro()
-        try:
-            fut = asyncio.run_coroutine_threadsafe(wrapped_coro, loop)
-        except BaseException:
-            wrapped_coro.close()
-            coro.close()
-            raise
-        self._track_future(fut)
+        with self._pending_futures_lock:
+            if (
+                self.should_exit
+                or getattr(self.bot, "_closing", False) is True
+                or self.bot.is_closed() is True
+            ):
+                coro.close()
+                raise RuntimeError("Bot が終了処理中のためデバッグコマンドを実行できません。")
+            wrapped_coro = _tracked_coro()
+            try:
+                fut = asyncio.run_coroutine_threadsafe(wrapped_coro, loop)
+            except BaseException:
+                wrapped_coro.close()
+                coro.close()
+                raise
+            self._pending_futures.add(fut)
+        fut.add_done_callback(self._untrack_future)
         try:
             return fut.result(timeout=timeout)
         except TimeoutError as exc:
@@ -259,15 +288,25 @@ class DebugConsoleController:
                 if task is not None:
                     self._pending_tasks.discard(task)
 
-        wrapped_coro = _tracked_billing_coro()
-        try:
-            fut = asyncio.run_coroutine_threadsafe(wrapped_coro, loop)
-        except BaseException:
-            wrapped_coro.close()
-            coro.close()
-            self._billing_lock.release()
-            raise
-        self._track_future(fut)
+        with self._pending_futures_lock:
+            if (
+                self.should_exit
+                or getattr(self.bot, "_closing", False) is True
+                or self.bot.is_closed() is True
+            ):
+                coro.close()
+                self._billing_lock.release()
+                raise RuntimeError("Bot が終了処理中のため引き落とし処理を実行できません。")
+            wrapped_coro = _tracked_billing_coro()
+            try:
+                fut = asyncio.run_coroutine_threadsafe(wrapped_coro, loop)
+            except BaseException:
+                wrapped_coro.close()
+                coro.close()
+                self._billing_lock.release()
+                raise
+            self._pending_futures.add(fut)
+        fut.add_done_callback(self._untrack_future)
         fut.add_done_callback(lambda _f: self._billing_lock.release())
         try:
             return fut.result(timeout=timeout)
@@ -484,7 +523,7 @@ class DebugConsoleController:
 
         binjou_cog = cogs.get("BinjouCog")
         if binjou_cog is not None:
-            for attr in ("_pending_queues", "_silenced_until", "_last_nanjia_by_guild"):
+            for attr in ("_pending_queues", "_silenced_until", "_last_nanjia_by_guild", "_forbidden_until"):
                 container = getattr(binjou_cog, attr, None)
                 if isinstance(container, dict):
                     container.clear()
@@ -505,6 +544,10 @@ class DebugConsoleController:
                     lobby.stop()
             for table_view in list(_ACTIVE_POKER_TABLES):
                 if table_view.bot is self.bot and not table_view.is_closed:
+                    for task_attr in ("_turn_timer_task", "_resync_task"):
+                        task = getattr(table_view, task_attr, None)
+                        if isinstance(task, asyncio.Task) and not task.done():
+                            cancelled_tasks.append(task)
                     table_view.is_closed = True
                     table_view.stop()
         except Exception:
@@ -519,6 +562,10 @@ class DebugConsoleController:
                     lobby.stop()
             for board in list(_ACTIVE_OTHELLO_BOARDS):
                 if board.bot is self.bot and not board.game.is_aborted:
+                    for task_attr in ("_turn_timer_task", "_resync_task"):
+                        task = getattr(board, task_attr, None)
+                        if isinstance(task, asyncio.Task) and not task.done():
+                            cancelled_tasks.append(task)
                     board.game.is_aborted = True
                     board._payout_done = True
                     board.stop()
@@ -530,10 +577,11 @@ class DebugConsoleController:
             for board in list(_ACTIVE_SHINKEI_BOARDS):
                 board_bot = getattr(board, "_bot", None)
                 if board_bot is None or board_bot is self.bot:
-                    for task_attr in ("_deadline_task", "_turn_timer_task"):
+                    for task_attr in ("_deadline_task", "_turn_timer_task", "_resync_task"):
                         task = getattr(board, task_attr, None)
                         if isinstance(task, asyncio.Task) and not task.done():
                             cancelled_tasks.append(task)
+                    board.game.is_aborted = True
                     board.stop()
         except Exception:
             pass
@@ -628,6 +676,8 @@ class DebugConsoleController:
 
     def _restart_stopped_cog_loops(self) -> None:
         """全データリセット後に停止した定期監視ループを再開する。"""
+        if self.bot.is_closed() is True or getattr(self.bot, "_closing", False) is True:
+            return
         cogs = getattr(self.bot, "cogs", None)
         if not isinstance(cogs, Mapping):
             return
@@ -644,7 +694,11 @@ class DebugConsoleController:
                     w_task = watcher.get_task() if hasattr(watcher, "get_task") else None
                     if isinstance(w_task, asyncio.Task) and not w_task.done():
                         def _on_watcher_done(_t: asyncio.Task[Any]) -> None:
-                            if not self.bot.is_closed() and not watcher.is_running():
+                            if (
+                                self.bot.is_closed() is not True
+                                and getattr(self.bot, "_closing", False) is not True
+                                and not watcher.is_running()
+                            ):
                                 try:
                                     watcher.start()
                                 except Exception:
@@ -652,8 +706,13 @@ class DebugConsoleController:
                         w_task.add_done_callback(_on_watcher_done)
 
     def _action_reset_all_data(self) -> str:
-        if self.bot.is_closed() or getattr(self.bot.storage, "is_closed", False):
-            return "Bot またはストレージが既にクローズされているため実行できません。"
+        if (
+            self.should_exit
+            or getattr(self.bot, "_closing", False) is True
+            or self.bot.is_closed() is True
+            or getattr(self.bot.storage, "is_closed", False) is True
+        ):
+            return "Bot またはストレージが終了処理中または既にクローズされているため実行できません。"
         if not self._billing_lock.acquire(blocking=False):
             return "サブスク引き落とし処理が実行中のため、完了を待ってから再実行してください。"
         try:
@@ -668,6 +727,9 @@ class DebugConsoleController:
                     if billing_lock.locked():
                         return False
                     async with billing_lock:
+                        if any(not t.done() for t in list(tadocoin._ACTIVE_TATSU_MIGRATION_TASKS)):
+                            return False
+                        setattr(self.bot, "_resetting_storage", True)
                         try:
                             tasks = self._clear_loaded_cog_states()
                             if tasks:
@@ -678,13 +740,66 @@ class DebugConsoleController:
                                     )
                                 except TimeoutError:
                                     logger.warning("全データリセット時のバックグラウンドタスク停止待機がタイムアウトしました。")
+                            lifecycle_cog = self.bot.get_cog("LifecycleEvents")
+                            daily_task = getattr(lifecycle_cog, "_daily_backup_task", None)
+                            if daily_task is not None and daily_task.is_running():
+                                dt = daily_task.get_task()
+                                daily_task.cancel()
+                                if dt is not None and not dt.done():
+                                    try:
+                                        await asyncio.wait_for(asyncio.gather(dt, return_exceptions=True), timeout=2.0)
+                                    except TimeoutError:
+                                        pass
+                            setattr(
+                                self.bot,
+                                "_storage_reset_epoch",
+                                getattr(self.bot, "_storage_reset_epoch", 0) + 1,
+                            )
                             self.bot.storage.reset_all_data()
+                            # 3秒待機ウィンドウ中に割り込んだイベント由来キャッシュをリセット直後に再クリアする
+                            extra_tasks = self._clear_loaded_cog_states()
+                            if extra_tasks:
+                                try:
+                                    await asyncio.wait_for(asyncio.gather(*extra_tasks, return_exceptions=True), timeout=2.0)
+                                except TimeoutError:
+                                    pass
                         finally:
+                            setattr(self.bot, "_resetting_storage", False)
                             self._restart_stopped_cog_loops()
+                            lifecycle_cog = self.bot.get_cog("LifecycleEvents")
+                            daily_task = getattr(lifecycle_cog, "_daily_backup_task", None)
+                            if (
+                                daily_task is not None
+                                and self.bot.is_closed() is not True
+                                and getattr(self.bot, "_closing", False) is not True
+                                and getattr(lifecycle_cog, "_unloaded", False) is not True
+                            ):
+                                if not daily_task.is_running():
+                                    try:
+                                        daily_task.start()
+                                    except RuntimeError:
+                                        pass
+                                else:
+                                    rem_dt = daily_task.get_task()
+                                    if rem_dt is not None and not rem_dt.done():
+                                        def _restart_daily_after_cancel(
+                                            _fut, _dt=daily_task, _bot=self.bot, _lc=lifecycle_cog
+                                        ) -> None:
+                                            if (
+                                                _bot.is_closed() is not True
+                                                and getattr(_bot, "_closing", False) is not True
+                                                and getattr(_lc, "_unloaded", False) is not True
+                                                and not _dt.is_running()
+                                            ):
+                                                try:
+                                                    _dt.start()
+                                                except RuntimeError:
+                                                    pass
+                                        rem_dt.add_done_callback(_restart_daily_after_cancel)
                     return True
 
                 if not self._run_coro(_clear_on_loop(), timeout=10.0):
-                    return "サブスク引き落とし処理が実行中のため、完了を待ってから再実行してください。"
+                    return "サブスク引き落とし処理または Tatsu ポイント移行処理が実行中のため、完了を待ってから再実行してください。"
             else:
                 billing_lock = tadocoin._get_sub_billing_run_lock(self.bot)
                 if billing_lock.locked():
@@ -978,6 +1093,7 @@ def start_debug_console_thread(bot: YajuBot) -> tuple[threading.Thread, threadin
     _enable_windows_ansi()
     stop_event = threading.Event()
     controller = DebugConsoleController(bot)
+    controller._stop_event = stop_event
     bot.debug_console = controller
 
     def _worker() -> None:

@@ -46,10 +46,13 @@ HIGH_RISK_PERMISSION_LABELS: dict[str, str] = {
     "manage_threads": "スレッドの管理",
     "manage_nicknames": "ニックネームの管理",
     "manage_expressions": "絵文字・スタンプ等の管理",
+    "create_expressions": "絵文字・スタンプ等の作成",
     "manage_events": "イベントの管理",
+    "create_events": "イベントの作成",
     "mention_everyone": "@everyone・@here・全ロールへのメンション",
     "view_audit_log": "監査ログの表示",
     "view_guild_insights": "サーバーインサイトの表示",
+    "view_creator_monetization_analytics": "収益化アナリティクスの表示",
     "mute_members": "メンバーをミュート",
     "deafen_members": "メンバーのスピーカーをミュート",
     "move_members": "メンバーを移動",
@@ -82,6 +85,7 @@ _HIGH_RISK_CHANNEL_OVERWRITE_PERMS: tuple[str, ...] = (
     "manage_webhooks",
     "manage_threads",
     "manage_events",
+    "create_events",
     "mention_everyone",
     "mute_members",
     "deafen_members",
@@ -319,9 +323,19 @@ def resolve_user_eligible_roles(
         if role is not None and not inspect_self_role(role, guild=guild).is_blocked:
             valid_roles[rid] = role
     blocked_sub_ids = (sub_plan_ids | active_sub_ids) - purchased_ids
+    has_pending_fn = getattr(storage, "has_pending_role_purchase_escrow", None)
+    pending_escrow_ids = (
+        {
+            rid
+            for rid in valid_roles
+            if has_pending_fn(guild.id, member.id, rid)
+        }
+        if callable(has_pending_fn)
+        else set()
+    )
     eligible_ids = (
         set(valid_roles.keys()) & (current_member_role_ids | recorded_ids | purchased_ids)
-    ) - blocked_sub_ids
+    ) - blocked_sub_ids - pending_escrow_ids
 
     eligible_roles = sorted(
         (valid_roles[rid] for rid in eligible_ids),
@@ -661,11 +675,15 @@ class SelfRoleToggleView(_RoleBaseView):
                         latest_sub_plan_ids | latest_active_sub_ids
                     ) - latest_purchased_ids
                     latest_role = guild.get_role(role.id)
+                    has_pending_fn = getattr(
+                        self.bot.storage, "has_pending_role_purchase_escrow", None
+                    )
                     if (
                         latest_role is None
                         or role.id not in latest_candidate_ids
                         or role.id in latest_privileged_ids
                         or role.id in latest_blocked_sub_ids
+                        or (callable(has_pending_fn) and has_pending_fn(guild.id, member.id, role.id))
                         or inspect_self_role(latest_role, guild=guild).is_blocked
                     ):
                         continue
@@ -716,6 +734,39 @@ class SelfRoleToggleView(_RoleBaseView):
                     if getattr(self.bot.storage, "is_closed", False):
                         error_msg = "ボット終了処理中のためロール解除を中断したゾ。"
                         break
+                    latest_settings = self.bot.storage.get_guild_settings(guild.id)
+                    latest_privileged_ids = _get_privileged_role_ids(latest_settings)
+                    latest_purchased_ids = self.bot.storage.get_user_purchased_roles(
+                        guild.id, member.id
+                    )
+                    latest_sub_plan_ids = set(
+                        self.bot.storage.get_sub_role_plans(guild.id).keys()
+                    )
+                    latest_active_sub_ids = set(
+                        self.bot.storage.get_user_subscriptions(
+                            guild.id, member.id
+                        ).keys()
+                    )
+                    latest_candidate_ids = set(
+                        latest_settings.self_assignable_role_ids
+                    ) | (latest_purchased_ids & latest_sub_plan_ids)
+                    latest_blocked_sub_ids = (
+                        latest_sub_plan_ids | latest_active_sub_ids
+                    ) - latest_purchased_ids
+                    latest_role = guild.get_role(role.id)
+                    has_pending_fn = getattr(
+                        self.bot.storage, "has_pending_role_purchase_escrow", None
+                    )
+                    if (
+                        latest_role is None
+                        or role.id not in latest_candidate_ids
+                        or role.id in latest_privileged_ids
+                        or role.id in latest_blocked_sub_ids
+                        or (callable(has_pending_fn) and has_pending_fn(guild.id, member.id, role.id))
+                        or inspect_self_role(latest_role, guild=guild).is_blocked
+                    ):
+                        continue
+                    role = latest_role
                     # 通信断でロール解除だけ成功した場合の再付与権消失を防ぐため、1件ずつ履歴を先行記録する
                     was_recorded = role.id in prev_recorded
                     if not was_recorded:
@@ -1127,6 +1178,21 @@ class OneTimeRoleShopView(_RoleBaseView):
         async with _get_role_user_lock(guild.id, interaction.user.id):
             if self.is_finished():
                 return
+            if getattr(self.bot.storage, "is_closed", False):
+                try:
+                    await interaction.followup.send(
+                        "ボット終了処理中のため購入を実行できないゾ。",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                    TimeoutError,
+                ):
+                    pass
+                return
             member = await _fetch_fresh_member(
                 guild, interaction.user, allow_fallback=False
             )
@@ -1401,6 +1467,22 @@ class OneTimeRoleShopView(_RoleBaseView):
                 ):
                     pass
                 return
+            # DBクローズ中は誤剥奪・未返金応答不整合を避け、次回起動時のエスクローリカバリへ委ねる
+            if getattr(self.bot.storage, "is_closed", False):
+                try:
+                    await interaction.followup.send(
+                        "ボット終了処理中のため購入確定を中断したゾ。再起動後に自動精算されるゾ。",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                    TimeoutError,
+                ):
+                    pass
+                return
             # grant_role_safely 完了後に設定変更・特権化・危険権限化が起きていないか再検証（TOCTOU対策）
             post_settings = self.bot.storage.get_guild_settings(guild.id)
             post_privileged_ids = _get_privileged_role_ids(post_settings)
@@ -1478,7 +1560,7 @@ class OneTimeRoleShopView(_RoleBaseView):
                 return
             if grant_status == "uncertain":
                 # 通信断継続で付与成否・ロールバックとも確認できない場合は無償付与＋返金を防ぐため購入記録・サブスク解除・エスクロー削除を原子的に確定させる
-                await asyncio.to_thread(
+                completed_uncertain_ok = await asyncio.to_thread(
                     self.bot.storage.complete_one_time_role_purchase,
                     guild.id,
                     member.id,
@@ -1487,6 +1569,21 @@ class OneTimeRoleShopView(_RoleBaseView):
                     unsubscribe_sub=(rid in active_sub_ids),
                     escrow_id=(escrow_id if use_escrow else None),
                 )
+                if completed_uncertain_ok is False:
+                    try:
+                        await interaction.followup.send(
+                            "ボット終了処理中のため購入確定を完了できなかったゾ。再起動後に自動精算されるゾ。",
+                            ephemeral=True,
+                        )
+                    except (
+                        discord.NotFound,
+                        discord.HTTPException,
+                        aiohttp.ClientError,
+                        discord.RateLimited,
+                        TimeoutError,
+                    ):
+                        pass
+                    return
                 uncertain_msg = (
                     f"通信エラーにより {role.mention} の付与完了を確認できなかったゾ。"
                     "購入履歴は記録済みなので、付与されていない場合は「🏷️ ロール付け外し」から無料で付与できるゾ。"
@@ -1533,7 +1630,7 @@ class OneTimeRoleShopView(_RoleBaseView):
                     pass
                 return
 
-            await asyncio.to_thread(
+            completed_ok = await asyncio.to_thread(
                 self.bot.storage.complete_one_time_role_purchase,
                 guild.id,
                 member.id,
@@ -1542,6 +1639,21 @@ class OneTimeRoleShopView(_RoleBaseView):
                 unsubscribe_sub=(rid in active_sub_ids),
                 escrow_id=(escrow_id if use_escrow else None),
             )
+            if completed_ok is False:
+                try:
+                    await interaction.followup.send(
+                        "ボット終了処理中のため購入確定を完了できなかったゾ。再起動後に自動精算されるゾ。",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                    TimeoutError,
+                ):
+                    pass
+                return
             note = (
                 f"{role.mention} を **{price:,}** タドコインで買い切り購入したゾ！\n"
                 "以後は「🏷️ ロール付け外し」から無料で付け外しできるゾ。"

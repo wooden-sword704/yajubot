@@ -38,10 +38,15 @@ def main() -> None:
     setup_logging(config.log_level)
     logger = logging.getLogger(__name__)
 
+    prev_console_thread: object | None = None
     while True:
         logger.info("yajubot を起動しています...")
         bot = YajuBot(config)
-        console_handle = start_debug_console_thread(bot)
+        if prev_console_thread is not None and getattr(prev_console_thread, "is_alive", lambda: False)():
+            logger.warning("前回のデバッグコンソールスレッドが終了していないため、重複起動をスキップします。")
+            console_handle = None
+        else:
+            console_handle = start_debug_console_thread(bot)
         try:
             bot.run(config.token, log_handler=None)
         except discord.LoginFailure:
@@ -61,7 +66,8 @@ def main() -> None:
             if console_handle is not None:
                 thread, stop_event = console_handle
                 stop_event.set()
-                thread.join(timeout=2.0)
+                thread.join(timeout=8.0)
+                prev_console_thread = thread if thread.is_alive() else None
 
         if not getattr(bot, "debug_restart_requested", False):
             break

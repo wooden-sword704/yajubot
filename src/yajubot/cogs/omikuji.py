@@ -262,9 +262,14 @@ class OmikujiCog(commands.Cog):
                         await interaction.delete_original_response()
                     except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
                         pass
+                    err_msg = (
+                        "Bot の終了処理中のためおみくじを処理できなかったゾ。起動後にやり直してくれよな～"
+                        if getattr(self.bot.storage, "is_closed", False)
+                        else "今日はもうおみくじを引いたゾ！また明日（0:00 JST 以降）に引いてくれよな～頼むよ～"
+                    )
                     try:
                         await interaction.followup.send(
-                            "今日はもうおみくじを引いたゾ！また明日（0:00 JST 以降）に引いてくれよな～頼むよ～",
+                            err_msg,
                             ephemeral=True,
                         )
                     except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
