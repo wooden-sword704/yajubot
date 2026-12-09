@@ -373,5 +373,81 @@ class AuditFixesV4Test(unittest.IsolatedAsyncioTestCase):
         )
 
 
+    def test_is_user_allowed_in_guild_fail_closed_when_storage_closed(self) -> None:
+        from yajubot.storage import is_user_allowed_in_guild
+
+        user = MagicMock(id=12345, roles=[])
+        self.assertTrue(is_user_allowed_in_guild(user, self.storage, 1))
+        self.storage.close()
+        self.assertFalse(is_user_allowed_in_guild(user, self.storage, 1))
+
+    def test_record_user_toggleable_roles_returns_false_when_closed(self) -> None:
+        self.assertTrue(self.storage.record_user_toggleable_roles(1, 10, [100]))
+        self.storage.close()
+        self.assertFalse(self.storage.record_user_toggleable_roles(1, 10, [200]))
+
+    async def test_stage_request_timeout_send_failure_does_not_raise_unbound_local(self) -> None:
+        import discord
+        from yajubot.cogs.stage_request import StageRequestCog
+
+        bot = MagicMock()
+        bot.storage = self.storage
+        cog = StageRequestCog(bot)
+        cog.set_timeout(1, 42, 60)
+
+        stage_ch = MagicMock(spec=discord.StageChannel)
+        stage_ch.id = 999
+        stage_ch.send = AsyncMock(side_effect=TimeoutError("send failed"))
+
+        member = MagicMock()
+        member.bot = False
+        member.id = 42
+        member.guild = MagicMock(id=1)
+
+        before = MagicMock(channel=stage_ch, requested_to_speak_at=None)
+        after = MagicMock(channel=stage_ch, requested_to_speak_at=object())
+
+        # Should not raise UnboundLocalError
+        await cog.on_voice_state_update(member, before, after)
+
+    async def test_bot_close_waits_debug_console_before_super_close(self) -> None:
+        from yajubot.bot import YajuBot
+
+        events: list[str] = []
+
+        bot = YajuBot.__new__(YajuBot)
+        bot._escrow_recovery_task = None
+        bot.storage = MagicMock()
+        bot.storage.close.side_effect = lambda: events.append("storage.close")
+
+        async def _fake_wait_closed() -> None:
+            events.append("debug_console.wait_closed")
+
+        bot.debug_console = MagicMock(wait_closed=_fake_wait_closed)
+
+        async def _fake_super_close(_self) -> None:
+            events.append("super.close")
+
+        with patch("discord.ext.commands.Bot.close", new=_fake_super_close):
+            await bot.close()
+
+        self.assertEqual(
+            events,
+            ["debug_console.wait_closed", "super.close", "storage.close"],
+        )
+
+    async def test_debug_console_clear_cancels_escrow_recovery_task(self) -> None:
+        bot = MagicMock()
+        bot.storage = self.storage
+        bot.cogs = {}
+        task = asyncio.create_task(asyncio.sleep(60))
+        bot._escrow_recovery_task = task
+        ctrl = DebugConsoleController(bot)
+        cancelled = ctrl._clear_loaded_cog_states()
+        self.assertIn(task, cancelled)
+        await asyncio.gather(*cancelled, return_exceptions=True)
+        self.assertTrue(task.cancelled())
+
+
 if __name__ == "__main__":
     unittest.main()

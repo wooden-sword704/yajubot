@@ -592,6 +592,25 @@ class DebugConsoleController:
         except Exception:
             pass
         try:
+            escrow_tasks: list[asyncio.Task] = []
+            bot_escrow = getattr(self.bot, "_escrow_recovery_task", None)
+            if isinstance(bot_escrow, asyncio.Task) and not bot_escrow.done():
+                escrow_tasks.append(bot_escrow)
+            lifecycle_cog = cogs.get("LifecycleEvents")
+            if lifecycle_cog is not None:
+                lc_escrow = getattr(lifecycle_cog, "_escrow_recovery_task", None)
+                if (
+                    isinstance(lc_escrow, asyncio.Task)
+                    and not lc_escrow.done()
+                    and lc_escrow not in escrow_tasks
+                ):
+                    escrow_tasks.append(lc_escrow)
+            for task in escrow_tasks:
+                task.cancel()
+                cancelled_tasks.append(task)
+        except Exception:
+            pass
+        try:
             from yajubot.cogs.admin import _ADMIN_BACKGROUND_TASKS
             for task in list(_ADMIN_BACKGROUND_TASKS):
                 if isinstance(task, asyncio.Task) and not task.done():
@@ -649,16 +668,16 @@ class DebugConsoleController:
                     if billing_lock.locked():
                         return False
                     async with billing_lock:
-                        tasks = self._clear_loaded_cog_states()
-                        if tasks:
-                            try:
-                                await asyncio.wait_for(
-                                    asyncio.gather(*tasks, return_exceptions=True),
-                                    timeout=3.0,
-                                )
-                            except TimeoutError:
-                                logger.warning("全データリセット時のバックグラウンドタスク停止待機がタイムアウトしました。")
                         try:
+                            tasks = self._clear_loaded_cog_states()
+                            if tasks:
+                                try:
+                                    await asyncio.wait_for(
+                                        asyncio.gather(*tasks, return_exceptions=True),
+                                        timeout=3.0,
+                                    )
+                                except TimeoutError:
+                                    logger.warning("全データリセット時のバックグラウンドタスク停止待機がタイムアウトしました。")
                             self.bot.storage.reset_all_data()
                         finally:
                             self._restart_stopped_cog_loops()

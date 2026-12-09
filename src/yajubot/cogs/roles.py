@@ -571,6 +571,21 @@ class SelfRoleToggleView(_RoleBaseView):
         async with _get_role_user_lock(guild.id, interaction.user.id):
             if self.is_finished():
                 return
+            if getattr(self.bot.storage, "is_closed", False):
+                try:
+                    await interaction.followup.send(
+                        "ボット終了処理中のためロール操作を実行できないゾ。",
+                        ephemeral=True,
+                    )
+                except (
+                    discord.NotFound,
+                    discord.HTTPException,
+                    aiohttp.ClientError,
+                    discord.RateLimited,
+                    TimeoutError,
+                ):
+                    pass
+                return
             member = await _fetch_fresh_member(
                 guild, interaction.user, allow_fallback=False
             )
@@ -698,15 +713,21 @@ class SelfRoleToggleView(_RoleBaseView):
                     else set()
                 )
                 for role in to_remove:
+                    if getattr(self.bot.storage, "is_closed", False):
+                        error_msg = "ボット終了処理中のためロール解除を中断したゾ。"
+                        break
                     # 通信断でロール解除だけ成功した場合の再付与権消失を防ぐため、1件ずつ履歴を先行記録する
                     was_recorded = role.id in prev_recorded
                     if not was_recorded:
-                        await asyncio.to_thread(
+                        recorded_ok = await asyncio.to_thread(
                             self.bot.storage.record_user_toggleable_roles,
                             guild.id,
                             member.id,
                             [role.id],
                         )
+                        if not recorded_ok:
+                            error_msg = "データベース終了中のためロール解除を中断したゾ。"
+                            break
                     try:
                         await member.remove_roles(role, reason="/role によるロール解除")
                     except discord.Forbidden:

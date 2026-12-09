@@ -691,7 +691,7 @@ class StageRequestCog(commands.Cog):
                     delete_after=15,
                 )
             except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
-                view.stop()
+                pass
             return
 
         # 申請確認プロンプトを投稿（60秒で自動消去）
@@ -709,7 +709,7 @@ class StageRequestCog(commands.Cog):
                 delete_after=60,
             )
         except (discord.Forbidden, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
-            pass
+            view.stop()
 
     @app_commands.command(
         name="speaker_request",

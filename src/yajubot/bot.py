@@ -423,8 +423,18 @@ class YajuBot(commands.Bot):
 
     async def close(self) -> None:
         try:
-            await super().close()
-        finally:
+            try:
+                debug_console = getattr(self, "debug_console", None)
+                if debug_console is not None:
+                    wait_fn = getattr(debug_console, "wait_closed", None) or getattr(
+                        debug_console, "close", None
+                    )
+                    if callable(wait_fn):
+                        res = wait_fn()
+                        if asyncio.iscoroutine(res):
+                            await asyncio.wait_for(res, timeout=7.0)
+            except Exception:
+                logger.debug("デバッグコンソールの終了待機中にエラーが発生しました。", exc_info=True)
             try:
                 if (
                     self._escrow_recovery_task is not None
@@ -458,18 +468,8 @@ class YajuBot(commands.Bot):
                 _ADMIN_BACKGROUND_TASKS.clear()
             except Exception:
                 pass
-            try:
-                debug_console = getattr(self, "debug_console", None)
-                if debug_console is not None:
-                    wait_fn = getattr(debug_console, "wait_closed", None) or getattr(
-                        debug_console, "close", None
-                    )
-                    if callable(wait_fn):
-                        res = wait_fn()
-                        if asyncio.iscoroutine(res):
-                            await asyncio.wait_for(res, timeout=7.0)
-            except Exception:
-                logger.debug("デバッグコンソールの終了待機中にエラーが発生しました。", exc_info=True)
+            await super().close()
+        finally:
             try:
                 self.storage.close()
             except Exception:

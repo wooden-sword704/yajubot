@@ -2340,6 +2340,14 @@ class TatsuMigrateConfirmView(discord.ui.View):
                 return
             self._in_progress = True
             try:
+                if getattr(self.bot.storage, "is_closed", False):
+                    self.stop()
+                    await interaction.edit_original_response(
+                        content="ボット終了処理中のため Tatsu ポイント移行を中断したゾ。",
+                        embed=None,
+                        view=None,
+                    )
+                    return
                 if not is_user_allowed_in_guild(interaction.user, self.bot.storage, guild.id):
                     await interaction.followup.send(
                         "現在このサーバーでは一般ユーザーによる機能使用が制限されているゾ。",
@@ -2397,10 +2405,14 @@ class TatsuMigrateConfirmView(discord.ui.View):
                 remaining = latest_points
                 last_error: TatsuApiError | None = None
                 uncertain_transport = False
+                storage_closed = False
                 max_chunks = min(500, max(50, (latest_points + TATSU_MAX_DEDUCT_PER_REQUEST - 1) // TATSU_MAX_DEDUCT_PER_REQUEST + 2))
                 try:
                   for _ in range(max_chunks):
                     if remaining <= 0 or current_before <= 0:
+                        break
+                    if getattr(self.bot.storage, "is_closed", False):
+                        storage_closed = True
                         break
                     chunk = min(remaining, TATSU_MAX_DEDUCT_PER_REQUEST)
                     after_points: int | None = None
@@ -2486,6 +2498,14 @@ class TatsuMigrateConfirmView(discord.ui.View):
                     raise
 
                 if total_deducted <= 0:
+                    if storage_closed:
+                        self.stop()
+                        await interaction.edit_original_response(
+                            content="ボット終了処理中のため Tatsu ポイント移行を中断したゾ（ポイントは減算されていないゾ）。",
+                            embed=None,
+                            view=None,
+                        )
+                        return
                     if uncertain_transport:
                         self.stop()
                         uncertain_text = (

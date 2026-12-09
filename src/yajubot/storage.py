@@ -258,6 +258,8 @@ def is_user_allowed_in_guild(
     """一般ユーザー制限が有効な場合に、管理者以外を拒否する判定。"""
     if storage is None or guild_id is None:
         return True
+    if getattr(storage, "is_closed", False):
+        return False
     settings = storage.get_guild_settings(guild_id)
     if settings.allow_general_users:
         return True
@@ -1310,12 +1312,12 @@ class ProxyStorage:
 
     def record_user_toggleable_roles(
         self, guild_id: int, user_id: int, role_ids: list[int] | set[int]
-    ) -> None:
+    ) -> bool:
         if not role_ids:
-            return
+            return True
         with self._lock:
             if self._closed:
-                return
+                return False
             with self._immediate_tx_locked():
                 cur = self._conn.executemany(
                     """
@@ -1327,6 +1329,7 @@ class ProxyStorage:
                 inserted = cur.rowcount
             if inserted:
                 self._sync_role_toggle_backup_locked()
+            return True
 
     def remove_user_toggleable_roles(
         self, guild_id: int, user_id: int, role_ids: list[int] | set[int]
