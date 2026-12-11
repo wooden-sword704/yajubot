@@ -200,6 +200,105 @@ class ProxyMediaPermissionTest(unittest.IsolatedAsyncioTestCase):
 
         webhook.send.assert_awaited_once()
 
+    async def test_media_proxy_spoiler_and_multiple_files(self) -> None:
+        member = _make_member(46, [self.proxy_role_id])
+        interaction = self._make_interaction(member, attach_files=False)
+
+        def _make_att(name: str, payload: bytes) -> MagicMock:
+            att = MagicMock(spec=discord.Attachment)
+            att.filename = name
+            att.content_type = "image/png"
+            att.size = len(payload)
+            att.is_spoiler = MagicMock(return_value=False)
+            att.read = AsyncMock(return_value=payload)
+            return att
+
+        att1 = _make_att("a.png", b"\x89PNG" + b"\x01" * 100)
+        att2 = _make_att("b.png", b"\x89PNG" + b"\x02" * 100)
+        att3 = _make_att("c.png", b"\x89PNG" + b"\x03" * 100)
+
+        sent_message = MagicMock(spec=discord.WebhookMessage)
+        sent_message.id = 9003
+
+        webhook = MagicMock(spec=discord.Webhook)
+        webhook.send = AsyncMock(return_value=sent_message)
+        bot_user = SimpleNamespace(id=999999)
+
+        with (
+            patch.object(type(self.bot), "user", new=bot_user),
+            patch.dict(
+                ProxyCog.__init__.__globals__,
+                {
+                    "get_or_create_proxy_webhook": AsyncMock(return_value=webhook),
+                    "send_audit_log": AsyncMock(),
+                },
+            ),
+        ):
+            await self.cog.media_proxy.callback(
+                self.cog,
+                interaction,
+                file=att1,
+                file2=att2,
+                file3=att3,
+                spoiler=True,
+            )
+
+        webhook.send.assert_awaited_once()
+        sent_files = webhook.send.call_args.kwargs.get("files")
+        self.assertIsNotNone(sent_files)
+        self.assertEqual(len(sent_files), 3)
+        for df in sent_files:
+            self.assertTrue(df.spoiler)
+            self.assertTrue(df.filename.startswith("SPOILER_"))
+
+    async def test_media_proxy_rejects_single_file_over_limit(self) -> None:
+        member = _make_member(47, [self.proxy_role_id])
+        interaction = self._make_interaction(member, attach_files=True)
+
+        att1 = MagicMock(spec=discord.Attachment)
+        att1.filename = "a.png"
+        att1.content_type = "image/png"
+        att1.size = 6 * 1024 * 1024
+
+        att2 = MagicMock(spec=discord.Attachment)
+        att2.filename = "b.png"
+        att2.content_type = "image/png"
+        att2.size = 10 * 1024 * 1024 + 1
+
+        await self.cog.media_proxy.callback(
+            self.cog,
+            interaction,
+            file=att1,
+            file2=att2,
+        )
+
+        interaction.followup.send.assert_awaited_once()
+        self.assertIn("1ファイル最大 10MB", interaction.followup.send.call_args.args[0])
+
+    async def test_media_proxy_rejects_blocked_extension_in_second_file(self) -> None:
+        member = _make_member(48, [self.proxy_role_id])
+        interaction = self._make_interaction(member, attach_files=True)
+
+        att1 = MagicMock(spec=discord.Attachment)
+        att1.filename = "a.png"
+        att1.content_type = "image/png"
+        att1.size = 128
+
+        att2 = MagicMock(spec=discord.Attachment)
+        att2.filename = "evil.zip"
+        att2.content_type = "application/zip"
+        att2.size = 128
+
+        await self.cog.media_proxy.callback(
+            self.cog,
+            interaction,
+            file=att1,
+            file2=att2,
+        )
+
+        interaction.followup.send.assert_awaited_once()
+        self.assertIn("圧縮ファイル", interaction.followup.send.call_args.args[0])
+
 
 if __name__ == "__main__":
     unittest.main()

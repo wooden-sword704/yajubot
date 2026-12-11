@@ -2370,6 +2370,7 @@ class ProxyCog(commands.Cog):
         reply_content_override: str | None = None,
         mention_author: bool = True,
         file: discord.File | None = None,
+        files: list[discord.File] | None = None,
         cooldown_reserved: bool = False,
     ) -> None:
         """Webhook で代替メッセージを送信し、必要に応じて待機ボタンを再送信する。"""
@@ -2440,6 +2441,12 @@ class ProxyCog(commands.Cog):
             else:
                 allowed_mentions = discord.AllowedMentions.none()
 
+            attach_files: list[discord.File] = []
+            if files:
+                attach_files.extend(files)
+            if file is not None:
+                attach_files.append(file)
+
             send_kwargs: dict[str, Any] = {
                 "content": final_content,
                 "username": username,
@@ -2449,14 +2456,16 @@ class ProxyCog(commands.Cog):
             }
             if thread is not None:
                 send_kwargs["thread"] = thread
-            if file is not None:
-                send_kwargs["file"] = file
+            if len(attach_files) == 1:
+                send_kwargs["file"] = attach_files[0]
+            elif len(attach_files) > 1:
+                send_kwargs["files"] = attach_files
             if suppress_embeds:
                 send_kwargs["suppress_embeds"] = True
 
             async def _send_via_webhook(wh: discord.Webhook) -> discord.WebhookMessage:
-                if file is not None:
-                    file.reset()
+                for f in attach_files:
+                    f.reset()
                 return await wh.send(**send_kwargs)
 
             reset_epoch_before = getattr(self.bot, "_storage_reset_epoch", 0)
@@ -2482,8 +2491,9 @@ class ProxyCog(commands.Cog):
 
             # 暗号化ログ・返信ツリー逆引き用に DB へ記録
             recorded_content = processed_content
-            if not recorded_content and file is not None:
-                recorded_content = f"[添付ファイル: {file.filename}]"
+            if not recorded_content and attach_files:
+                file_names = ", ".join(f.filename for f in attach_files)
+                recorded_content = f"[添付ファイル: {file_names}]"
             sent_msg_id = getattr(sent_msg, "id", None)
             if (
                 isinstance(sent_msg_id, int)
@@ -2661,11 +2671,15 @@ class ProxyCog(commands.Cog):
 
     @app_commands.command(
         name="media",
-        description="画像・動画・音声・テキストをボットが代わりに送信するゾ（最大10MB）。",
+        description="画像・動画・音声・テキストをボットが代わりに送信するゾ（最大4枚・各10MB）。",
     )
     @app_commands.describe(
-        file="送信するファイル（画像・動画・音声・テキスト / 最大10MB）",
+        file="送信するファイル 1枚目（画像・動画・音声・テキスト / 各最大10MB）",
+        file2="送信するファイル 2枚目（省略可）",
+        file3="送信するファイル 3枚目（省略可）",
+        file4="送信するファイル 4枚目（省略可）",
         message="ファイルと一緒に送信するテキスト（省略可）",
+        spoiler="添付ファイルにスポイラーを付けるか（デフォルト: OFF）",
         reply_to="返信先メッセージ（候補から選択、またはメッセージID）",
         mention="返信時に相手へ通知するか（デフォルト: ON）",
     )
@@ -2674,7 +2688,11 @@ class ProxyCog(commands.Cog):
         self,
         interaction: discord.Interaction,
         file: discord.Attachment,
+        file2: discord.Attachment | None = None,
+        file3: discord.Attachment | None = None,
+        file4: discord.Attachment | None = None,
         message: app_commands.Range[str, 1, 2000] | None = None,
+        spoiler: bool = False,
         reply_to: str | None = None,
         mention: bool = True,
     ) -> None:
@@ -2701,43 +2719,49 @@ class ProxyCog(commands.Cog):
             await interaction.followup.send(str(exc), ephemeral=True)
             return
 
-        filename_lower = file.filename.lower()
-        if filename_lower.endswith(BLOCKED_MEDIA_EXTENSIONS):
-            await interaction.followup.send(
-                "圧縮ファイルや実行可能ファイル、危険・不明な形式のファイルは受け付けないゾ。",
-                ephemeral=True,
-            )
-            return
+        attachments: list[discord.Attachment] = [
+            att for att in (file, file2, file3, file4) if att is not None
+        ]
+        for att in attachments:
+            filename_lower = att.filename.lower()
+            if filename_lower.endswith(BLOCKED_MEDIA_EXTENSIONS):
+                await interaction.followup.send(
+                    "圧縮ファイルや実行可能ファイル、危険・不明な形式のファイルは受け付けないゾ。",
+                    ephemeral=True,
+                )
+                return
 
-        raw_content_type = (file.content_type or "").split(";", 1)[0].strip().lower()
-        is_blocked_mime = raw_content_type in BLOCKED_MEDIA_CONTENT_TYPES
-        has_ext = "." in filename_lower.rsplit("/", 1)[-1]
-        ext_allowed = filename_lower.endswith(ALLOWED_MEDIA_EXTENSIONS)
-        is_allowed_mime = (
-            not is_blocked_mime
-            and (
-                raw_content_type.startswith(ALLOWED_MEDIA_CONTENT_PREFIXES)
-                or raw_content_type in ALLOWED_TEXT_CONTENT_TYPES
+            raw_content_type = (att.content_type or "").split(";", 1)[0].strip().lower()
+            is_blocked_mime = raw_content_type in BLOCKED_MEDIA_CONTENT_TYPES
+            has_ext = "." in filename_lower.rsplit("/", 1)[-1]
+            ext_allowed = filename_lower.endswith(ALLOWED_MEDIA_EXTENSIONS)
+            is_allowed_mime = (
+                not is_blocked_mime
+                and (
+                    raw_content_type.startswith(ALLOWED_MEDIA_CONTENT_PREFIXES)
+                    or raw_content_type in ALLOWED_TEXT_CONTENT_TYPES
+                )
+                and (ext_allowed or not has_ext)
             )
-            and (ext_allowed or not has_ext)
-        )
-        is_allowed_ext = (
-            not raw_content_type or raw_content_type == "application/octet-stream"
-        ) and ext_allowed
+            is_allowed_ext = (
+                not raw_content_type or raw_content_type == "application/octet-stream"
+            ) and ext_allowed
 
-        if not (is_allowed_mime or is_allowed_ext):
-            await interaction.followup.send(
-                "画像・動画・音声・テキスト以外のファイル形式は受け付けないゾ。",
-                ephemeral=True,
-            )
-            return
+            if not (is_allowed_mime or is_allowed_ext):
+                await interaction.followup.send(
+                    "画像・動画・音声・テキスト以外のファイル形式は受け付けないゾ。",
+                    ephemeral=True,
+                )
+                return
 
-        if file.size > MAX_MEDIA_SIZE_BYTES:
-            await interaction.followup.send(
-                "ファイルサイズが大きすぎるゾ（最大 10MB までだゾ）。",
-                ephemeral=True,
-            )
-            return
+            if att.size > MAX_MEDIA_SIZE_BYTES:
+                await interaction.followup.send(
+                    "ファイルサイズが大きすぎるゾ（1ファイル最大 10MB までだゾ）。",
+                    ephemeral=True,
+                )
+                return
+
+        total_estimated_size = sum(att.size for att in attachments)
 
         # 10MB ダウンロード前に返信先解決と文字数上限チェックを完了させる
         reply_message: discord.Message | None = None
@@ -2789,7 +2813,7 @@ class ProxyCog(commands.Cog):
         # ダウンロードとWebhookアップロードで往復約2倍の通信量を消費する（事前予約で競合防止）
         reset_epoch_before = getattr(self.bot, "_storage_reset_epoch", 0)
         reserve_date = datetime.now(JST).strftime("%Y-%m-%d")
-        estimated_traffic = file.size * 2
+        estimated_traffic = total_estimated_size * 2
         reserved, _ = self.bot.storage.try_reserve_daily_media_traffic(
             estimated_traffic,
             DAILY_MEDIA_QUOTA_BYTES,
@@ -2819,85 +2843,89 @@ class ProxyCog(commands.Cog):
                 error_followup_msg = "現在メディア送信が混み合っているゾ。少し待ってからもう一度試してくれよな～"
 
             if sem_acquired:
-                discord_file: discord.File | None = None
+                discord_files: list[discord.File] = []
                 try:
-                    try:
-                        data = await asyncio.wait_for(file.read(), timeout=30.0)
-                    except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError) as exc:
-                        logger.warning("添付ファイルのダウンロードに失敗しました: %s", exc)
-                        error_followup_msg = "ファイルの読み込みに失敗したゾ。もう一度試してくれよな～"
-                        data = None
-
-                    if data is not None:
-                        downloaded_bytes = len(data)
-                        if len(data) > MAX_MEDIA_SIZE_BYTES:
-                            error_followup_msg = "ファイルサイズが大きすぎるゾ（最大 10MB までだゾ）。"
-                        else:
-                            actual_traffic = len(data) * 2
-                            if (
-                                getattr(self.bot, "_storage_reset_epoch", 0) == reset_epoch_before
-                                and getattr(self.bot, "_resetting_storage", False) is not True
-                            ):
-                                if actual_traffic > reserved_traffic:
-                                    extra_ok, _ = self.bot.storage.try_reserve_daily_media_traffic(
-                                        actual_traffic - reserved_traffic,
-                                        DAILY_MEDIA_QUOTA_BYTES,
-                                        date_jst=reserve_date,
-                                    )
-                                    if not extra_ok:
-                                        error_followup_msg = "本日のメディア送信通信量クォーター上限に達したため、今日はもう添付できないゾ。"
-                                    else:
-                                        reserved_traffic = actual_traffic
-                                elif actual_traffic < reserved_traffic:
-                                    self.bot.storage.adjust_daily_media_traffic(
-                                        actual_traffic - reserved_traffic,
-                                        date_jst=reserve_date,
-                                    )
-                                    reserved_traffic = actual_traffic
-
-                        if error_followup_msg is None:
-                            buf = io.BytesIO(data)
-                            del data
-                            discord_file = discord.File(
-                                buf,
-                                filename=file.filename,
-                                spoiler=file.is_spoiler(),
-                            )
-                            try:
-                                should_repost = channel.id in self._latest_launcher_ids
-                                await asyncio.wait_for(
-                                    self.send_proxy_message(
-                                        interaction=interaction,
-                                        content=message or "",
-                                        clicked_launcher=None,
-                                        repost_launcher=should_repost,
-                                        reply_message=reply_message,
-                                        reply_content_override=reply_content_override,
-                                        mention_author=mention,
-                                        file=discord_file,
-                                        cooldown_reserved=True,
-                                    ),
-                                    timeout=60.0,
-                                )
-                                sent_ok = True
-                            except ProxyError as exc:
-                                error_followup_msg = str(exc)
-                            except Exception as exc:
-                                if is_ratelimited_error(exc):
-                                    error_followup_msg = format_ratelimit_message(exc)
-                                elif isinstance(exc, (discord.HTTPException, aiohttp.ClientError, TimeoutError)):
-                                    logger.warning("メディア代替送信に失敗しました: %s", exc)
-                                    error_followup_msg = "送信ダメみたいですね（失敗）ちょっと待ってから送りなおしてくれよな～頼むよ～"
-                                else:
-                                    if pending_key and pending_data is not None and pending_key not in self._pending_replies:
-                                        self.set_pending_reply(pending_key, pending_data)
-                                    raise exc
-                        else:
-                            del data
-                finally:
-                    if discord_file is not None:
+                    for att in attachments:
                         try:
-                            discord_file.close()
+                            data = await asyncio.wait_for(att.read(), timeout=30.0)
+                        except (discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError) as exc:
+                            logger.warning("添付ファイルのダウンロードに失敗しました: %s", exc)
+                            error_followup_msg = "ファイルの読み込みに失敗したゾ。もう一度試してくれよな～"
+                            break
+
+                        downloaded_bytes += len(data)
+                        if len(data) > MAX_MEDIA_SIZE_BYTES:
+                            del data
+                            error_followup_msg = "ファイルサイズが大きすぎるゾ（1ファイル最大 10MB までだゾ）。"
+                            break
+
+                        buf = io.BytesIO(data)
+                        del data
+                        discord_files.append(
+                            discord.File(
+                                buf,
+                                filename=att.filename,
+                                spoiler=(spoiler or att.is_spoiler()),
+                            )
+                        )
+
+                    if error_followup_msg is None and discord_files:
+                        actual_traffic = downloaded_bytes * 2
+                        if (
+                            getattr(self.bot, "_storage_reset_epoch", 0) == reset_epoch_before
+                            and getattr(self.bot, "_resetting_storage", False) is not True
+                        ):
+                            if actual_traffic > reserved_traffic:
+                                extra_ok, _ = self.bot.storage.try_reserve_daily_media_traffic(
+                                    actual_traffic - reserved_traffic,
+                                    DAILY_MEDIA_QUOTA_BYTES,
+                                    date_jst=reserve_date,
+                                )
+                                if not extra_ok:
+                                    error_followup_msg = "本日のメディア送信通信量クォーター上限に達したため、今日はもう添付できないゾ。"
+                                else:
+                                    reserved_traffic = actual_traffic
+                            elif actual_traffic < reserved_traffic:
+                                self.bot.storage.adjust_daily_media_traffic(
+                                    actual_traffic - reserved_traffic,
+                                    date_jst=reserve_date,
+                                )
+                                reserved_traffic = actual_traffic
+
+                    if error_followup_msg is None and discord_files:
+                        try:
+                            should_repost = channel.id in self._latest_launcher_ids
+                            await asyncio.wait_for(
+                                self.send_proxy_message(
+                                    interaction=interaction,
+                                    content=message or "",
+                                    clicked_launcher=None,
+                                    repost_launcher=should_repost,
+                                    reply_message=reply_message,
+                                    reply_content_override=reply_content_override,
+                                    mention_author=mention,
+                                    files=discord_files,
+                                    cooldown_reserved=True,
+                                ),
+                                timeout=60.0,
+                            )
+                            sent_ok = True
+                        except ProxyError as exc:
+                            error_followup_msg = str(exc)
+                        except Exception as exc:
+                            if is_ratelimited_error(exc):
+                                error_followup_msg = format_ratelimit_message(exc)
+                            elif isinstance(exc, (discord.HTTPException, aiohttp.ClientError, TimeoutError)):
+                                logger.warning("メディア代替送信に失敗しました: %s", exc)
+                                error_followup_msg = "送信ダメみたいですね（失敗）ちょっと待ってから送りなおしてくれよな～頼むよ～"
+                            else:
+                                if pending_key and pending_data is not None and pending_key not in self._pending_replies:
+                                    self.set_pending_reply(pending_key, pending_data)
+                                raise exc
+                finally:
+                    for df in discord_files:
+                        try:
+                            df.close()
                         except Exception:
                             pass
                     self._media_semaphore.release()
