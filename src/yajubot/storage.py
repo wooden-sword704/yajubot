@@ -227,6 +227,46 @@ class GuildSettings:
     tadocoin_excluded_channels_inverted: bool = False
     allow_general_users: bool = True
     tatsu_migration_enabled: bool = True
+    fun_command_channel_ids: tuple[int, ...] = ()
+    fun_command_channels_inverted: bool = False
+
+
+def is_fun_command_allowed_in_channel(
+    settings: GuildSettings,
+    channel: object,
+) -> bool:
+    """おみくじ・お遊び系コマンドが指定チャンネルで使用可能か判定する。
+
+    - 未設定（fun_command_channel_ids が空）の場合は常に許可。
+    - 反転モード OFF（デフォルト）: 選択チャンネル（または配下のスレッド／カテゴリ）のみ許可。
+    - 反転モード ON: 選択チャンネル（または配下のスレッド／カテゴリ）を禁止。
+    """
+    if not settings.fun_command_channel_ids:
+        return True
+    configured = set(settings.fun_command_channel_ids)
+    candidate_ids: set[int] = set()
+    ch_id = getattr(channel, "id", None)
+    if isinstance(ch_id, int):
+        candidate_ids.add(ch_id)
+    parent_id = getattr(channel, "parent_id", None)
+    if isinstance(parent_id, int):
+        candidate_ids.add(parent_id)
+    try:
+        category_id = getattr(channel, "category_id", None)
+    except Exception:
+        category_id = None
+    if isinstance(category_id, int):
+        candidate_ids.add(category_id)
+    parent = getattr(channel, "parent", None)
+    if parent is not None:
+        try:
+            parent_cat_id = getattr(parent, "category_id", None)
+        except Exception:
+            parent_cat_id = None
+        if isinstance(parent_cat_id, int):
+            candidate_ids.add(parent_cat_id)
+    is_listed = bool(candidate_ids & configured)
+    return (not is_listed) if settings.fun_command_channels_inverted else is_listed
 
 
 def is_guild_bot_admin(
@@ -537,6 +577,14 @@ class ProxyStorage:
             if "tatsu_migration_enabled" not in cols:
                 cur.execute(
                     "ALTER TABLE guild_settings ADD COLUMN tatsu_migration_enabled INTEGER NOT NULL DEFAULT 1;"
+                )
+            if "fun_command_channel_ids" not in cols:
+                cur.execute(
+                    "ALTER TABLE guild_settings ADD COLUMN fun_command_channel_ids TEXT NOT NULL DEFAULT '[]';"
+                )
+            if "fun_command_channels_inverted" not in cols:
+                cur.execute(
+                    "ALTER TABLE guild_settings ADD COLUMN fun_command_channels_inverted INTEGER NOT NULL DEFAULT 0;"
                 )
 
             cur.execute(
@@ -982,7 +1030,7 @@ class ProxyStorage:
         if cached is not None:
             return cached
         row = self._conn.execute(
-            "SELECT proxy_role_ids, admin_role_ids, log_channel_id, binjou_channel_ids, binjou_probability, stage_mod_role_ids, self_assignable_role_ids, tadocoin_excluded_channel_ids, binjou_channels_inverted, tadocoin_excluded_channels_inverted, allow_general_users, tatsu_migration_enabled FROM guild_settings WHERE guild_id = ?",
+            "SELECT proxy_role_ids, admin_role_ids, log_channel_id, binjou_channel_ids, binjou_probability, stage_mod_role_ids, self_assignable_role_ids, tadocoin_excluded_channel_ids, binjou_channels_inverted, tadocoin_excluded_channels_inverted, allow_general_users, tatsu_migration_enabled, fun_command_channel_ids, fun_command_channels_inverted FROM guild_settings WHERE guild_id = ?",
             (guild_id,),
         ).fetchone()
         if row is None:
@@ -1024,6 +1072,12 @@ class ProxyStorage:
             )
         except (ValueError, TypeError):
             tadocoin_excluded_ids = ()
+        try:
+            fun_command_ids = tuple(
+                int(c) for c in json.loads(row["fun_command_channel_ids"])
+            )
+        except (ValueError, TypeError):
+            fun_command_ids = ()
         result = GuildSettings(
             guild_id=guild_id,
             proxy_role_ids=proxy_ids,
@@ -1040,6 +1094,8 @@ class ProxyStorage:
             ),
             allow_general_users=bool(row["allow_general_users"]),
             tatsu_migration_enabled=bool(row["tatsu_migration_enabled"]),
+            fun_command_channel_ids=fun_command_ids,
+            fun_command_channels_inverted=bool(row["fun_command_channels_inverted"]),
         )
         if len(self._guild_settings_cache) >= 2000:
             self._guild_settings_cache.clear()
@@ -2888,6 +2944,45 @@ class ProxyStorage:
                     VALUES (?, ?)
                     ON CONFLICT(guild_id) DO UPDATE SET
                         tadocoin_excluded_channels_inverted = excluded.tadocoin_excluded_channels_inverted
+                    """,
+                    (guild_id, 1 if inverted else 0),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
+
+    def set_fun_command_channels(
+        self, guild_id: int, channel_ids: list[int]
+    ) -> GuildSettings:
+        serialized = json.dumps(sorted(set(int(c) for c in channel_ids)))
+        with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, fun_command_channel_ids)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET
+                        fun_command_channel_ids = excluded.fun_command_channel_ids
+                    """,
+                    (guild_id, serialized),
+                )
+            self._invalidate_guild_settings_locked(guild_id)
+            return self._get_guild_settings_locked(guild_id)
+
+    def set_fun_command_channels_inverted(
+        self, guild_id: int, inverted: bool
+    ) -> GuildSettings:
+        with self._lock:
+            if self._closed:
+                return GuildSettings(guild_id=guild_id)
+            with self._immediate_tx_locked():
+                self._conn.execute(
+                    """
+                    INSERT INTO guild_settings (guild_id, fun_command_channels_inverted)
+                    VALUES (?, ?)
+                    ON CONFLICT(guild_id) DO UPDATE SET
+                        fun_command_channels_inverted = excluded.fun_command_channels_inverted
                     """,
                     (guild_id, 1 if inverted else 0),
                 )

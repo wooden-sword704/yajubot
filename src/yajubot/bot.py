@@ -19,7 +19,12 @@ from discord.ext import commands
 
 from yajubot.config import BotConfig
 from yajubot.ratelimit import MAX_WAITABLE_RETRY_AFTER, extract_retry_after
-from yajubot.storage import ProxyStorage, is_user_allowed_in_guild, set_configured_owner_user_id
+from yajubot.storage import (
+    ProxyStorage,
+    is_fun_command_allowed_in_channel,
+    is_user_allowed_in_guild,
+    set_configured_owner_user_id,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +58,43 @@ async def _send_ephemeral_error(
         logger.debug("エラー応答の送信に失敗しました（応答期限切れ等）。")
 
 
+# コマンド使用チャンネル制限の対象外とするコマンド
+# - 代理送信（プロキシ）系
+# - 管理パネル（/admin）
+# - ルーレット系（/roulette, /admin-roulette）
+# - すでに専用チャンネルで限定されているコマンド（/speaker_request）
+# - エフェメラル応答のみでチャンネルを汚さないコマンド（/role, /help, /tatsu_migrate）
+CHANNEL_RESTRICTION_EXEMPT_COMMANDS: frozenset[str] = frozenset(
+    {
+        "proxy",
+        "say",
+        "media",
+        "返信先にセット",
+        "メッセージを削除",
+        "メッセージを編集",
+        "admin",
+        "roulette",
+        "admin-roulette",
+        "speaker_request",
+        "role",
+        "help",
+        "tatsu_migrate",
+    }
+)
+
+
+def _get_root_command_name(command: object | None) -> str | None:
+    if command is None:
+        return None
+    root_parent = getattr(command, "root_parent", None)
+    if root_parent is not None:
+        name = getattr(root_parent, "name", None)
+        if isinstance(name, str):
+            return name
+    name = getattr(command, "name", None)
+    return name if isinstance(name, str) else None
+
+
 class YajuCommandTree(app_commands.CommandTree):
     """全スラッシュコマンド共通のエラーハンドリングと権限チェックを備えた CommandTree。"""
 
@@ -75,6 +117,35 @@ class YajuCommandTree(app_commands.CommandTree):
                         "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
                     )
                 return False
+            if storage is not None:
+                root_name = _get_root_command_name(interaction.command)
+                if (
+                    root_name is not None
+                    and root_name not in CHANNEL_RESTRICTION_EXEMPT_COMMANDS
+                ):
+                    settings = storage.get_guild_settings(interaction.guild_id)
+                    if not is_fun_command_allowed_in_channel(
+                        settings, interaction.channel
+                    ):
+                        if interaction.type != discord.InteractionType.autocomplete:
+                            if (
+                                not settings.fun_command_channels_inverted
+                                and settings.fun_command_channel_ids
+                            ):
+                                preview = ", ".join(
+                                    f"<#{cid}>"
+                                    for cid in settings.fun_command_channel_ids[:10]
+                                )
+                                if len(settings.fun_command_channel_ids) > 10:
+                                    preview += f" ほか {len(settings.fun_command_channel_ids) - 10} 件"
+                                msg = (
+                                    "このチャンネルではこのコマンドを使用できないゾ。\n"
+                                    f"使用可能チャンネル: {preview}"
+                                )
+                            else:
+                                msg = "このチャンネルではこのコマンドの使用が制限されているゾ。別のチャンネルで使ってくれよな～"
+                            await _send_ephemeral_error(interaction, msg)
+                        return False
         return True
 
     async def on_error(

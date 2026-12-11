@@ -178,6 +178,24 @@ def build_settings_embed(settings: GuildSettings) -> discord.Embed:
         value=excluded_text[:1024],
         inline=False,
     )
+    fun_ch_empty = "未設定（全チャンネルで使用可能）"
+    fun_ch_text = _format_id_mentions(
+        settings.fun_command_channel_ids,
+        "channel",
+        fun_ch_empty,
+    )
+    if settings.fun_command_channel_ids:
+        fun_mode_prefix = (
+            "🔁 禁止モード（選択チャンネルで使用禁止）"
+            if settings.fun_command_channels_inverted
+            else "✅ 許可モード（選択チャンネルのみ使用可）"
+        )
+        fun_ch_text = f"{fun_mode_prefix}\n{fun_ch_text}"
+    embed.add_field(
+        name="コマンド使用チャンネル制限（代理送信以外）",
+        value=fun_ch_text[:1024],
+        inline=False,
+    )
     general_state = (
         "🟢 許可（通常運用）"
         if settings.allow_general_users
@@ -391,6 +409,35 @@ def build_tadocoin_excluded_embed(settings: GuildSettings) -> discord.Embed:
         else "OFF（選択チャンネルを除外）"
     )
     embed.add_field(name="現在の例外チャンネル", value=excluded_text, inline=False)
+    embed.add_field(name="反転モード", value=mode_label, inline=False)
+    return embed
+
+
+def build_fun_command_channels_embed(settings: GuildSettings) -> discord.Embed:
+    """コマンド使用チャンネル制限（代理送信以外）設定画面用の Embed を生成する。"""
+    channels_text = _format_id_mentions(
+        settings.fun_command_channel_ids,
+        "channel",
+        "未設定（全チャンネルで使用可能）",
+    )
+    embed = discord.Embed(
+        title="🚫 コマンド使用チャンネル制限（代理送信以外）",
+        description=(
+            "おみくじ・チンポコダンス・イキスギ・各種ゲーム・翻訳など、\n"
+            "チャンネルに公開投稿するコマンドの使用チャンネルを制限するゾ。\n"
+            "※ 代理送信・ルーレット・`/speaker_request`・`/admin` および\n"
+            "　`/role`・`/help`・`/tatsu_migrate`（エフェメラル系）は対象外だゾ。\n"
+            "選択メニューは25件ずつ追加・削除できます。カテゴリを選ぶと配下の全チャンネルに適用されるゾ。\n"
+            "全件解除ボタンで制限を解除（全チャンネル使用可能）できます。"
+        ),
+        color=discord.Color.gold(),
+    )
+    mode_label = (
+        "ON（選択チャンネルで**使用禁止**）"
+        if settings.fun_command_channels_inverted
+        else "OFF（選択チャンネル**のみ**使用可能）"
+    )
+    embed.add_field(name="現在の対象チャンネル", value=channels_text, inline=False)
     embed.add_field(name="反転モード", value=mode_label, inline=False)
     return embed
 
@@ -2543,6 +2590,216 @@ class TadocoinExcludedChannelView(_AdminBaseView):
             self.stop()
 
 
+class FunCommandChannelView(_AdminBaseView):
+    """コマンド使用チャンネル制限（代理送信以外）設定 View。"""
+
+    def __init__(self, bot: YajuBot, guild_id: int) -> None:
+        super().__init__(timeout=300)
+        self.bot = bot
+        self.guild_id = guild_id
+        self.remove_selected = False
+        self._displayed_inverted = bot.storage.get_guild_settings(
+            guild_id
+        ).fun_command_channels_inverted
+
+    @discord.ui.select(
+        cls=discord.ui.ChannelSelect,
+        channel_types=[
+            discord.ChannelType.text,
+            discord.ChannelType.news,
+            discord.ChannelType.public_thread,
+            discord.ChannelType.private_thread,
+            discord.ChannelType.category,
+        ],
+        placeholder="対象にするチャンネル・カテゴリを選択",
+        min_values=0,
+        max_values=25,
+        row=0,
+    )
+    async def fun_channel_select(
+        self, interaction: discord.Interaction, select: discord.ui.ChannelSelect
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        remove_mode = self.remove_selected
+        selected_ids = [channel.id for channel in select.values]
+        await interaction.response.defer()
+        async with _get_admin_guild_lock(self.guild_id):
+            if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+                await asyncio.wait_for(
+                    interaction.followup.send("権限がないゾ。", ephemeral=True),
+                    timeout=15.0,
+                )
+                return
+            current_ids = self.bot.storage.get_guild_settings(
+                self.guild_id
+            ).fun_command_channel_ids
+            channel_ids = _merge_selected_ids(
+                current_ids,
+                selected_ids,
+                remove=remove_mode,
+            )
+            if self.is_finished() or getattr(self, "_transitioning", False):
+                return
+            settings = self.bot.storage.set_fun_command_channels(
+                self.guild_id, channel_ids
+            )
+            self._displayed_inverted = settings.fun_command_channels_inverted
+            await asyncio.wait_for(
+                interaction.edit_original_response(
+                    content=None,
+                    embed=build_fun_command_channels_embed(settings),
+                    view=self,
+                ),
+                timeout=15.0,
+            )
+
+    @discord.ui.button(
+        label="選択を追加", style=discord.ButtonStyle.secondary, row=1
+    )
+    async def toggle_selection_mode_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        if (
+            self.is_finished()
+            or getattr(self, "_transitioning", False)
+            or _get_admin_guild_lock(self.guild_id).locked()
+        ):
+            await interaction.response.defer()
+            return
+        async with _get_admin_guild_lock(self.guild_id):
+            if self.is_finished() or getattr(self, "_transitioning", False):
+                return
+            prev_mode = self.remove_selected
+            prev_label = button.label
+            self.remove_selected = not prev_mode
+            button.label = "選択を削除" if self.remove_selected else "選択を追加"
+            try:
+                current = self.bot.storage.get_guild_settings(self.guild_id)
+                self._displayed_inverted = current.fun_command_channels_inverted
+                await asyncio.wait_for(
+                    interaction.response.edit_message(
+                        content=None,
+                        embed=build_fun_command_channels_embed(current),
+                        view=self,
+                    ),
+                    timeout=15.0,
+                )
+            except Exception:
+                self.remove_selected = prev_mode
+                button.label = prev_label
+                raise
+
+    @discord.ui.button(label="全件解除", style=discord.ButtonStyle.danger, row=1)
+    async def clear_channels_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        await interaction.response.defer()
+        async with _get_admin_guild_lock(self.guild_id):
+            if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+                await asyncio.wait_for(
+                    interaction.followup.send("権限がないゾ。", ephemeral=True),
+                    timeout=15.0,
+                )
+                return
+            if self.is_finished() or getattr(self, "_transitioning", False):
+                return
+            settings = self.bot.storage.set_fun_command_channels(self.guild_id, [])
+            self._displayed_inverted = settings.fun_command_channels_inverted
+            await asyncio.wait_for(
+                interaction.edit_original_response(
+                    content=None,
+                    embed=build_fun_command_channels_embed(settings),
+                    view=self,
+                ),
+                timeout=15.0,
+            )
+
+    @discord.ui.button(
+        label="反転モード切替", emoji="🔄", style=discord.ButtonStyle.secondary, row=1
+    )
+    async def toggle_invert_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        await interaction.response.defer()
+        async with _get_admin_guild_lock(self.guild_id):
+            if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+                await asyncio.wait_for(
+                    interaction.followup.send("権限がないゾ。", ephemeral=True),
+                    timeout=15.0,
+                )
+                return
+            if self.is_finished() or getattr(self, "_transitioning", False):
+                return
+            target_inverted = not self._displayed_inverted
+            settings = self.bot.storage.set_fun_command_channels_inverted(
+                self.guild_id, target_inverted
+            )
+            self._displayed_inverted = settings.fun_command_channels_inverted
+            mode_text = (
+                "ON（選択チャンネルで**使用禁止**）"
+                if settings.fun_command_channels_inverted
+                else "OFF（選択チャンネル**のみ**使用可能）"
+            )
+            await asyncio.wait_for(
+                interaction.edit_original_response(
+                    content=f"🔄 反転モード: **{mode_text}**",
+                    embed=build_fun_command_channels_embed(settings),
+                    view=self,
+                ),
+                timeout=15.0,
+            )
+
+    @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=1)
+    async def back_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        if (
+            self.is_finished()
+            or getattr(self, "_transitioning", False)
+            or _get_admin_guild_lock(self.guild_id).locked()
+        ):
+            await interaction.response.defer()
+            return
+        settings = self.bot.storage.get_guild_settings(self.guild_id)
+        next_view = AdminPanelView(self.bot, self.guild_id)
+        self._transitioning = True
+        try:
+            await interaction.response.edit_message(
+                content=None,
+                embed=build_settings_embed(settings),
+                view=next_view,
+            )
+        except (
+            discord.NotFound,
+            discord.HTTPException,
+            aiohttp.ClientError,
+            discord.RateLimited,
+            TimeoutError,
+        ):
+            self._transitioning = False
+            next_view.stop()
+        except Exception:
+            self._transitioning = False
+            next_view.stop()
+            raise
+        else:
+            self.stop()
+
+
 class TadocoinOverrideModal(_AdminModal, title="タドコイン所持数の上書き"):
     """対象ユーザーのタドコイン所持数を入力するモーダル。"""
 
@@ -3330,6 +3587,11 @@ class AdminPanelView(_AdminBaseView):
                 value="tadocoin_excluded",
             ),
             discord.SelectOption(
+                label="コマンド使用チャンネル制限（代理送信以外）",
+                emoji="🚫",
+                value="fun_command_channels",
+            ),
+            discord.SelectOption(
                 label="ユーザータドコイン上書き設定",
                 emoji="💰",
                 value="tadocoin_override",
@@ -3401,6 +3663,9 @@ class AdminPanelView(_AdminBaseView):
             elif choice == "tadocoin_excluded":
                 next_embed = build_tadocoin_excluded_embed(settings)
                 next_view = TadocoinExcludedChannelView(self.bot, self.guild_id)
+            elif choice == "fun_command_channels":
+                next_embed = build_fun_command_channels_embed(settings)
+                next_view = FunCommandChannelView(self.bot, self.guild_id)
             elif choice == "tadocoin_override":
                 next_embed = build_tadocoin_override_embed()
                 next_view = TadocoinOverrideView(self.bot, self.guild_id)

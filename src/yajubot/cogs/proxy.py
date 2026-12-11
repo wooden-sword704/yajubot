@@ -2388,11 +2388,7 @@ class ProxyCog(commands.Cog):
                 "この機能を使う権限がないゾ。この機能はロール制限がかかっているゾ。"
             )
 
-        ensure_channel_send_permission(
-            channel,
-            interaction.user,
-            require_attach_files=(file is not None),
-        )
+        ensure_channel_send_permission(channel, interaction.user)
         suppress_embeds = _should_suppress_embeds(channel, interaction.user)
 
         prev_cooldown: tuple[float | None, float] | None = None
@@ -2700,11 +2696,7 @@ class ProxyCog(commands.Cog):
             return
 
         try:
-            ensure_channel_send_permission(
-                channel,
-                interaction.user,
-                require_attach_files=True,
-            )
+            ensure_channel_send_permission(channel, interaction.user)
         except ProxyError as exc:
             await interaction.followup.send(str(exc), ephemeral=True)
             return
