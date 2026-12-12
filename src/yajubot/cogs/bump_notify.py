@@ -90,7 +90,9 @@ _STRICT_METADATA_FALLBACK_PATTERNS: dict[str, re.Pattern[str]] = {
 
 _DEFAULT_COMMAND_IDS: dict[str, int] = {
     "bump": 947088344167366698,
-    "up": 828002256690610256,
+    "up": 1363739182672904354,
+    "dicoall": 935190259111706754,
+    "dcafe": 980136954169536525,
 }
 
 _COMMAND_LABELS: dict[str, dict[str, str]] = {
