@@ -19,8 +19,6 @@ from yajubot.storage import ProxyStorage, is_user_allowed_in_guild
 
 MULTIPLAYER_IDLE_TIMEOUT_SECONDS: float = 1800.0
 MULTIPLAYER_TURN_TIMEOUT_SECONDS: float = 120.0
-SHINKEI_REWARD_COOLDOWN_SECONDS: float = 180.0
-SHINKEI_REWARD_COOLDOWN_KEY: str = "shinkei_reward"
 
 _ACTIVE_SHINKEI_BOARDS: weakref.WeakSet[ShinkeiBoardView] = weakref.WeakSet()
 _ACTIVE_SHINKEI_AUX_VIEWS: weakref.WeakSet[discord.ui.View] = weakref.WeakSet()
@@ -97,43 +95,6 @@ def _apply_shinkei_clear_rewards(
     """クリア時のタドコイン付与と自己ベスト記録を行い、表示用テキストを返す。"""
     reward, rate_label = calculate_shinkei_reward(game.difficulty.key, game.moves)
     lines: list[str] = []
-    now_ts = time.time()
-    get_cd = getattr(storage, "get_user_cooldown", None)
-    set_cd = getattr(storage, "set_user_cooldown", None)
-
-    def _remaining_cooldown(uid: int) -> int:
-        if not callable(get_cd):
-            return 0
-        cd = get_cd(game.guild_id, uid, SHINKEI_REWARD_COOLDOWN_KEY)
-        if cd is not None and cd[0] > now_ts:
-            return max(1, int(cd[0] - now_ts))
-        return 0
-
-    atomic_grant = getattr(storage, "try_grant_cooldown_reward_atomic", None)
-
-    def _grant_with_cooldown(uid: int, amount: int) -> tuple[bool, int]:
-        if callable(atomic_grant):
-            return atomic_grant(
-                game.guild_id,
-                uid,
-                SHINKEI_REWARD_COOLDOWN_KEY,
-                amount,
-                now_ts + SHINKEI_REWARD_COOLDOWN_SECONDS,
-                now_ts=now_ts,
-            )
-        rem = _remaining_cooldown(uid)
-        if rem > 0:
-            return False, rem
-        new_bal = storage.add_tadocoin(game.guild_id, uid, amount)
-        if callable(set_cd):
-            set_cd(
-                game.guild_id,
-                uid,
-                SHINKEI_REWARD_COOLDOWN_KEY,
-                now_ts + SHINKEI_REWARD_COOLDOWN_SECONDS,
-                amount,
-            )
-        return True, new_bal
 
     if not game.is_multiplayer:
         uid = game.players[0]
@@ -141,15 +102,10 @@ def _apply_shinkei_clear_rewards(
             game.guild_id, game.difficulty.key, uid, elapsed_sec, game.moves
         )
         if reward > 0:
-            granted, val = _grant_with_cooldown(uid, reward)
-            if granted:
-                lines.append(
-                    f"<:tadocoin:1575197619569958942> **+{reward:,}** タドコイン獲得！（{rate_label} / 所持: **{val:,}**）"
-                )
-            else:
-                lines.append(
-                    f"⏳ クリア報酬クールダウン中のためタドコイン付与をスキップしたゾ（あと約 **{val}秒**）。"
-                )
+            new_bal = storage.add_tadocoin(game.guild_id, uid, reward)
+            lines.append(
+                f"<:tadocoin:1575197619569958942> **+{reward:,}** タドコイン獲得！（{rate_label} / 所持: **{new_bal:,}**）"
+            )
         if is_best:
             lines.append("🏆 **自己ベストタイム更新！**（`/leaderboard` に記録されたゾ）")
     else:
@@ -164,36 +120,21 @@ def _apply_shinkei_clear_rewards(
                 winner_pool = reward
                 loser_pool = 0
             winner_reward = winner_pool // len(winners)
-            paid_winner_mentions: list[str] = []
-            cooldown_mentions: list[str] = []
             if winner_reward > 0:
+                winner_mentions = [f"<@{uid}>" for uid in winners]
                 for uid in winners:
-                    granted, _ = _grant_with_cooldown(uid, winner_reward)
-                    if granted:
-                        paid_winner_mentions.append(f"<@{uid}>")
-                    else:
-                        cooldown_mentions.append(f"<@{uid}>")
-                if paid_winner_mentions:
-                    split_note = " / 同点山分け" if len(winners) > 1 else ""
-                    lines.append(
-                        f"<:tadocoin:1575197619569958942> 勝者 {' '.join(paid_winner_mentions)} に **+{winner_reward:,}** タドコイン！（{rate_label}{split_note}）"
-                    )
+                    storage.add_tadocoin(game.guild_id, uid, winner_reward)
+                split_note = " / 同点山分け" if len(winners) > 1 else ""
+                lines.append(
+                    f"<:tadocoin:1575197619569958942> 勝者 {' '.join(winner_mentions)} に **+{winner_reward:,}** タドコイン！（{rate_label}{split_note}）"
+                )
             loser_reward = (loser_pool // len(losers)) if losers else 0
             if loser_reward > 0 and losers:
-                paid_loser_mentions: list[str] = []
+                loser_mentions = [f"<@{uid}>" for uid in losers]
                 for uid in losers:
-                    granted, _ = _grant_with_cooldown(uid, loser_reward)
-                    if granted:
-                        paid_loser_mentions.append(f"<@{uid}>")
-                    else:
-                        cooldown_mentions.append(f"<@{uid}>")
-                if paid_loser_mentions:
-                    lines.append(
-                        f"<:tadocoin:1575197619569958942> 敗者 {' '.join(paid_loser_mentions)} に **+{loser_reward:,}** タドコイン！"
-                    )
-            if cooldown_mentions:
+                    storage.add_tadocoin(game.guild_id, uid, loser_reward)
                 lines.append(
-                    f"⏳ {' '.join(cooldown_mentions)} は報酬クールダウン中のためタドコイン付与をスキップしたゾ。"
+                    f"<:tadocoin:1575197619569958942> 敗者 {' '.join(loser_mentions)} に **+{loser_reward:,}** タドコイン！"
                 )
     return "\n".join(lines)
 

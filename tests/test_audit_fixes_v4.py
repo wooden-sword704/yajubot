@@ -185,14 +185,14 @@ class AuditFixesV4Test(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(total, 30000)
         self.assertGreater(total, 0)
 
-        # クールダウン中は 2 回目付与がスキップされる
+        # クールダウン削除後は 2 回目もそのまま付与される
         _apply_shinkei_clear_rewards(self.storage, game, 15.0)
         total_after = (
             self.storage.get_tadocoin_balance(1, 10)
             + self.storage.get_tadocoin_balance(1, 20)
             + self.storage.get_tadocoin_balance(1, 30)
         )
-        self.assertEqual(total_after, total)
+        self.assertEqual(total_after, total * 2)
 
     def test_poker_side_pot_merges_dead_money_and_bb_short_allin_min_raise(self) -> None:
         # デッドマネーによるサイドポット分断の合算確認

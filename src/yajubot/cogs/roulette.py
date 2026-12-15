@@ -94,10 +94,10 @@ def build_roulette_embed(
     if candidates:
         preview_lines = [
             f"`{i}.` {c.text} (<@{c.user_id}>)"
-            for i, c in enumerate(candidates[:20], start=1)
+            for i, c in enumerate(candidates[:15], start=1)
         ]
-        if len(candidates) > 20:
-            preview_lines.append(f"...ほか {len(candidates) - 20} 件")
+        if len(candidates) > 15:
+            preview_lines.append(f"...ほか {len(candidates) - 15} 件")
         cand_text = "\n".join(preview_lines)
         if len(cand_text) > 1000:
             cand_text = cand_text[:997] + "..."
@@ -107,6 +107,9 @@ def build_roulette_embed(
         name=f"現在の候補（{len(candidates)}件）",
         value=cand_text,
         inline=False,
+    )
+    embed.set_footer(
+        text="候補を削除するには「管理」から削除したい候補を選んでくれよな！拓也！"
     )
     return embed
 
@@ -125,6 +128,14 @@ def build_roulette_public_view(roulette_id: int, *, is_open: bool) -> discord.ui
     )
     view.add_item(
         discord.ui.Button(
+            label="全候補一覧",
+            emoji="📋",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"roulette:list:{roulette_id}",
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
             label="管理",
             emoji="⚙️",
             style=discord.ButtonStyle.secondary,
@@ -137,19 +148,29 @@ def build_roulette_public_view(roulette_id: int, *, is_open: bool) -> discord.ui
 def build_export_file(
     roulette: RouletteRecord,
     all_candidates: list[RouletteCandidateRecord],
-    winner: RouletteCandidateRecord,
+    winner: RouletteCandidateRecord | list[RouletteCandidateRecord],
     mode_name: str,
     elimination_log: list[str] | None = None,
 ) -> discord.File:
     """候補一覧と選抜結果をテキストファイルとしてエクスポートする。"""
+    winners = [winner] if isinstance(winner, RouletteCandidateRecord) else list(winner)
     lines = [
         f"=== ルーレット #{roulette.id} 結果 ===",
         f"方式: {mode_name}",
         f"オーナーID: {roulette.owner_id}",
-        f"当選候補: {winner.text} (追加者ID: {winner.user_id})",
-        "",
-        f"--- 全候補一覧 ({len(all_candidates)}件) ---",
     ]
+    if len(winners) == 1:
+        lines.append(f"当選候補: {winners[0].text} (追加者ID: {winners[0].user_id})")
+    else:
+        lines.append(f"当選候補 ({len(winners)}件):")
+        for idx, w in enumerate(winners, start=1):
+            lines.append(f"  {idx}. {w.text} (追加者ID: {w.user_id})")
+    lines.extend(
+        [
+            "",
+            f"--- 全候補一覧 ({len(all_candidates)}件) ---",
+        ]
+    )
     for idx, c in enumerate(all_candidates, start=1):
         lines.append(f"{idx}. {c.text} (追加者ID: {c.user_id})")
     if elimination_log:
@@ -932,7 +953,7 @@ class RouletteExportView(discord.ui.View):
         self,
         roulette: RouletteRecord,
         all_candidates: list[RouletteCandidateRecord],
-        winner: RouletteCandidateRecord,
+        winner: RouletteCandidateRecord | list[RouletteCandidateRecord],
         mode_name: str,
         elimination_log: list[str] | None = None,
     ) -> None:
@@ -972,7 +993,7 @@ class RouletteExportView(discord.ui.View):
 
 
 class RouletteModeSelectView(discord.ui.View):
-    """「一発選抜」か「脱落選抜」かを選ぶ View。"""
+    """最終的に残す数（1〜5個）と「一発選抜」「脱落選抜」を選ぶ View。"""
 
     def __init__(self, cog: RouletteCog, roulette_id: int) -> None:
         super().__init__(timeout=180)
@@ -980,6 +1001,52 @@ class RouletteModeSelectView(discord.ui.View):
         self.roulette_id = roulette_id
         self.lock = asyncio.Lock()
         self._chosen = False
+        self.winner_count: int = 1
+        self._winner_select = discord.ui.Select(
+            placeholder="最終的に残す数を選択（1〜5個）",
+            options=self._build_winner_count_options(),
+            row=0,
+        )
+        self._winner_select.callback = self._on_winner_count_select
+        self.add_item(self._winner_select)
+
+    def _build_winner_count_options(self) -> list[discord.SelectOption]:
+        return [
+            discord.SelectOption(
+                label=f"最終的に {i}個 残す",
+                value=str(i),
+                default=(i == self.winner_count),
+            )
+            for i in range(1, 6)
+        ]
+
+    async def _on_winner_count_select(self, interaction: discord.Interaction) -> None:
+        if interaction.guild_id is not None and not is_user_allowed_in_guild(
+            interaction.user, self.cog.bot.storage, interaction.guild_id
+        ):
+            await interaction.response.send_message(
+                "現在、管理者のみ Bot を使用できるよう制限されているゾ。",
+                ephemeral=True,
+            )
+            return
+        values = interaction.data.get("values", []) if interaction.data else []
+        if not values:
+            await interaction.response.defer()
+            return
+        try:
+            count = int(values[0])
+        except (ValueError, TypeError):
+            await interaction.response.defer()
+            return
+        if not (1 <= count <= 5):
+            await interaction.response.defer()
+            return
+        self.winner_count = count
+        self._winner_select.options = self._build_winner_count_options()
+        try:
+            await interaction.response.edit_message(view=self)
+        except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+            pass
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.guild_id is not None and not is_user_allowed_in_guild(
@@ -992,7 +1059,7 @@ class RouletteModeSelectView(discord.ui.View):
             return False
         return True
 
-    @discord.ui.button(label="一発選抜", emoji="🎯", style=discord.ButtonStyle.primary)
+    @discord.ui.button(label="一発選抜", emoji="🎯", style=discord.ButtonStyle.primary, row=1)
     async def one_shot(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
@@ -1085,13 +1152,36 @@ class RouletteModeSelectView(discord.ui.View):
                     pass
                 return
 
-            winner = random.choice(candidates)
+            if len(candidates) < self.winner_count:
+                self.cog.bot.storage.set_roulette_status(
+                    self.roulette_id, rollback_status
+                )
+                try:
+                    await interaction.edit_original_response(
+                        content=f"候補が {len(candidates)} 件しかないため、{self.winner_count} 個を選抜できません。",
+                        view=None,
+                    )
+                except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
+                    pass
+                return
+
+            winners = random.sample(candidates, self.winner_count)
+            if len(winners) == 1:
+                result_desc = f"選ばれたのは… **{winners[0].text}** (<@{winners[0].user_id}>) です！"
+                mode_name = "一発選抜"
+            else:
+                winner_lines = "\n".join(
+                    f"`{i}.` **{w.text}** (<@{w.user_id}>)"
+                    for i, w in enumerate(winners, start=1)
+                )
+                result_desc = f"選ばれたのは以下の **{len(winners)}件** です！\n{winner_lines}"
+                mode_name = f"一発選抜（{len(winners)}個）"
             embed = discord.Embed(
                 title=f"🎉 ルーレット #{roulette.id} 結果",
-                description=f"選ばれたのは… **{winner.text}** (<@{winner.user_id}>) です！",
+                description=result_desc,
                 color=discord.Color.gold(),
             )
-            export_view = RouletteExportView(roulette, candidates, winner, "一発選抜")
+            export_view = RouletteExportView(roulette, candidates, winners, mode_name)
             channel = await self.cog._resolve_channel(roulette.channel_id)
             if not isinstance(channel, _ROULETTE_MESSAGEABLE_CHANNEL_TYPES):
                 export_view.stop()
@@ -1143,7 +1233,7 @@ class RouletteModeSelectView(discord.ui.View):
         except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
             pass
 
-    @discord.ui.button(label="脱落選抜", emoji="🔥", style=discord.ButtonStyle.danger)
+    @discord.ui.button(label="脱落選抜", emoji="🔥", style=discord.ButtonStyle.danger, row=1)
     async def elimination(
         self, interaction: discord.Interaction, button: discord.ui.Button
     ) -> None:
@@ -1189,10 +1279,15 @@ class RouletteModeSelectView(discord.ui.View):
                 return
             self._chosen = True
             self.stop()
-        count_view = RouletteEliminationCountView(self.cog, self.roulette_id)
+        count_view = RouletteEliminationCountView(
+            self.cog, self.roulette_id, winner_count=self.winner_count
+        )
         try:
             await interaction.response.edit_message(
-                content="1回の続行で脱落させる数（最大5個）を選択してくれよな～頼むよ～オッスお願いしまーす",
+                content=(
+                    f"最終的に残す数: **{self.winner_count}個**\n"
+                    "1回の続行で脱落させる数（最大5個）を選択してくれよな～頼むよ～オッスお願いしまーす"
+                ),
                 view=count_view,
             )
         except _resp_errs:
@@ -1202,10 +1297,13 @@ class RouletteModeSelectView(discord.ui.View):
 class RouletteEliminationCountView(discord.ui.View):
     """脱落選抜の1回あたり脱落数（1〜5個）を選択する View。"""
 
-    def __init__(self, cog: RouletteCog, roulette_id: int) -> None:
+    def __init__(
+        self, cog: RouletteCog, roulette_id: int, *, winner_count: int = 1
+    ) -> None:
         super().__init__(timeout=180)
         self.cog = cog
         self.roulette_id = roulette_id
+        self.winner_count = max(1, min(5, winner_count))
         self.lock = asyncio.Lock()
         self._chosen = False
         options = [
@@ -1313,13 +1411,13 @@ class RouletteEliminationCountView(discord.ui.View):
             candidates = self.cog.bot.storage.list_roulette_candidates(
                 self.roulette_id
             )
-            if len(candidates) < 2:
+            if len(candidates) <= self.winner_count:
                 self.cog.bot.storage.set_roulette_status(
                     self.roulette_id, rollback_status
                 )
                 try:
                     await interaction.edit_original_response(
-                        content="脱落選抜には最低2件の候補が必要です。お兄さん許して～",
+                        content=f"脱落選抜で {self.winner_count} 個残すには最低 {self.winner_count + 1} 件の候補が必要です。お兄さん許して～",
                         view=None,
                     )
                 except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
@@ -1327,7 +1425,11 @@ class RouletteEliminationCountView(discord.ui.View):
                 return
 
             view = RouletteEliminationStepView(
-                self.cog, roulette, candidates, step_count=step_count
+                self.cog,
+                roulette,
+                candidates,
+                step_count=step_count,
+                winner_count=self.winner_count,
             )
             channel = await self.cog._resolve_channel(roulette.channel_id)
             if not isinstance(channel, _ROULETTE_MESSAGEABLE_CHANNEL_TYPES):
@@ -1377,9 +1479,14 @@ class RouletteEliminationCountView(discord.ui.View):
                 return
 
         await self.cog.refresh_roulette_message(self.roulette_id)
+        start_detail = (
+            f"{step_count}個ずつ"
+            if self.winner_count == 1
+            else f"{step_count}個ずつ・最終{self.winner_count}個残し"
+        )
         try:
             await interaction.edit_original_response(
-                content=f"脱落選抜（{step_count}個ずつ）を開始しました！チャンネルの「続行」ボタンで進めてくれよな～頼むよ～",
+                content=f"脱落選抜（{start_detail}）を開始しました！チャンネルの「続行」ボタンで進めてくれよな～頼むよ～",
                 view=None,
             )
         except (discord.NotFound, discord.HTTPException, discord.RateLimited, aiohttp.ClientError, TimeoutError):
@@ -1396,6 +1503,7 @@ class RouletteEliminationStepView(discord.ui.View):
         candidates: list[RouletteCandidateRecord],
         *,
         step_count: int,
+        winner_count: int = 1,
         all_candidates: list[RouletteCandidateRecord] | None = None,
         elimination_log: list[str] | None = None,
         step_lock: asyncio.Lock | None = None,
@@ -1406,6 +1514,7 @@ class RouletteEliminationStepView(discord.ui.View):
         self.all_candidates = list(all_candidates) if all_candidates is not None else list(candidates)
         self.remaining = list(candidates)
         self.step_count = step_count
+        self.winner_count = max(1, min(5, winner_count))
         self.elimination_log: list[str] = list(elimination_log) if elimination_log is not None else []
         self._step_lock = step_lock if step_lock is not None else asyncio.Lock()
         self._message: discord.Message | discord.PartialMessage | None = None
@@ -1434,7 +1543,7 @@ class RouletteEliminationStepView(discord.ui.View):
     async def on_timeout(self) -> None:
         async with self._step_lock:
             async with self.cog._get_roulette_lock(self.roulette.id):
-                if self._closed or len(self.remaining) <= 1:
+                if self._closed or len(self.remaining) <= self.winner_count:
                     return
                 self._closed = True
                 self.stop()
@@ -1471,14 +1580,19 @@ class RouletteEliminationStepView(discord.ui.View):
                         )
 
     def build_status_embed(self, latest_eliminated: list[RouletteCandidateRecord] | None = None) -> discord.Embed:
+        desc_detail = (
+            f"1回あたり最大 {self.step_count}個 脱落"
+            if self.winner_count == 1
+            else f"最終 **{self.winner_count}個** 残し / 1回あたり最大 {self.step_count}個 脱落"
+        )
         embed = discord.Embed(
             title=f"🔥 ルーレット #{self.roulette.id} 脱落選抜中",
-            description=f"残り候補: **{len(self.remaining)}件**（1回あたり最大 {self.step_count}個 脱落）",
+            description=f"残り候補: **{len(self.remaining)}件**（{desc_detail}）",
             color=discord.Color.orange(),
         )
         if latest_eliminated:
             elim_text = "\n".join(
-                f"💀 {c.text} (<@{c.user_id}>)" for c in latest_eliminated
+                f"{c.text} (<@{c.user_id}>)" for c in latest_eliminated
             )
             if len(elim_text) > 1000:
                 elim_text = elim_text[:997] + "..."
@@ -1553,7 +1667,7 @@ class RouletteEliminationStepView(discord.ui.View):
                 return
             if self._message is None and interaction.message is not None:
                 self._message = interaction.message
-            if self._closed or self.is_finished() or len(self.remaining) <= 1:
+            if self._closed or self.is_finished() or len(self.remaining) <= self.winner_count:
                 return
             if not is_admin:
                 step_channel = (
@@ -1590,25 +1704,35 @@ class RouletteEliminationStepView(discord.ui.View):
 
             prev_remaining = list(self.remaining)
             prev_log_len = len(self.elimination_log)
-            num_to_elim = min(self.step_count, len(self.remaining) - 1)
+            num_to_elim = min(self.step_count, len(self.remaining) - self.winner_count)
             eliminated = random.sample(self.remaining, num_to_elim)
             elim_ids = {c.id for c in eliminated}
             self.remaining = [c for c in self.remaining if c.id not in elim_ids]
             for c in eliminated:
                 self.elimination_log.append(f"脱落: {c.text} (追加者ID: {c.user_id})")
 
-            if len(self.remaining) == 1:
-                winner = self.remaining[0]
+            if len(self.remaining) <= self.winner_count:
+                winners = list(self.remaining)
+                if len(winners) == 1:
+                    result_desc = f"**{winners[0].text}** (<@{winners[0].user_id}>)に決まったゾ。たまげたなあ"
+                    mode_name = f"脱落選抜（{self.step_count}個ずつ）"
+                else:
+                    winner_lines = "\n".join(
+                        f"`{i}.` **{w.text}** (<@{w.user_id}>)"
+                        for i, w in enumerate(winners, start=1)
+                    )
+                    result_desc = f"以下の **{len(winners)}件** に決まったゾ。たまげたなあ\n{winner_lines}"
+                    mode_name = f"脱落選抜（{self.step_count}個ずつ・最終{self.winner_count}個）"
                 embed = discord.Embed(
                     title=f"ルーレット #{self.roulette.id} 結果",
-                    description=f"**{winner.text}** (<@{winner.user_id}>)に決まったゾ。たまげたなあ",
+                    description=result_desc,
                     color=discord.Color.gold(),
                 )
                 export_view = RouletteExportView(
                     self.roulette,
                     self.all_candidates,
-                    winner,
-                    f"脱落選抜（{self.step_count}個ずつ）",
+                    winners,
+                    mode_name,
                     self.elimination_log,
                 )
                 try:
@@ -1645,6 +1769,7 @@ class RouletteEliminationStepView(discord.ui.View):
                     self.roulette,
                     self.remaining,
                     step_count=self.step_count,
+                    winner_count=self.winner_count,
                     all_candidates=self.all_candidates,
                     elimination_log=self.elimination_log,
                     step_lock=self._step_lock,
@@ -1924,13 +2049,14 @@ class RouletteCog(commands.Cog):
             )
             return
         view = RouletteModeSelectView(self, roulette_id)
+        prompt_text = "最終的に残す数（1〜5個）と選抜方式を選択してくれよな～頼むよ～"
         if interaction.response.is_done():
             await interaction.followup.send(
-                "選抜方式を選択してくれよな～頼むよ～", view=view, ephemeral=True
+                prompt_text, view=view, ephemeral=True
             )
         else:
             await interaction.response.send_message(
-                "選抜方式を選択してくれよな～頼むよ～", view=view, ephemeral=True
+                prompt_text, view=view, ephemeral=True
             )
 
     @tasks.loop(seconds=15)
@@ -2032,6 +2158,39 @@ class RouletteCog(commands.Cog):
                 await interaction.response.send_modal(
                     RouletteAddCandidateModal(self, roulette_id)
                 )
+            except _resp_errs:
+                pass
+        elif action == "list":
+            candidates = self.bot.storage.list_roulette_candidates(roulette_id)
+            if not candidates:
+                try:
+                    await interaction.response.send_message(
+                        "（まだ候補が）ないです", ephemeral=True
+                    )
+                except _resp_errs:
+                    pass
+                return
+            lines = [
+                f"{i}. {c.text} (<@{c.user_id}>)"
+                for i, c in enumerate(candidates, start=1)
+            ]
+            text = "\n".join(lines)
+            try:
+                if len(text) <= 1900:
+                    await interaction.response.send_message(
+                        f"**全候補一覧（{len(candidates)}件）**\n{text}",
+                        ephemeral=True,
+                    )
+                else:
+                    file = discord.File(
+                        io.BytesIO(text.encode("utf-8")),
+                        filename=f"roulette_{roulette.id}_candidates.txt",
+                    )
+                    await interaction.response.send_message(
+                        content=f"全候補一覧（{len(candidates)}件）をファイルで送信します。",
+                        file=file,
+                        ephemeral=True,
+                    )
             except _resp_errs:
                 pass
         elif action == "manage":
