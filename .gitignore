@@ -23,6 +23,8 @@ dist/
 htmlcov/
 
 # ログ・一時ファイル・ローカルDB/暗号鍵
+backups/
+*.7z
 logs/
 data/
 *.log
