@@ -378,7 +378,7 @@ def resolve_user_eligible_roles(
         role = guild.get_role(rid)
         if role is not None and not inspect_self_role(role, guild=guild).is_blocked:
             valid_roles[rid] = role
-    blocked_sub_ids = (sub_plan_ids | active_sub_ids) - purchased_ids
+    blocked_sub_ids = active_sub_ids - purchased_ids
     has_pending_fn = getattr(storage, "has_pending_role_purchase_escrow", None)
     pending_escrow_ids = (
         {
@@ -728,8 +728,8 @@ class SelfRoleToggleView(_RoleBaseView):
                         latest_settings.self_assignable_role_ids
                     ) | (latest_purchased_ids & latest_sub_plan_ids)
                     latest_blocked_sub_ids = (
-                        latest_sub_plan_ids | latest_active_sub_ids
-                    ) - latest_purchased_ids
+                        latest_active_sub_ids - latest_purchased_ids
+                    )
                     latest_role = guild.get_role(role.id)
                     has_pending_fn = getattr(
                         self.bot.storage, "has_pending_role_purchase_escrow", None
@@ -807,8 +807,8 @@ class SelfRoleToggleView(_RoleBaseView):
                         post_settings.self_assignable_role_ids
                     ) | (post_purchased_ids & post_sub_plan_ids)
                     post_blocked_sub_ids = (
-                        post_sub_plan_ids | post_active_sub_ids
-                    ) - post_purchased_ids
+                        post_active_sub_ids - post_purchased_ids
+                    )
                     post_role = guild.get_role(role.id)
                     if (
                         post_role is None
@@ -876,8 +876,8 @@ class SelfRoleToggleView(_RoleBaseView):
                         latest_settings.self_assignable_role_ids
                     ) | (latest_purchased_ids & latest_sub_plan_ids)
                     latest_blocked_sub_ids = (
-                        latest_sub_plan_ids | latest_active_sub_ids
-                    ) - latest_purchased_ids
+                        latest_active_sub_ids - latest_purchased_ids
+                    )
                     latest_role = guild.get_role(role.id)
                     has_pending_fn = getattr(
                         self.bot.storage, "has_pending_role_purchase_escrow", None

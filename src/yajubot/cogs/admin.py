@@ -1121,7 +1121,6 @@ class SelfRoleConfirmView(_AdminBaseView):
                     | set(cur_settings.stage_mod_role_ids)
                     | set(cur_settings.proxy_role_ids)
                 )
-                sub_plan_ids = set(self.bot.storage.get_sub_role_plans(self.guild_id).keys())
                 fresh_bot = await _fetch_fresh_bot_member(guild)
                 valid_pending_role_ids: list[int] = []
                 for rid in self.pending_role_ids:
@@ -1131,12 +1130,6 @@ class SelfRoleConfirmView(_AdminBaseView):
                     if rid in privileged_ids:
                         await asyncio.wait_for(interaction.followup.send(
                             f"{role.mention} は Bot 管理・モデレーター・発信許可ロールに指定されているため設定できないゾ。",
-                            ephemeral=True,
-                        ), timeout=15.0)
-                        return
-                    if rid in sub_plan_ids:
-                        await asyncio.wait_for(interaction.followup.send(
-                            f"{role.mention} はサブスクロールに設定されているため付け外し対象には設定できないゾ。",
                             ephemeral=True,
                         ), timeout=15.0)
                         return
@@ -1796,7 +1789,6 @@ class SelfRoleSettingView(_AdminBaseView):
                 | set(cur_settings.stage_mod_role_ids)
                 | set(cur_settings.proxy_role_ids)
             )
-            sub_plan_ids = set(self.bot.storage.get_sub_role_plans(self.guild_id).keys())
             blocked_messages: list[str] = []
             warning_roles: list[tuple[discord.Role, list[str]]] = []
             if remove_mode and guild is not None:
@@ -1822,11 +1814,6 @@ class SelfRoleSettingView(_AdminBaseView):
                     if role.id in privileged_ids:
                         blocked_messages.append(
                             f"• {role.mention}: Bot 管理・モデレーター・発信許可ロールに設定されているため対象にできないゾ。"
-                        )
-                        continue
-                    if role.id in sub_plan_ids:
-                        blocked_messages.append(
-                            f"• {role.mention}: サブスクロールに設定されているため付け外し対象には設定できないゾ。"
                         )
                         continue
                     inspection = inspect_self_role(role, guild=guild)
@@ -3019,12 +3006,6 @@ class SubRoleCostModal(_AdminModal, title="サブスクロール週額の設定"
                         ephemeral=True,
                     ), timeout=15.0)
                     return
-                if fresh_role.id in cur_settings.self_assignable_role_ids:
-                    await asyncio.wait_for(interaction.followup.send(
-                        f"{fresh_role.mention} は付け外し可能ロールに設定されているためサブスクロールに設定できないゾ。",
-                        ephemeral=True,
-                    ), timeout=15.0)
-                    return
                 fresh_bot = await _fetch_fresh_bot_member(guild) if guild is not None else None
                 fresh_role = guild.get_role(self.role.id) if guild is not None else fresh_role
                 if fresh_role is None:
@@ -3184,13 +3165,6 @@ class SubRoleConfirmView(_AdminBaseView):
                         ephemeral=True,
                     ), timeout=15.0)
                     return
-                if fresh_role.id in cur_settings.self_assignable_role_ids:
-                    self.stop()
-                    await asyncio.wait_for(interaction.followup.send(
-                        f"{fresh_role.mention} は付け外し可能ロールに設定されているためサブスクロールに設定できないゾ。",
-                        ephemeral=True,
-                    ), timeout=15.0)
-                    return
                 inspection = inspect_self_role(fresh_role, guild=guild)
                 if inspection.is_blocked:
                     self.stop()
@@ -3279,12 +3253,6 @@ class SubRolePlanView(_AdminBaseView):
             if role.id in privileged_ids:
                 await interaction.response.send_message(
                     f"{role.mention} は Bot 管理・モデレーター・発信許可ロールに指定されているためサブスクロールに設定できないゾ。",
-                    ephemeral=True,
-                )
-                return
-            if role.id in cur_settings.self_assignable_role_ids:
-                await interaction.response.send_message(
-                    f"{role.mention} は付け外し可能ロールに設定されているためサブスクロールに設定できないゾ。",
                     ephemeral=True,
                 )
                 return

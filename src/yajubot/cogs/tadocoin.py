@@ -1411,7 +1411,10 @@ async def process_sub_role_billing(
                     break
 
                 if is_orphaned_plan or is_disallowed_role:
-                    if any(r.id == rid for r in member.roles):
+                    is_purchased = rid in bot.storage.get_user_purchased_roles(gid, uid)
+                    if (is_disallowed_role or not is_purchased) and any(
+                        r.id == rid for r in member.roles
+                    ):
                         try:
                             await asyncio.wait_for(
                                 member.remove_roles(
@@ -1629,7 +1632,10 @@ async def revoke_deleted_sub_role(
                 return
             if role_id in bot.storage.get_sub_role_plans(gid):
                 return
-            if any(r.id == rid for r in member.roles):
+            if (
+                rid not in bot.storage.get_user_purchased_roles(gid, uid)
+                and any(r.id == rid for r in member.roles)
+            ):
                 try:
                     await asyncio.wait_for(
                         member.remove_roles(role, reason="サブスクロールプラン削除のため解除"),

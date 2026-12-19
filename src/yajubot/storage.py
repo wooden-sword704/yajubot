@@ -1897,18 +1897,13 @@ class ProxyStorage:
                             continue
 
                         cur_gs = self._get_guild_settings_locked(gid)
-                        sub_plan_rows = self._conn.execute(
-                            "SELECT role_id FROM sub_role_plans WHERE guild_id = ?",
-                            (gid,),
-                        ).fetchall()
-                        sub_plan_ids = {int(r["role_id"]) for r in sub_plan_rows}
                         privileged_or_excluded = (
                             set(cur_gs.admin_role_ids)
                             | set(cur_gs.stage_mod_role_ids)
                             | set(cur_gs.proxy_role_ids)
                             | extra_excluded
                         )
-                        blocked_rids = privileged_or_excluded | sub_plan_ids
+                        blocked_rids = privileged_or_excluded
 
                         raw_self_roles = gdata.get("self_assignable_role_ids", [])
                         if isinstance(raw_self_roles, list) and raw_self_roles:
