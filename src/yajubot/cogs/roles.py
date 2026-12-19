@@ -447,22 +447,31 @@ def build_user_role_panel_embed(
         ),
         color=discord.Color.blurple(),
     )
-    lines: list[str] = []
-    used_len = 0
-    for role in eligible_roles:
-        line = f"{'✅' if role.id in current_role_ids else '⬜'} {role.mention}"
-        next_len = used_len + len(line) + (1 if lines else 0)
-        if next_len > 950:
-            break
-        lines.append(line)
-        used_len = next_len
-    if lines and len(lines) < len(eligible_roles):
-        lines.append(f"ほか {len(eligible_roles) - len(lines)} 件")
-    embed.add_field(
-        name="付け外し可能なロール",
-        value="\n".join(lines) if lines else "なし",
-        inline=False,
-    )
+    if not eligible_roles:
+        embed.add_field(name="付け外し可能なロール", value="なし", inline=False)
+    else:
+        chunks: list[str] = []
+        cur_lines: list[str] = []
+        cur_len = 0
+        for role in eligible_roles:
+            line = f"{'✅' if role.id in current_role_ids else '⬜'} {role.mention}"
+            next_len = cur_len + len(line) + (1 if cur_lines else 0)
+            if cur_lines and next_len > 950:
+                chunks.append("\n".join(cur_lines))
+                cur_lines = [line]
+                cur_len = len(line)
+            else:
+                cur_lines.append(line)
+                cur_len = next_len
+        if cur_lines:
+            chunks.append("\n".join(cur_lines))
+        max_fields = 20 if status_note else 21
+        for idx, chunk in enumerate(chunks[:max_fields]):
+            embed.add_field(
+                name="付け外し可能なロール" if idx == 0 else "付け外し可能なロール（続き）",
+                value=chunk,
+                inline=False,
+            )
     if status_note:
         note_val = status_note if len(status_note) <= 1024 else status_note[:1021] + "..."
         embed.add_field(name="更新結果", value=note_val, inline=False)
@@ -1023,11 +1032,16 @@ class SelfRoleToggleView(_RoleBaseView):
                     pass
 
 
+ROLE_LIST_PAGE_SIZE = 10
+
+
 def build_one_time_shop_embed(
     shop_items: list[tuple[discord.Role, int, bool]],
     balance: int,
     *,
     status_note: str | None = None,
+    page: int = 0,
+    page_size: int = ROLE_LIST_PAGE_SIZE,
 ) -> discord.Embed:
     """買い切りロール購入画面の Embed を生成する。"""
     embed = discord.Embed(
@@ -1043,24 +1057,47 @@ def build_one_time_shop_embed(
         value=f"**{balance:,}** <:tadocoin:1575197619569958942>",
         inline=False,
     )
-    lines: list[str] = []
-    used_len = 0
-    for role, price, is_owned in shop_items:
-        if is_owned:
-            line = f"✅ {role.mention} — 購入済み／所持済み（無料で付け外し可）"
-        else:
-            line = f"🛒 {role.mention} — **{price:,}** タドコイン"
-        next_len = used_len + len(line) + (1 if lines else 0)
-        if next_len > 950:
-            lines.append(f"ほか {len(shop_items) - len(lines)} 件")
-            break
-        lines.append(line)
-        used_len = next_len
-    embed.add_field(
-        name="買い切り対象ロール一覧",
-        value="\n".join(lines) if lines else "現在、購入可能な買い切りロールはないゾ。",
-        inline=False,
+    total_pages = max(1, (len(shop_items) + page_size - 1) // page_size)
+    clamped_page = max(0, min(page, total_pages - 1))
+    field_name = (
+        f"買い切り対象ロール一覧（ページ {clamped_page + 1}/{total_pages}）"
+        if total_pages > 1
+        else "買い切り対象ロール一覧"
     )
+    if not shop_items:
+        embed.add_field(
+            name=field_name,
+            value="現在、購入可能な買い切りロールはないゾ。",
+            inline=False,
+        )
+    else:
+        page_items = shop_items[
+            clamped_page * page_size : (clamped_page + 1) * page_size
+        ]
+        chunks: list[str] = []
+        cur_lines: list[str] = []
+        cur_len = 0
+        for role, price, is_owned in page_items:
+            if is_owned:
+                line = f"✅ {role.mention} — 購入済み／所持済み（無料で付け外し可）"
+            else:
+                line = f"🛒 {role.mention} — **{price:,}** タドコイン"
+            next_len = cur_len + len(line) + (1 if cur_lines else 0)
+            if cur_lines and next_len > 950:
+                chunks.append("\n".join(cur_lines))
+                cur_lines = [line]
+                cur_len = len(line)
+            else:
+                cur_lines.append(line)
+                cur_len = next_len
+        if cur_lines:
+            chunks.append("\n".join(cur_lines))
+        for idx, chunk in enumerate(chunks):
+            embed.add_field(
+                name=field_name if idx == 0 else f"{field_name}（続き）",
+                value=chunk,
+                inline=False,
+            )
     if status_note:
         note_val = status_note if len(status_note) <= 1024 else status_note[:1021] + "..."
         embed.add_field(name="処理結果", value=note_val, inline=False)
@@ -1070,7 +1107,7 @@ def build_one_time_shop_embed(
 class OneTimeRoleShopView(_RoleBaseView):
     """ユーザーが買い切りロールを購入する View。"""
 
-    PAGE_SIZE = 25
+    PAGE_SIZE = ROLE_LIST_PAGE_SIZE
 
     def __init__(
         self,
@@ -1088,13 +1125,13 @@ class OneTimeRoleShopView(_RoleBaseView):
         self.user_id = user_id
         self.on_back = on_back
 
-        purchasable = [
-            (role, price) for role, price, is_owned in shop_items if not is_owned
-        ]
-        total_pages = max(1, (len(purchasable) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
+        total_pages = max(1, (len(shop_items) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
         self.page = max(0, min(page, total_pages - 1))
-        chunk = purchasable[
+        page_items = shop_items[
             self.page * self.PAGE_SIZE : (self.page + 1) * self.PAGE_SIZE
+        ]
+        chunk = [
+            (role, price) for role, price, is_owned in page_items if not is_owned
         ]
 
         if chunk:
@@ -1215,7 +1252,7 @@ class OneTimeRoleShopView(_RoleBaseView):
             )
             try:
                 await asyncio.wait_for(interaction.response.edit_message(
-                    embed=build_one_time_shop_embed(shop_items, balance),
+                    embed=build_one_time_shop_embed(shop_items, balance, page=next_view.page),
                     view=next_view,
                 ), timeout=15.0)
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
@@ -1261,7 +1298,7 @@ class OneTimeRoleShopView(_RoleBaseView):
             )
             try:
                 await asyncio.wait_for(interaction.response.edit_message(
-                    embed=build_one_time_shop_embed(shop_items, balance),
+                    embed=build_one_time_shop_embed(shop_items, balance, page=next_view.page),
                     view=next_view,
                 ), timeout=15.0)
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
@@ -1384,7 +1421,7 @@ class OneTimeRoleShopView(_RoleBaseView):
                 try:
                     await asyncio.wait_for(interaction.edit_original_response(
                         embed=build_one_time_shop_embed(
-                            shop_items, new_balance, status_note=price_changed_msg
+                            shop_items, new_balance, status_note=price_changed_msg, page=next_view.page
                         ),
                         view=next_view,
                     ), timeout=15.0)
@@ -1805,7 +1842,7 @@ class OneTimeRoleShopView(_RoleBaseView):
                 try:
                     await asyncio.wait_for(interaction.edit_original_response(
                         embed=build_one_time_shop_embed(
-                            shop_items, new_balance, status_note=uncertain_msg
+                            shop_items, new_balance, status_note=uncertain_msg, page=next_view.page
                         ),
                         view=next_view,
                     ), timeout=15.0)
@@ -1901,7 +1938,7 @@ class OneTimeRoleShopView(_RoleBaseView):
             try:
                 await asyncio.wait_for(interaction.edit_original_response(
                     embed=build_one_time_shop_embed(
-                        shop_items, new_balance, status_note=note
+                        shop_items, new_balance, status_note=note, page=next_view.page
                     ),
                     view=next_view,
                 ), timeout=15.0)

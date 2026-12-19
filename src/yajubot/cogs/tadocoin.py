@@ -1653,6 +1653,9 @@ async def revoke_deleted_sub_role(
                 return
 
 
+SUB_ROLE_PAGE_SIZE = 10
+
+
 def build_sub_role_embed(
     guild: discord.Guild,
     plans: dict[int, int],
@@ -1660,6 +1663,8 @@ def build_sub_role_embed(
     balance: int,
     *,
     status_note: str | None = None,
+    page: int = 0,
+    page_size: int = SUB_ROLE_PAGE_SIZE,
 ) -> discord.Embed:
     """ユーザー向けロール一覧 Embed を生成する。"""
     embed = discord.Embed(
@@ -1687,14 +1692,37 @@ def build_sub_role_embed(
             )
         else:
             lines.append(f"⬜ {role.mention} — **{cost:,}** タドコイン/週（未加入）")
-    plan_text = "\n".join(lines) if lines else "有効なロールがありません"
-    if len(plan_text) > 1024:
-        plan_text = plan_text[:1021] + "..."
-    embed.add_field(
-        name="プラン一覧",
-        value=plan_text,
-        inline=False,
+    total_pages = max(1, (len(lines) + page_size - 1) // page_size)
+    clamped_page = max(0, min(page, total_pages - 1))
+    field_name = (
+        f"プラン一覧（ページ {clamped_page + 1}/{total_pages}）"
+        if total_pages > 1
+        else "プラン一覧"
     )
+    if not lines:
+        embed.add_field(name=field_name, value="有効なロールがありません", inline=False)
+    else:
+        page_lines = lines[clamped_page * page_size : (clamped_page + 1) * page_size]
+        chunks: list[str] = []
+        cur_lines: list[str] = []
+        cur_len = 0
+        for line in page_lines:
+            next_len = cur_len + len(line) + (1 if cur_lines else 0)
+            if cur_lines and next_len > 950:
+                chunks.append("\n".join(cur_lines))
+                cur_lines = [line]
+                cur_len = len(line)
+            else:
+                cur_lines.append(line)
+                cur_len = next_len
+        if cur_lines:
+            chunks.append("\n".join(cur_lines))
+        for idx, chunk in enumerate(chunks):
+            embed.add_field(
+                name=field_name if idx == 0 else f"{field_name}（続き）",
+                value=chunk,
+                inline=False,
+            )
     if status_note:
         embed.add_field(name="処理結果", value=status_note, inline=False)
     return embed
@@ -1703,7 +1731,7 @@ def build_sub_role_embed(
 class SubRoleView(discord.ui.View):
     """ユーザーがサブスクロールへ加入・解約する View。"""
 
-    PAGE_SIZE = 25
+    PAGE_SIZE = SUB_ROLE_PAGE_SIZE
 
     async def on_error(
         self,
@@ -1859,7 +1887,9 @@ class SubRoleView(discord.ui.View):
             try:
                 await asyncio.wait_for(
                     interaction.response.edit_message(
-                        embed=build_sub_role_embed(interaction.guild, plans, subs, balance),
+                        embed=build_sub_role_embed(
+                            interaction.guild, plans, subs, balance, page=next_view.page
+                        ),
                         view=next_view,
                     ),
                     timeout=15.0,
@@ -1910,7 +1940,9 @@ class SubRoleView(discord.ui.View):
             try:
                 await asyncio.wait_for(
                     interaction.response.edit_message(
-                        embed=build_sub_role_embed(interaction.guild, plans, subs, balance),
+                        embed=build_sub_role_embed(
+                            interaction.guild, plans, subs, balance, page=next_view.page
+                        ),
                         view=next_view,
                     ),
                     timeout=15.0,
@@ -2471,7 +2503,12 @@ class SubRoleView(discord.ui.View):
                 on_back=self.on_back,
             )
             final_embed = build_sub_role_embed(
-                interaction.guild, plans, new_subs, new_bal, status_note=note
+                interaction.guild,
+                plans,
+                new_subs,
+                new_bal,
+                status_note=note,
+                page=next_view.page,
             )
             self.stop()
         try:

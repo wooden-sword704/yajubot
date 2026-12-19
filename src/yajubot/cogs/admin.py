@@ -254,9 +254,62 @@ def build_log_channel_setting_embed(settings: GuildSettings) -> discord.Embed:
     return embed
 
 
+ROLE_LIST_PAGE_SIZE = 10
+
+
+def _append_paginated_field(
+    embed: discord.Embed,
+    field_name: str,
+    lines: list[str],
+    empty_text: str,
+    *,
+    page: int = 0,
+    page_size: int = ROLE_LIST_PAGE_SIZE,
+    max_field_len: int = 950,
+) -> tuple[int, int]:
+    """行リストをページ分割し、文字数上限を超えないよう安全に Embed フィールドへ追加する。"""
+    total_items = len(lines)
+    total_pages = max(1, (total_items + page_size - 1) // page_size)
+    clamped_page = max(0, min(page, total_pages - 1))
+    display_name = (
+        f"{field_name}（ページ {clamped_page + 1}/{total_pages}）"
+        if total_pages > 1
+        else field_name
+    )
+    if not lines:
+        embed.add_field(name=display_name, value=empty_text, inline=False)
+        return clamped_page, total_pages
+    page_lines = lines[clamped_page * page_size : (clamped_page + 1) * page_size]
+    chunks: list[str] = []
+    cur_lines: list[str] = []
+    cur_len = 0
+    for line in page_lines:
+        safe_line = line if len(line) <= 1020 else line[:1017] + "..."
+        add_len = len(safe_line) + (1 if cur_lines else 0)
+        if cur_lines and cur_len + add_len > max_field_len:
+            chunks.append("\n".join(cur_lines))
+            cur_lines = [safe_line]
+            cur_len = len(safe_line)
+        else:
+            cur_lines.append(safe_line)
+            cur_len += add_len
+    if cur_lines:
+        chunks.append("\n".join(cur_lines))
+    for idx, chunk in enumerate(chunks):
+        embed.add_field(
+            name=display_name if idx == 0 else f"{display_name}（続き）",
+            value=chunk,
+            inline=False,
+        )
+    return clamped_page, total_pages
+
+
 def build_self_role_setting_embed(
     settings: GuildSettings,
     purchase_prices: dict[int, int] | None = None,
+    *,
+    page: int = 0,
+    page_size: int = ROLE_LIST_PAGE_SIZE,
 ) -> discord.Embed:
     """ロール付け外し設定画面用の説明付き Embed を生成する。"""
     embed = discord.Embed(
@@ -270,28 +323,22 @@ def build_self_role_setting_embed(
         color=discord.Color.gold(),
     )
     prices = purchase_prices or {}
-    if settings.self_assignable_role_ids:
-        lines: list[str] = []
-        used_len = 0
-        for rid in settings.self_assignable_role_ids:
-            price = prices.get(rid, 0)
-            if price > 0:
-                line = f"• <@&{rid}> — 買い切り可: **{price:,}** <:tadocoin:1575197619569958942>"
-            else:
-                line = f"• <@&{rid}> — 非所持時は購入不可（所持者のみ）"
-            next_len = used_len + len(line) + (1 if lines else 0)
-            if next_len > 950:
-                lines.append(f"ほか {len(settings.self_assignable_role_ids) - len(lines)} 件")
-                break
-            lines.append(line)
-            used_len = next_len
-        value_text = "\n".join(lines)
-    else:
-        value_text = "未設定（ユーザーによるロール付け外しは無効）"
-    embed.add_field(
-        name="現在の設定（付け外し可能ロール）",
-        value=value_text,
-        inline=False,
+    lines: list[str] = []
+    for rid in settings.self_assignable_role_ids:
+        price = prices.get(rid, 0)
+        if price > 0:
+            lines.append(
+                f"• <@&{rid}> — 買い切り可: **{price:,}** <:tadocoin:1575197619569958942>"
+            )
+        else:
+            lines.append(f"• <@&{rid}> — 非所持時は購入不可（所持者のみ）")
+    _append_paginated_field(
+        embed,
+        "現在の設定（付け外し可能ロール）",
+        lines,
+        "未設定（ユーザーによるロール付け外しは無効）",
+        page=page,
+        page_size=page_size,
     )
     return embed
 
@@ -465,7 +512,13 @@ def build_tadocoin_override_embed(
     return embed
 
 
-def build_sub_role_plan_embed(bot: YajuBot, guild_id: int) -> discord.Embed:
+def build_sub_role_plan_embed(
+    bot: YajuBot,
+    guild_id: int,
+    *,
+    page: int = 0,
+    page_size: int = ROLE_LIST_PAGE_SIZE,
+) -> discord.Embed:
     """サブスクロール設定画面用の Embed を生成する。"""
     plans = bot.storage.get_sub_role_plans(guild_id)
     embed = discord.Embed(
@@ -476,17 +529,18 @@ def build_sub_role_plan_embed(bot: YajuBot, guild_id: int) -> discord.Embed:
         ),
         color=discord.Color.gold(),
     )
-    if plans:
-        lines = [
-            f"• <@&{rid}> — **{cost:,}** <:tadocoin:1575197619569958942>/週"
-            for rid, cost in plans.items()
-        ]
-        plan_text = "\n".join(lines)
-        if len(plan_text) > 1024:
-            plan_text = plan_text[:1021] + "..."
-        embed.add_field(name="現在のプラン一覧", value=plan_text, inline=False)
-    else:
-        embed.add_field(name="現在のプラン一覧", value="未設定", inline=False)
+    lines = [
+        f"• <@&{rid}> — **{cost:,}** <:tadocoin:1575197619569958942>/週"
+        for rid, cost in plans.items()
+    ]
+    _append_paginated_field(
+        embed,
+        "現在のプラン一覧",
+        lines,
+        "未設定",
+        page=page,
+        page_size=page_size,
+    )
     return embed
 
 
@@ -1381,7 +1435,7 @@ class SelfRolePriceModal(_AdminModal, title="買い切りロール価格の設�
             )
             try:
                 await asyncio.wait_for(interaction.edit_original_response(
-                    embed=build_self_role_setting_embed(settings, prices),
+                    embed=build_self_role_setting_embed(settings, prices, page=next_view.page),
                     view=next_view,
                 ), timeout=15.0)
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
@@ -1537,7 +1591,7 @@ class SelfRolePriceConfirmView(_AdminBaseView):
 class SelfRolePurchaseSettingView(_AdminBaseView):
     """付け外し可能ロールごとの非所持時購入可否・価格を設定する View。"""
 
-    PAGE_SIZE = 25
+    PAGE_SIZE = ROLE_LIST_PAGE_SIZE
 
     def __init__(
         self,
@@ -1672,7 +1726,7 @@ class SelfRolePurchaseSettingView(_AdminBaseView):
         self._transitioning = True
         try:
             await interaction.response.edit_message(
-                embed=build_self_role_setting_embed(settings, prices),
+                embed=build_self_role_setting_embed(settings, prices, page=next_view.page),
                 view=next_view,
             )
         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
@@ -1700,7 +1754,7 @@ class SelfRolePurchaseSettingView(_AdminBaseView):
         self._transitioning = True
         try:
             await interaction.response.edit_message(
-                embed=build_self_role_setting_embed(settings, prices),
+                embed=build_self_role_setting_embed(settings, prices, page=next_view.page),
                 view=next_view,
             )
         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
@@ -1743,11 +1797,23 @@ class SelfRolePurchaseSettingView(_AdminBaseView):
 class SelfRoleSettingView(_AdminBaseView):
     """ロール付け外し許可設定用の個別サブ画面 View。"""
 
-    def __init__(self, bot: YajuBot, guild_id: int) -> None:
+    def __init__(self, bot: YajuBot, guild_id: int, *, page: int = 0) -> None:
         super().__init__(timeout=300)
         self.bot = bot
         self.guild_id = guild_id
         self.remove_selected = False
+        self.page = max(0, page)
+        settings = bot.storage.get_guild_settings(guild_id)
+        self._sync_page_buttons(len(settings.self_assignable_role_ids))
+
+    def _sync_page_buttons(self, total_items: int) -> int:
+        total_pages = max(
+            1, (total_items + ROLE_LIST_PAGE_SIZE - 1) // ROLE_LIST_PAGE_SIZE
+        )
+        self.page = max(0, min(self.page, total_pages - 1))
+        self.prev_page_button.disabled = self.page <= 0
+        self.next_page_button.disabled = self.page >= total_pages - 1
+        return total_pages
 
     @discord.ui.select(
         cls=discord.ui.RoleSelect,
@@ -1950,8 +2016,9 @@ class SelfRoleSettingView(_AdminBaseView):
                 return
             settings = self.bot.storage.get_guild_settings(self.guild_id)
             prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
+            self._sync_page_buttons(len(settings.self_assignable_role_ids))
             await asyncio.wait_for(interaction.edit_original_response(
-                embed=build_self_role_setting_embed(settings, prices), view=self
+                embed=build_self_role_setting_embed(settings, prices, page=self.page), view=self
             ), timeout=15.0)
         warn_note = (
             "\n⚠️ 警告権限（チャンネル閲覧上書き等）を持つロールは確認バイパス防止のため復元から除外したゾ。必要なら手動で再選択してくれよな～"
@@ -1985,8 +2052,9 @@ class SelfRoleSettingView(_AdminBaseView):
             try:
                 current = self.bot.storage.get_guild_settings(self.guild_id)
                 prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
+                self._sync_page_buttons(len(current.self_assignable_role_ids))
                 await asyncio.wait_for(interaction.response.edit_message(
-                    embed=build_self_role_setting_embed(current, prices),
+                    embed=build_self_role_setting_embed(current, prices, page=self.page),
                     view=self,
                 ), timeout=15.0)
             except Exception:
@@ -2039,8 +2107,9 @@ class SelfRoleSettingView(_AdminBaseView):
                 self.bot.storage.set_self_assignable_roles, self.guild_id, []
             )
             prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
+            self._sync_page_buttons(len(settings.self_assignable_role_ids))
             await asyncio.wait_for(interaction.edit_original_response(
-                embed=build_self_role_setting_embed(settings, prices), view=self
+                embed=build_self_role_setting_embed(settings, prices, page=self.page), view=self
             ), timeout=15.0)
 
     @discord.ui.button(
@@ -2073,6 +2142,48 @@ class SelfRoleSettingView(_AdminBaseView):
             raise
         else:
             self.stop()
+
+    @discord.ui.button(
+        label="◀ 前へ", style=discord.ButtonStyle.secondary, row=3
+    )
+    async def prev_page_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        if self.is_finished() or getattr(self, "_transitioning", False) or _get_admin_guild_lock(self.guild_id).locked():
+            await interaction.response.defer()
+            return
+        settings = self.bot.storage.get_guild_settings(self.guild_id)
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
+        self.page = max(0, self.page - 1)
+        self._sync_page_buttons(len(settings.self_assignable_role_ids))
+        await interaction.response.edit_message(
+            embed=build_self_role_setting_embed(settings, prices, page=self.page),
+            view=self,
+        )
+
+    @discord.ui.button(
+        label="次へ ▶", style=discord.ButtonStyle.secondary, row=3
+    )
+    async def next_page_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        if self.is_finished() or getattr(self, "_transitioning", False) or _get_admin_guild_lock(self.guild_id).locked():
+            await interaction.response.defer()
+            return
+        settings = self.bot.storage.get_guild_settings(self.guild_id)
+        prices = self.bot.storage.get_self_role_purchase_prices(self.guild_id)
+        self.page += 1
+        self._sync_page_buttons(len(settings.self_assignable_role_ids))
+        await interaction.response.edit_message(
+            embed=build_self_role_setting_embed(settings, prices, page=self.page),
+            view=self,
+        )
 
     @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=1)
     async def back_button(
@@ -3085,8 +3196,13 @@ class SubRoleCostModal(_AdminModal, title="サブスクロール週額の設定"
                 ), timeout=15.0)
                 return
             try:
+                self.parent_view._sync_page_buttons(
+                    len(self.bot.storage.get_sub_role_plans(self.guild_id))
+                )
                 await asyncio.wait_for(interaction.edit_original_response(
-                    embed=build_sub_role_plan_embed(self.bot, self.guild_id),
+                    embed=build_sub_role_plan_embed(
+                        self.bot, self.guild_id, page=self.parent_view.page
+                    ),
                     view=self.parent_view,
                 ), timeout=15.0)
             except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
@@ -3222,10 +3338,21 @@ class SubRoleConfirmView(_AdminBaseView):
 class SubRolePlanView(_AdminBaseView):
     """サブスクロールのロール・週額設定 View。"""
 
-    def __init__(self, bot: YajuBot, guild_id: int) -> None:
+    def __init__(self, bot: YajuBot, guild_id: int, *, page: int = 0) -> None:
         super().__init__(timeout=300)
         self.bot = bot
         self.guild_id = guild_id
+        self.page = max(0, page)
+        self._sync_page_buttons(len(bot.storage.get_sub_role_plans(guild_id)))
+
+    def _sync_page_buttons(self, total_items: int) -> int:
+        total_pages = max(
+            1, (total_items + ROLE_LIST_PAGE_SIZE - 1) // ROLE_LIST_PAGE_SIZE
+        )
+        self.page = max(0, min(self.page, total_pages - 1))
+        self.prev_page_button.disabled = self.page <= 0
+        self.next_page_button.disabled = self.page >= total_pages - 1
+        return total_pages
 
     @discord.ui.select(
         cls=discord.ui.RoleSelect,
@@ -3312,9 +3439,14 @@ class SubRolePlanView(_AdminBaseView):
                     if rid in removed_set:
                         self.bot.storage.unsubscribe_user_role(gid, uid, rid)
             if not self.is_finished() and not getattr(self, "_transitioning", False):
+                self._sync_page_buttons(
+                    len(self.bot.storage.get_sub_role_plans(self.guild_id))
+                )
                 try:
                     await asyncio.wait_for(interaction.edit_original_response(
-                        embed=build_sub_role_plan_embed(self.bot, self.guild_id),
+                        embed=build_sub_role_plan_embed(
+                            self.bot, self.guild_id, page=self.page
+                        ),
                         view=self,
                     ), timeout=15.0)
                 except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
@@ -3328,6 +3460,46 @@ class SubRolePlanView(_AdminBaseView):
             await interaction.followup.send(msg, ephemeral=True)
         except (discord.NotFound, discord.HTTPException, aiohttp.ClientError, discord.RateLimited, TimeoutError):
             pass
+
+    @discord.ui.button(
+        label="◀ 前へ", style=discord.ButtonStyle.secondary, row=2
+    )
+    async def prev_page_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        if self.is_finished() or getattr(self, "_transitioning", False) or _get_admin_guild_lock(self.guild_id).locked():
+            await interaction.response.defer()
+            return
+        plans = self.bot.storage.get_sub_role_plans(self.guild_id)
+        self.page = max(0, self.page - 1)
+        self._sync_page_buttons(len(plans))
+        await interaction.response.edit_message(
+            embed=build_sub_role_plan_embed(self.bot, self.guild_id, page=self.page),
+            view=self,
+        )
+
+    @discord.ui.button(
+        label="次へ ▶", style=discord.ButtonStyle.secondary, row=2
+    )
+    async def next_page_button(
+        self, interaction: discord.Interaction, button: discord.ui.Button
+    ) -> None:
+        if not can_manage_bot(interaction.user, self.bot.storage, self.guild_id):
+            await interaction.response.send_message("権限がないゾ。", ephemeral=True)
+            return
+        if self.is_finished() or getattr(self, "_transitioning", False) or _get_admin_guild_lock(self.guild_id).locked():
+            await interaction.response.defer()
+            return
+        plans = self.bot.storage.get_sub_role_plans(self.guild_id)
+        self.page += 1
+        self._sync_page_buttons(len(plans))
+        await interaction.response.edit_message(
+            embed=build_sub_role_plan_embed(self.bot, self.guild_id, page=self.page),
+            view=self,
+        )
 
     @discord.ui.button(label="◀ パネルに戻る", style=discord.ButtonStyle.primary, row=1)
     async def back_button(
