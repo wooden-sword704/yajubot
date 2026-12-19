@@ -470,6 +470,46 @@ def ensure_channel_send_permission(
         raise ProxyError("このチャンネルでファイルを添付する権限がないゾ。")
 
 
+_MARKDOWN_LINK_PATTERN = re.compile(
+    r"\[(?P<label>(?:\\.|[^\]\\])*?)\]\(\s*<?(?P<url>https?://(?:[^\s<>()]|\([^\s<>()]*\))*)>?(?:\s+\"[^\"]*\")?\s*\)",
+    re.IGNORECASE,
+)
+_DISCORD_MESSAGE_LINK_PATTERN = re.compile(
+    r"<https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/channels/(?:\d+|@me)/\d+/\d+(?:[/?#][^\s<>()、。]*)?>"
+    r"|https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/channels/(?:\d+|@me)/\d+/\d+(?:[/?#][^\s<>()、。]*)?",
+    re.IGNORECASE,
+)
+_GENERIC_URL_PATTERN = re.compile(
+    r"<https?://[^\s<>()]+>|https?://[^\s<>()、。]+",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_reply_preview_links(text: str) -> str:
+    """返信ヘッダーのラベル内で Discord のマスク付きリンク表示を壊す要素を無害化する。
+
+    - Markdown リンク `[文字](https://...)` は表示テキストのみ残す（空ラベル時はフォールバック）
+    - Discord メッセージリンクは「メッセージリンク」に置換する
+    - その他の生 URL は「リンク」に置換する
+    """
+    if not text or ("http" not in text.lower() and "](" not in text):
+        return text
+
+    def _replace_md_link(match: re.Match[str]) -> str:
+        label = match.group("label").strip()
+        if label:
+            return label
+        url = match.group("url")
+        if _DISCORD_MESSAGE_LINK_PATTERN.fullmatch(url):
+            return "メッセージリンク"
+        return "リンク"
+
+    sanitized = _MARKDOWN_LINK_PATTERN.sub(_replace_md_link, text)
+    sanitized = _DISCORD_MESSAGE_LINK_PATTERN.sub("メッセージリンク", sanitized)
+    sanitized = _GENERIC_URL_PATTERN.sub("リンク", sanitized)
+    return sanitized
+
+
 def format_reply_header(
     target_message: discord.Message,
     cached_content: str | None = None,
@@ -509,7 +549,9 @@ def format_reply_header(
         raw_text = target_message.clean_content or target_message.content or cached_content or ""
         # 返信への返信の場合、1行目の返信ヘッダーを除去して本文から取得
         stripped_text = strip_reply_header(raw_text)
-        single_line = " ".join(stripped_text.split())
+        # 長さ切り詰め前にリンク構文・URLを無害化し、Discord の返信リンク崩れを防ぐ
+        sanitized_text = _sanitize_reply_preview_links(stripped_text)
+        single_line = " ".join(sanitized_text.split())
         if single_line:
             if len(single_line) > 35:
                 content_text = single_line[:32] + "..."
